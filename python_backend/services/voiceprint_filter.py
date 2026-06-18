@@ -7,18 +7,18 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 from core.interfaces.audio_filter import IAudioFilter
-from core.interfaces.module import CapabilityModule
 from services.audio_filter_chain import AudioFilterChain
 from services.voiceprint_store import VoiceprintStoreUnavailable, list_profiles
 
-logger = logging.getLogger("VoiceprintCapability")
+logger = logging.getLogger("VoiceprintFilter")
 
 
-class Capability(CapabilityModule, IAudioFilter):
+class VoiceprintFilter(IAudioFilter):
+    id = "system.voiceprint"
     CACHE_TTL_SECONDS = 5.0
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, config: Any):
+        self.config = config
         self.driver = None
         self.default_threshold = 0.45
         self.profiles: Dict[str, np.ndarray] = {}
@@ -27,52 +27,31 @@ class Capability(CapabilityModule, IAudioFilter):
         self.loaded_count = 0
         self._last_sync_at = 0.0
         self._driver_loaded = False
+        self.enabled = False
 
     @property
     def priority(self) -> int:
         return 10
 
-    async def load(self, context):
-        await super().load(context)
-
-    async def enable(self):
-        await super().enable()
+    async def start(self):
         await self.refresh_profiles(force=True)
         await AudioFilterChain.instance().register(self)
+        self.enabled = True
 
-        from capabilities.stt import globals as stt_globals
-
-        stt_globals.voiceprint_manager = self
-
-    async def disable(self):
-        from capabilities.stt import globals as stt_globals
-
-        if getattr(stt_globals, "voiceprint_manager", None) is self:
-            stt_globals.voiceprint_manager = None
-
+    async def stop(self):
         await AudioFilterChain.instance().unregister(self.id)
-        await super().disable()
-
-    async def unload(self):
         self.profiles.clear()
         self.profile_status.clear()
         self.current_profile = None
         self.loaded_count = 0
         self._driver_loaded = False
-        await super().unload()
-
-    async def health(self) -> dict[str, Any]:
-        return {
-            "status": "ready" if self.enabled else "disabled",
-            "loaded_profiles": self.loaded_count,
-            "current_profile": self.current_profile,
-        }
+        self.enabled = False
 
     async def ensure_driver_loaded(self):
         if self._driver_loaded and self.driver is not None:
             return
         if self.driver is None:
-            from capability_modules.voiceauth_sherpa.drivers.voiceauth.sherpa_cam_driver import (
+            from provider_drivers.voiceauth_sherpa.drivers.voiceauth.sherpa_cam_driver import (
                 SherpaCAMDriver,
             )
 
@@ -86,7 +65,7 @@ class Capability(CapabilityModule, IAudioFilter):
         sample_rate: int,
         metadata: dict,
     ) -> Tuple[bool, Optional[str]]:
-        audio_config = getattr(self.context.config, "audio", None)
+        audio_config = getattr(self.config, "audio", None)
         if audio_config and not getattr(audio_config, "enable_voiceprint_filter", True):
             return True, None
 
@@ -151,7 +130,7 @@ class Capability(CapabilityModule, IAudioFilter):
         self.profiles = profiles
         self.profile_status = profile_status
         self.loaded_count = len(profiles)
-        audio_config = getattr(self.context.config, "audio", None)
+        audio_config = getattr(self.config, "audio", None)
         self.current_profile = getattr(audio_config, "voiceprint_profile", "default") if audio_config else "default"
         self._last_sync_at = now
 
@@ -167,14 +146,3 @@ class Capability(CapabilityModule, IAudioFilter):
         if self.current_profile and self.current_profile in enabled_profiles:
             return {self.current_profile: enabled_profiles[self.current_profile]}
         return enabled_profiles
-
-    def get_metadata(self) -> dict[str, Any]:
-        metadata = super().get_metadata()
-        metadata.update(
-            {
-                "name": "Voiceprint Filter",
-                "description": "Applies speaker verification before STT using the shared voiceprint database.",
-                "func_tag": "Security",
-            }
-        )
-        return metadata
