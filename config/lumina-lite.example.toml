@@ -1,0 +1,44 @@
+[app]
+name = "Lumina Lite"
+language = "zh-CN"
+data_dir = "./data"
+
+[desktop]
+start_avatar_window = false
+start_control_window = true
+avatar_always_on_top = true
+
+[companion]
+# 默认人物。可选项来自 lumina_lite/assets/characters/*/avatar.json。
+character_id = "yexi"
+user_id = "default_user"
+user_name = "User"
+
+[memory]
+store = "markdown"
+path = "./data/memory"
+recent_turn_limit = 20
+overflow_strategy = "slide"
+enable_embedding_index = false
+
+[providers]
+llm = "pollinations"
+llm_mode = "free_tier"
+llm_platform = "pollinations"
+llm_model = "openai-fast"
+llm_base_url = "https://gen.pollinations.ai/v1"
+# 默认走 https://text.pollinations.ai/openai 免 key 接口。
+# 如果要用带 key 的兼容接口，推荐用环境变量 LUMINA_LITE_LLM_API_KEY 注入。
+llm_api_key = ""
+llm_temperature = 0.7
+llm_top_p = 1.0
+llm_presence_penalty = 0.0
+llm_frequency_penalty = 0.0
+llm_thinking_enabled = false
+# 可选：Windows 自带 SAPI 语音，轻量但音色取决于系统。
+tts = "none"
+stt = "none"
+vision = "none"
+
+[packaging]
+portable_mode = true

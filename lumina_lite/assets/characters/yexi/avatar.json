@@ -1,0 +1,59 @@
+{
+  "character_id": "yexi",
+  "display_name": "夜希",
+  "default_motion": "idle",
+  "fallback_image": "",
+  "motions": {
+    "idle": {
+      "path": "idle",
+      "fps": 12,
+      "loop": true,
+      "anchor": {
+        "x": 0.5,
+        "y": 1.0,
+        "space": "frame"
+      }
+    },
+    "blink": {
+      "path": "blink",
+      "fps": 16,
+      "loop": false,
+      "fallback": "idle"
+    },
+    "listening": {
+      "path": "listening",
+      "fps": 12,
+      "loop": true,
+      "fallback": "idle"
+    },
+    "thinking": {
+      "path": "thinking",
+      "fps": 12,
+      "loop": true,
+      "fallback": "idle"
+    },
+    "speaking": {
+      "path": "speaking",
+      "fps": 12,
+      "loop": true,
+      "fallback": "idle"
+    },
+    "happy": {
+      "path": "happy",
+      "fps": 12,
+      "loop": false,
+      "fallback": "idle"
+    },
+    "wave": {
+      "path": "wave",
+      "fps": 12,
+      "loop": true,
+      "fallback": "idle",
+      "anchor": {
+        "x": 0.5,
+        "y": 1.0,
+        "space": "frame"
+      }
+    }
+  }
+}

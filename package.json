@@ -1,120 +1,13 @@
 {
-  "name": "lumina",
+  "name": "lumina-lite",
   "private": true,
   "version": "0.1.0",
-  "description": "AI Virtual Companion with Live2D and LLM integration",
+  "description": "Lightweight local-first native desktop AI companion",
   "author": "CheshireMew",
-  "main": "dist-electron/main.js",
   "scripts": {
-    "dev": "vite",
-    "build:backend": "python python_backend/packaging/build_all.py",
-    "verify-runtimes": "python scripts/verify_worker_runtimes.py",
-    "gen-types": "powershell scripts/generate_api_client.ps1",
-    "build": "npm run build:backend && tsc && vite build && electron-builder",
-    "preview": "vite preview",
-    "lint": "eslint --config eslint.config.mjs \"app/**/*.{ts,tsx}\" \"core/**/*.{ts,tsx}\" \"vite.config.mts\""
-  },
-  "dependencies": {
-    "@langchain/community": "^1.1.1",
-    "@langchain/core": "^1.1.8",
-    "@langchain/openai": "^1.2.0",
-    "axios": "^1.13.2",
-    "electron-store": "^8.2.0",
-    "eventemitter3": "^5.0.1",
-    "lucide-react": "^0.562.0",
-    "pixi-live2d-display": "^0.4.0",
-    "pixi.js": "^6.5.10",
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0",
-    "zustand": "^5.0.10"
-  },
-  "devDependencies": {
-    "@eslint/js": "^10.0.1",
-    "@testing-library/jest-dom": "^6.9.1",
-    "@testing-library/react": "^16.3.2",
-    "@types/node": "^20.10.0",
-    "@types/react": "^18.2.43",
-    "@types/react-dom": "^18.2.17",
-    "@vitejs/plugin-react": "^4.2.1",
-    "@vitest/ui": "^4.0.17",
-    "autoprefixer": "^10.4.17",
-    "electron": "^28.0.0",
-    "electron-builder": "^24.9.1",
-    "eslint": "^10.2.0",
-    "globals": "^17.4.0",
-    "jsdom": "^27.4.0",
-    "postcss": "^8.4.35",
-    "tailwindcss": "^3.4.1",
-    "typescript": "^5.2.2",
-    "typescript-eslint": "^8.58.1",
-    "vite": "^5.0.8",
-    "vite-plugin-electron": "^0.28.0",
-    "vite-plugin-electron-renderer": "^0.14.5",
-    "vitest": "^4.0.17"
-  },
-  "build": {
-    "appId": "com.cheshiremew.lumina",
-    "productName": "Lumina",
-    "asar": true,
-    "files": [
-      "dist/**/*",
-      "dist-electron/**/*",
-      "!dist/live2d/**/*",
-      "!dist/libs/live2dcubismcore.min.js",
-      "!python_backend/**/*",
-      "!models/**/*",
-      "!GPT-SoVITS/**/*",
-      "!release/**/*",
-      "!dist_backend/**/*",
-      "!**/*.md",
-      "!**/*.log"
-    ],
-    "directories": {
-      "output": "release/${version}"
-    },
-    "win": {
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "signAndEditExecutable": false,
-      "artifactName": "${productName}-Setup-${version}.${ext}"
-    },
-    "nsis": {
-      "oneClick": false,
-      "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
-      "deleteAppDataOnUninstall": true
-    },
-    "extraResources": [
-      {
-        "from": "dist_backend/lumina_backend",
-        "to": "bin/lumina_backend"
-      },
-      {
-        "from": "dist_backend/runtimes/stt-runtime",
-        "to": "runtimes/stt-runtime"
-      },
-      {
-        "from": "dist_backend/runtimes/tts-runtime",
-        "to": "runtimes/tts-runtime"
-      },
-      {
-        "from": "dist_backend/runtimes/voiceprint-runtime",
-        "to": "runtimes/voiceprint-runtime"
-      },
-      {
-        "from": "dist_backend/runtimes/vision-runtime",
-        "to": "runtimes/vision-runtime"
-      },
-      {
-        "from": "config/ports.json",
-        "to": "config/ports.json"
-      }
-    ]
+    "start": "powershell -ExecutionPolicy Bypass -File scripts/start_lite.ps1",
+    "build": "powershell -ExecutionPolicy Bypass -File scripts/build_lite.ps1",
+    "test": "python -m pytest tests/test_lumina_lite_runtime.py -q",
+    "lint": "python -m compileall -q lumina_lite"
   }
 }

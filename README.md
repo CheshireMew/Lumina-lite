@@ -1,116 +1,178 @@
-# Lumina
+# Lumina Lite
 
-Lumina 是一个本地优先的桌面 AI 伴侣。当前目标是把语音、记忆、视觉和 Live2D 形象收束成一个稳定、亲切、长期可用的单角色体验。
+Lumina Lite 的新目标是一个轻量、本地优先、便于打包的桌面 AI 伴侣。
 
-它不是 Agent 工作台，不是插件平台，也不是 GalGame 养成游戏。
-
-## 当前边界
-
-保留：
-
-- 单角色，默认 Hiyori。
-- Live2D 形象、表情、动作和口型联动。
-- 文本对话和语音对话。
-- VAD、STT、声纹识别、TTS。
-- Vision 图像/屏幕理解。
-- 长期记忆和会话上下文。
-- 轻量主动性，用于陪伴和提醒。
-- 内部 provider/capability 机制，用于 STT、TTS、Vision、声纹等系统能力装配。
-
-删除或不再恢复：
-
-- 多角色、角色市场、角色切换器。
-- VRM、Sprite 或其它非 Live2D 形象运行时。
-- GalGame HUD、剧情章节、好感度、能量值、关系等级、Lv、进度条、雷达图、PAD 数值面板。
-- Bilibili、弹幕、直播互动。
-- 插件商店、插件上传、marketplace、插件 UI slot、动态插件路由。
-- 大量研究报告、旧审计、旧迁移、剧情草案和插件开发文档。
-
-## 架构
+当前重构方向已经从 `Electron + React + Live2D + FastAPI + PostgreSQL` 收束为：
 
 ```text
-Electron + React
-  - 桌面窗口
-  - 聊天 UI
-  - 设置
-  - Live2D 渲染
-  - 音频采集和播放
-
-Python FastAPI 主进程
-  - Chat pipeline
-  - Soul / Character
-  - Memory
-  - LLM routes
-  - Runtime state
-  - Worker control
-
-Worker 进程
-  - STT
-  - TTS
-  - Vision
-
-PostgreSQL + pgvector
-  - 对话日志
-  - 向量记忆
-  - 运行状态
+Python 本地原生桌面应用
+  + 透明角色窗口
+  + 完整聊天控制台
+  + CompanionRuntime
+  + 图片帧角色基座
+  + Markdown 记忆真源
+  + 可选 STT/TTS/Vision worker
 ```
 
-## 目录
+默认人物形象已经接入夜希，后续新增人物继续走图片帧 manifest，不恢复 Live2D 主链路。
+
+## 当前状态
+
+已落地的新基座：
+
+- `lumina_lite/`：Python 原生应用基座。
+- `CompanionRuntime`：伴侣行为唯一入口。
+- `AvatarWindow`：透明角色窗口基座。
+- `avatar registry`：扫描 `assets/characters/*/avatar.json`，支持用户切换人物形象。
+- `ControlWindow`：聊天控制台基座。
+- `MarkdownMemoryStore`：Markdown 记忆真源。
+- `PollinationsLLMProvider`：OpenAI-compatible 远程 LLM provider。
+- `none` STT/TTS/Vision provider：可选能力关闭时的正式降级边界。
+- `sapi` TTS provider：Windows 自带语音能力，不需要本地大模型。
+- `scripts/build_lite.ps1`：PyInstaller 打包入口。
+
+旧 Electron/React/FastAPI/PostgreSQL/Live2D 主线已经从默认产品代码中删除。后续只在 [docs/companion-runtime-refactor.md](docs/companion-runtime-refactor.md) 中保留历史迁移边界说明。
+
+## 新目录
 
 ```text
-app/                 Electron + React 前端
-core/                Electron 侧服务和后端桥接
-python_backend/      FastAPI 后端、Worker、记忆和聊天编排
-public/              Live2D/Cubism 等前端静态资源
-assets/              图标、音频等桌面资源
-config/              LLM registry、端口和配置模板
-scripts/             构建、类型生成和验证脚本
-automation/          测试代码
+lumina_lite/
+  main.py
+  desktop/      PySide6 桌面窗口、托盘、设置和记忆面板
+  companion/    CompanionRuntime、TurnService、事件
+  avatar/       图片帧角色基座
+  memory/       Markdown 记忆、索引、检索
+  providers/    LLM/STT/TTS/Vision provider
+  config/       lite 配置加载和写入
+  packaging/    PyInstaller spec
+
+config/
+  lumina-lite.example.toml
+
+scripts/
+  setup_lite_env.ps1
+  start_lite.ps1
+  build_lite.ps1
 ```
 
-## 运行
+## 安装 Lite 环境
+
+依赖安装在项目内 `.venv-lite`，pip 缓存在 `.pip-cache`，避免占用 C 盘作为主要工作目录。
 
 ```powershell
-npm install
+powershell -ExecutionPolicy Bypass -File scripts\setup_lite_env.ps1
+```
+
+## 配置 LLM
+
+默认 provider 是 Pollinations，走原来的免 key 匿名接口：
+
+```text
+https://text.pollinations.ai/openai
+```
+
+默认模型是 `openai-fast`，不填 key 也能直接发送文本消息。
+
+如果你要切到带 key 的兼容接口，可以用环境变量提供 key：
+
+```powershell
+$env:LUMINA_LITE_LLM_API_KEY="sk_..."
+```
+
+也可以复制并编辑：
+
+```powershell
+Copy-Item config\lumina-lite.example.toml config\lumina-lite.toml
+```
+
+## 可选 TTS
+
+Windows 上可以在设置里把 TTS 从 `none` 改为 `sapi`。这会使用系统自带 `SAPI.SpVoice` 朗读回复，不需要下载语音模型。
+
+当前语音播放是同步的，但运行在后台对话线程里，不会卡住 Qt 主界面。后续如果迁入更重的 TTS，再放入独立 worker。
+
+## 人物形象
+
+当前默认人物是夜希：
+
+```text
+lumina_lite/assets/characters/yexi/avatar.json
+lumina_lite/assets/characters/yexi/idle/
+```
+
+用户可以在设置页 `Character` tab 切换人物，保存后重启生效。新增人物时，把人物目录放到：
+
+```text
+lumina_lite/assets/characters/<character_id>/
+```
+
+并提供 `avatar.json`。详细规则见 [docs/avatar-character-switching.md](docs/avatar-character-switching.md)。
+
+## 启动
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\start_lite.ps1
+```
+
+兼容入口也已切到 Lite：
+
+```powershell
 .\start_lumina.ps1
+.\start_lumina.bat
+npm start
 ```
 
-开发模式：
+这些入口不再启动 PostgreSQL、FastAPI、Electron、Vite。
+
+开发 smoke test：
 
 ```powershell
-npm run dev
+$env:QT_QPA_PLATFORM="offscreen"
+$env:LUMINA_LITE_SMOKE_MS="300"
+.\.venv-lite\Scripts\python.exe -m lumina_lite.main
 ```
 
-后端依赖：
+## 测试
 
 ```powershell
-cd python_backend
-python -m venv venv
-.\venv\Scripts\activate
-pip install -r requirements.txt
+python -m compileall -q lumina_lite
+python -m pytest tests\test_lumina_lite_runtime.py -q
 ```
 
-常用检查：
+## 打包
 
 ```powershell
-npm run lint
-npx tsc --noEmit
-python -m compileall -q python_backend
+powershell -ExecutionPolicy Bypass -File scripts\build_lite.ps1
 ```
 
-完整构建：
+兼容构建入口也已切到 Lite：
 
 ```powershell
+.\build_release.ps1
 npm run build
 ```
 
-注意：当前 `npm run build` 会先执行后端打包脚本。如果本机 Python 是 3.10，可能因 `datetime.UTC` 不存在而失败。使用 Python 3.11+，或把打包脚本改为 `datetime.timezone.utc`。
+输出：
 
-## 开发原则
+```text
+dist_lite/LuminaLite/LuminaLite.exe
+```
 
-- 新功能必须服务“有温度的 AI 伴侣”这个主线。
-- 不为了扩展性恢复插件生态。
-- 不为了趣味性恢复游戏化数值。
-- 不恢复多角色和多形象运行时。
-- 长期产品边界保留在这个 README；重构执行边界见 `docs/companion-runtime-refactor.md`。
-- `AGENTS.md` 是给编码 Agent 的工作规则，不属于产品文档。
+打包产物 smoke test：
+
+```powershell
+$env:QT_QPA_PLATFORM="offscreen"
+$env:LUMINA_LITE_SMOKE_MS="300"
+.\dist_lite\LuminaLite\LuminaLite.exe
+```
+
+## 重构原则
+
+- 一个 CompanionRuntime，不做两套聊天流程。
+- 两个窗口共享同一套 runtime。
+- Markdown 文件是长期记忆唯一真源。
+- 索引和缓存可以删除重建，不能成为真源。
+- 图片帧角色基座替代 Live2D 主链路。
+- STT、TTS、Vision 都是可选能力。
+- 没有语音和视觉能力时，文本聊天仍可用。
+- 迁移完成后删除旧架构，不保留兼容层。

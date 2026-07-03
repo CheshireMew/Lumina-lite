@@ -1,0 +1,9 @@
+Pillow>=10.0.0
+numpy>=1.26.0
+torch
+torchvision
+transformers
+huggingface_hub
+timm
+safetensors
+einops

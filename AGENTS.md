@@ -1,25 +1,72 @@
 # Repository Guidelines
 
 ## 项目结构与模块组织
-`app/` 为 Electron + React 前端，`python_backend/` 为 FastAPI 核心服务，`public/` 与 `assets/` 存放静态资源与模型文件，`docs/` 记录架构说明，`scripts/` 提供构建与校验脚本。构建产物集中在 `dist/`、`dist-electron/`、`dist_backend/`，请避免手改。
+
+当前主线是 Lumina Lite：
+
+- `lumina_lite/`：Python + PySide6 本地原生桌面应用。
+- `lumina_lite/desktop/`：透明角色窗口、聊天控制台、托盘、设置和记忆面板。
+- `lumina_lite/companion/`：`CompanionRuntime`、对话回合、上下文和事件。
+- `lumina_lite/avatar/`：图片帧角色基座和 manifest。
+- `lumina_lite/memory/`：Markdown 记忆真源、索引和读写服务。
+- `lumina_lite/providers/`：LLM、STT、TTS、Vision provider。
+- `config/lumina-lite.example.toml`：Lite 配置示例。
+- `scripts/`：Lite 环境、启动和打包脚本。
+- `tests/`：Lite 测试。
+
+旧 Electron、React、FastAPI、PostgreSQL、Live2D 主线已经删除，不要恢复兼容入口。
 
 ## 构建、测试与开发命令
-- `npm install`：安装前端依赖。
-- `npm run dev`：启动前端开发服务（Vite）。
-- `.\start_lumina.ps1`：一键启动数据库、后端与桌面端（Windows）。
-- `npm run build`：校验构建、编译 TypeScript、打包 Electron。
-- `npm run lint`：运行 ESLint。
-- `npm run verify-build`：执行 `scripts/verify_build.py` 进行构建前检查。
-- `npm run gen-types`：运行 `scripts/generate_api_client.ps1` 生成类型。
+
+- `powershell -ExecutionPolicy Bypass -File scripts/setup_lite_env.ps1`：安装 Lite 运行和打包依赖到 `.venv-lite`。
+- `powershell -ExecutionPolicy Bypass -File scripts/start_lite.ps1`：启动 Lite 应用。
+- `.\start_lumina.ps1`：兼容启动入口，实际转到 Lite。
+- `python -m compileall -q lumina_lite`：Python 编译检查。
+- `python -m pytest tests/test_lumina_lite_runtime.py -q`：运行 Lite 测试。
+- `npm run lint`：等价于 Lite 编译检查。
+- `npm test`：等价于 Lite 测试。
+- `npm run build` 或 `powershell -ExecutionPolicy Bypass -File scripts/build_lite.ps1`：PyInstaller 打包。
 
 ## 编码风格与命名约定
-遵循 `.editorconfig`：默认 4 空格缩进，`*.json`/`*.yml`/`*.md` 使用 2 空格，换行符为 LF。前端组件使用 PascalCase，变量与函数使用 camelCase；Python 模块与函数使用 snake_case。新增配置项放在 `config/`，避免散落。
+
+遵循 `.editorconfig`：默认 4 空格缩进，`*.json`/`*.yml`/`*.md` 使用 2 空格，换行符为 LF。
+
+Python 模块与函数使用 `snake_case`，类使用 `PascalCase`。配置项集中放在 `config/` 或 `lumina_lite/config/`，不要散落到 UI 或 provider 内。
 
 ## 测试指南
-当前测试以手工与脚本验证为主。`test/emotion_test.ts` 用于在浏览器控制台验证 Live2D 情感触发，请按文件内说明操作。提交前至少运行 `npm run lint`，若改动后端逻辑，请启动本地服务进行回归验证。
 
-## 提交与合并请求规范
-Git 历史使用 Conventional Commits 风格：`feat`/`fix`/`refactor`/`chore`/`docs`，可带 scope，例如 `feat(stt): ...`。PR 需包含变更说明、测试步骤、关联 Issue；涉及 UI/交互请附截图或录屏。
+提交前至少运行：
+
+```powershell
+python -m compileall -q lumina_lite
+python -m pytest tests/test_lumina_lite_runtime.py -q
+```
+
+涉及窗口、打包或资源路径时，还要运行：
+
+```powershell
+$env:QT_QPA_PLATFORM="offscreen"
+$env:LUMINA_LITE_SMOKE_MS="300"
+.\.venv-lite\Scripts\python.exe -m lumina_lite.main
+npm run build
+```
+
+## 架构原则
+
+- 一个 `CompanionRuntime`，不要新增第二套聊天入口。
+- 两个窗口共享同一个 runtime。
+- Markdown 文件是长期记忆唯一真源。
+- 图片帧角色基座替代旧形象运行时。
+- STT、TTS、Vision 是可选 provider；关闭时文本聊天必须可用。
+- 打包产物必须来自 `scripts/build_lite.ps1`。
+- 不恢复旧前端、旧后端、旧数据库、旧动态资源运行时。
+
+## 夜希图片抠图
+
+处理夜希绿幕立绘或动作帧时，先阅读 `docs/yexi_cutout_pipeline.md`。`scripts/yexi_extract_video_motion.py` 只负责抽取原始 PNG 帧，不负责抠图；`scripts/yexi_finalize_cutout.py` 直接从 `--green-source` 绿幕图生成连续 alpha，并做前景反推、手指/皮肤混绿清理、`0.42px` 轻 feather、头发细丝保护。当前通过标准是：第一次抠绿色时就保留干净边缘，头发细丝优先不断裂，允许少量暗绿/蓝绿作为发丝颜色，只轻压明显凸出的绿色。不要把 `protected_v2` / `protected_v3` 这类全局反混合试验版当作推荐流程。
 
 ## 安全与配置提示
-`.env` 用于本地 API Key，不要提交到仓库。数据库文件属于本地状态，变更前请备份。运行脚本需确保已安装 Node.js、Python 与 PostgreSQL。
+
+不要提交真实 API Key。远程 LLM key 推荐通过 `LUMINA_LITE_LLM_API_KEY` 注入，或写入本地未跟踪的 `config/lumina-lite.toml`。
+
+下载、安装和构建缓存优先放在项目目录下，例如 `.venv-lite`、`.pip-cache`、`.pyinstaller-cache`。

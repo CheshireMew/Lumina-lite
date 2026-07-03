@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+import json
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from lumina_lite.companion.context import CompanionContext
+from lumina_lite.companion.context_pack import ContextPack
+
+
+POLLINATIONS_AUTH_BASE_URL = "https://gen.pollinations.ai/v1"
+POLLINATIONS_ANONYMOUS_CHAT_URL = "https://text.pollinations.ai/openai"
+
+
+class PollinationsLLMProvider:
+    provider_id = "pollinations"
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        base_url: str = POLLINATIONS_AUTH_BASE_URL,
+        api_key: str = "",
+        anonymous_url: str = POLLINATIONS_ANONYMOUS_CHAT_URL,
+        temperature: float = 0.7,
+        top_p: float = 1.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        timeout: float = 120.0,
+    ) -> None:
+        self.model = model
+        self.base_url = (base_url or POLLINATIONS_AUTH_BASE_URL).rstrip("/")
+        clean_api_key = api_key.strip()
+        self.api_key = "" if clean_api_key.lower() in {"none", "null"} else clean_api_key
+        self.anonymous_url = anonymous_url
+        self.temperature = temperature
+        self.top_p = top_p
+        self.presence_penalty = presence_penalty
+        self.frequency_penalty = frequency_penalty
+        self.timeout = timeout
+
+    def generate_reply(self, context: CompanionContext, pack: ContextPack) -> str:
+        payload = {
+            "model": self.model,
+            "messages": self._messages(context, pack),
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "presence_penalty": self.presence_penalty,
+            "frequency_penalty": self.frequency_penalty,
+            "stream": False,
+        }
+        request = Request(
+            self._chat_url(),
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=self._headers(),
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Pollinations request failed: HTTP {exc.code}: {detail}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Pollinations request failed: {exc.reason}") from exc
+
+        return str(data["choices"][0]["message"].get("content") or "").strip()
+
+    def _messages(self, context: CompanionContext, pack: ContextPack) -> list[dict[str, str]]:
+        system_parts = [
+            "你是 Lumina Lite，一个本地优先的 AI 伴侣。用自然、简洁的中文回复。",
+            f"当前用户名：{context.user_name}",
+        ]
+        if pack.memory_context.strip():
+            system_parts.append("长期记忆：\n" + pack.memory_context.strip())
+        if pack.recent_turns.strip():
+            system_parts.append("最近对话：\n" + pack.recent_turns.strip())
+
+        return [
+            {"role": "system", "content": "\n\n".join(system_parts)},
+            {"role": "user", "content": pack.user_message},
+        ]
+
+    def _chat_url(self) -> str:
+        if not self.api_key:
+            return self.anonymous_url
+        return f"{self.base_url}/chat/completions"
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
