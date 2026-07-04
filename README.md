@@ -28,7 +28,9 @@ Python 本地原生桌面应用
 - `MarkdownMemoryStore`：Markdown 记忆真源。
 - `PollinationsLLMProvider`：OpenAI-compatible 远程 LLM provider。
 - `none` STT/TTS/Vision provider：可选能力关闭时的正式降级边界。
-- `sapi` TTS provider：Windows 自带语音能力，不需要本地大模型。
+- `edge` TTS provider：在线 Edge TTS，默认语音输出。
+- `sapi` TTS provider：Windows 自带语音能力，作为备用方案。
+- `sensevoice` STT provider：麦克风采集、VAD 分句和 SenseVoice 离线转写。
 - `scripts/build_lite.ps1`：PyInstaller 打包入口。
 
 旧 Electron/React/FastAPI/PostgreSQL/Live2D 主线已经从默认产品代码中删除。后续只在 [docs/companion-runtime-refactor.md](docs/companion-runtime-refactor.md) 中保留历史迁移边界说明。
@@ -76,7 +78,7 @@ https://text.pollinations.ai/openai
 如果你要切到带 key 的兼容接口，可以用环境变量提供 key：
 
 ```powershell
-$env:LUMINA_LITE_LLM_API_KEY="sk_..."
+$env:LUMINA_LITE_LLM_API_KEY="your_api_key_here"
 ```
 
 也可以复制并编辑：
@@ -85,11 +87,31 @@ $env:LUMINA_LITE_LLM_API_KEY="sk_..."
 Copy-Item config\lumina-lite.example.toml config\lumina-lite.toml
 ```
 
-## 可选 TTS
+## 语音输出
 
-Windows 上可以在设置里把 TTS 从 `none` 改为 `sapi`。这会使用系统自带 `SAPI.SpVoice` 朗读回复，不需要下载语音模型。
+默认使用 `edge`。这会调用 Edge TTS 在线合成，默认音色是 `zh-CN-XiaoxiaoNeural`，质量比 Windows SAPI 更自然，但需要网络。
+
+Windows SAPI 仍可在设置里选择为 `sapi`，它不需要网络，但声音比较像系统朗读。
 
 当前语音播放是同步的，但运行在后台对话线程里，不会卡住 Qt 主界面。后续如果迁入更重的 TTS，再放入独立 worker。
+
+## 语音输入
+
+默认 STT provider 是 `sensevoice`。麦克风按钮会启动本机麦克风采集，VAD 检测到一句话结束后交给 SenseVoice 转写，转写文本会走同一个 `CompanionRuntime` 聊天入口。
+
+首次使用时如果缺少模型，SenseVoice 模型会下载到项目目录下：
+
+```text
+data/models/sense-voice/
+```
+
+依赖由 Lite 环境脚本安装，pip 缓存仍放在项目 `.pip-cache`：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup_lite_env.ps1
+```
+
+如果麦克风不是系统默认设备，可以在设置页 `Voice` 里填写设备名；留空时使用系统默认麦克风。
 
 ## 人物形象
 

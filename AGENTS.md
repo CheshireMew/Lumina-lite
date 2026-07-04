@@ -63,7 +63,7 @@ npm run build
 
 ## 夜希图片抠图
 
-处理夜希绿幕立绘或动作帧时，先阅读 `docs/yexi_cutout_pipeline.md`。`scripts/yexi_extract_video_motion.py` 只负责抽取原始 PNG 帧，不负责抠图；`scripts/yexi_finalize_cutout.py` 直接从 `--green-source` 绿幕图生成连续 alpha，并做前景反推、手指/皮肤混绿清理、`0.42px` 轻 feather、头发细丝保护。当前通过标准是：第一次抠绿色时就保留干净边缘，头发细丝优先不断裂，允许少量暗绿/蓝绿作为发丝颜色，只轻压明显凸出的绿色。不要把 `protected_v2` / `protected_v3` 这类全局反混合试验版当作推荐流程。
+处理夜希绿幕立绘或动作帧时，先阅读 `docs/yexi_cutout_pipeline.md`。`scripts/yexi_split_combined_motion_video.py` 负责把多个动作合成的透明 MOV 按黑帧或透明空帧分隔拆成单个动作视频；`scripts/yexi_extract_video_motion.py` 只负责抽取原始 PNG 帧，不负责抠图，默认按 `8fps` 抽帧；透明视频自带 alpha 时，抽帧后用 `scripts/yexi_postprocess_video_frames.py` 清理 `0 < alpha <= 8` 的整画布低 alpha 浮尘，并修复由黑底或预乘 alpha 导出的半透明暗边，默认不改尺寸，只有明确需要降低运行时画布尺寸时才传 `--target-height 720`；正式动作帧入库前用 `scripts/yexi_compress_avatar_frames.py` 转成 WebP，减少磁盘和打包体积，避免保留同帧 PNG+WebP 双份资源；`scripts/yexi_green_screen_cutout.py` 是绿幕/绿底抠图入口，直接从 `--green-source` 绿幕图生成连续 alpha，并做前景反推、手指/皮肤混绿清理、`0.42px` 轻 feather、头发细丝保护。当前通过标准是：第一次抠绿色时就保留干净边缘，头发细丝优先不断裂，允许少量暗绿/蓝绿作为发丝颜色，只轻压明显凸出的绿色。不要把 `protected_v2` / `protected_v3` 这类全局反混合试验版当作推荐流程。
 
 ## 安全与配置提示
 

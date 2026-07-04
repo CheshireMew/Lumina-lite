@@ -7,12 +7,14 @@ data_dir = "./data"
 start_avatar_window = false
 start_control_window = true
 avatar_always_on_top = true
+background_image = ""
 
 [companion]
 # 默认人物。可选项来自 lumina_lite/assets/characters/*/avatar.json。
 character_id = "yexi"
 user_id = "default_user"
 user_name = "User"
+system_prompt = """你是 Lumina Lite，一个本地优先的 AI 伴侣。用自然、简洁的中文回复。"""
 
 [memory]
 store = "markdown"
@@ -20,6 +22,15 @@ path = "./data/memory"
 recent_turn_limit = 20
 overflow_strategy = "slide"
 enable_embedding_index = false
+
+[audio]
+device_name = ""
+sample_rate = 16000
+frame_duration_ms = 30
+vad_aggressiveness = 3
+speech_start_threshold = 0.8
+speech_end_threshold = 0.15
+min_speech_frames = 15
 
 [providers]
 llm = "pollinations"
@@ -35,9 +46,15 @@ llm_top_p = 1.0
 llm_presence_penalty = 0.0
 llm_frequency_penalty = 0.0
 llm_thinking_enabled = false
-# 可选：Windows 自带 SAPI 语音，轻量但音色取决于系统。
-tts = "none"
-stt = "none"
+# Edge TTS 质量高于 Windows SAPI，但需要网络。
+tts = "edge"
+tts_voice = "zh-CN-XiaoxiaoNeural"
+tts_rate = "+0%"
+tts_pitch = "+0Hz"
+# SenseVoice 使用麦克风采集 + VAD，模型下载到项目 data/models 下。
+stt = "sensevoice"
+stt_device = "auto"
+stt_model_dir = "./data/models/sense-voice"
 vision = "none"
 
 [packaging]

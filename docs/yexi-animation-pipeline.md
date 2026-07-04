@@ -13,20 +13,20 @@
 主参考图：
 
 ```text
-C:/Users/Lenovo/Downloads/夜希图片集/设定集/正身图.png
+<local-assets>/夜希图片集/设定集/正身图.png
 ```
 
 辅助参考图：
 
 ```text
-C:/Users/Lenovo/Downloads/夜希图片集/设定集/三视图.png
+<local-assets>/夜希图片集/设定集/三视图.png
 ```
 
 不使用：
 
 ```text
-C:/Users/Lenovo/Downloads/夜希图片集/JSON 提示词.txt
-C:/Users/Lenovo/Downloads/夜希图片集/设定集/错误的三视图.png
+<local-assets>/夜希图片集/JSON 提示词.txt
+<local-assets>/夜希图片集/设定集/错误的三视图.png
 ```
 
 原因：`JSON 提示词.txt` 里有太多会把生成结果带偏的解释性设定，例如过度强调 Q 版、柴郡猫哲学、复杂胸饰描述。当前生成动作时只让模型看正身参考图和必要的动作说明。
@@ -79,6 +79,8 @@ GPU: NVIDIA GeForce RTX 2080 Super Max-Q 8GB
 ## 视频生成提示词原则
 
 给视频生成网站的说明要短，围绕参考图，不引入额外设定：
+
+具体动作提示词见 `docs/yexi-motion-video-prompts.md`。
 
 ```text
 请根据我上传的正身参考图，生成一段 6 秒无缝循环绿幕角色动作视频。
@@ -145,7 +147,7 @@ scripts/yexi_refine_green_edges.py
   --edge-radius 5 `
   --green-margin 7 `
   --neighbor-blend 0.35 `
-  --fps 12 `
+  --fps 8 `
   --apply
 ```
 
@@ -156,8 +158,6 @@ work/yexi-animation/edge-refine/<run-name>/<motion>/00_input/    原始正式帧
 work/yexi-animation/edge-refine/<run-name>/<motion>/01_refined/  精修结果
 work/yexi-animation/edge-refine/<run-name>/<motion>/02_qa/       QA 图
 work/yexi-animation/edge-refine/<run-name>/metrics.json          指标
-lumina_lite/assets/characters/yexi/previews/<motion>_source_preview.gif
-lumina_lite/assets/characters/yexi/previews/<motion>_contact_sheet_24.png
 ```
 
 通过标准：
@@ -208,14 +208,14 @@ space = frame：锚点按整张帧画布计算，不按 alpha bbox 计算
 推荐命令：
 
 ```powershell
-$env:HF_HOME='D:\Code\Lumina-lite\work\models\huggingface'
-$env:TRANSFORMERS_CACHE='D:\Code\Lumina-lite\work\models\huggingface\transformers'
-$env:HUGGINGFACE_HUB_CACHE='D:\Code\Lumina-lite\work\models\huggingface\hub'
+$env:HF_HOME='work\models\huggingface'
+$env:TRANSFORMERS_CACHE='work\models\huggingface\transformers'
+$env:HUGGINGFACE_HUB_CACHE='work\models\huggingface\hub'
 
 .\.venv-lite\Scripts\python.exe scripts\yexi_extract_video_motion.py `
-  --video 'C:\Users\Lenovo\Downloads\Imagine_3.mp4' `
+  --video '<local-assets>\Imagine_3.mp4' `
   --motion wave_imagine3_72_cuda `
-  --fps 12 `
+  --fps 8 `
   --layout source `
   --canvas-margin 72 `
   --device cuda `
@@ -233,8 +233,8 @@ target_frames = round(sample_duration * fps)
 
 自动抽帧。例如：
 
-- `20.083333s` 视频、`--fps 12`：自动抽 `241` 帧。
-- `6.041667s` 视频、`--fps 12`：自动抽 `72` 帧。
+- `20.083333s` 视频、`--fps 8`：自动抽约 `161` 帧。
+- `6.041667s` 视频、`--fps 8`：自动抽约 `48` 帧。
 
 只有你明确想压缩或稀疏采样时，才手动传：
 
@@ -242,7 +242,7 @@ target_frames = round(sample_duration * fps)
 --target-frames 72
 ```
 
-不要抽 36 帧却用 12fps 当最终动作，除非你就是想把 6 秒动作压成 3 秒。
+不要抽 36 帧却用 8fps 当最终动作，除非你就是想把 6 秒动作压成 4.5 秒。
 
 `--layout source` 是当前默认值，含义是：
 
@@ -290,7 +290,7 @@ metrics.json       全流程指标
 
 ```text
 lumina_lite/assets/characters/yexi/<motion>/
-lumina_lite/assets/characters/yexi/previews/<motion>_preview.gif
+work/yexi-animation/video-runs/<run-name>/qa/<motion>_preview.gif
 ```
 
 只有 QA 通过后才复制到正式资源目录。
@@ -384,8 +384,7 @@ metrics.json -> alignment.offsets
 
 ```text
 lumina_lite/assets/characters/yexi/idle/
-lumina_lite/assets/characters/yexi/previews/idle_source_preview.gif
-lumina_lite/assets/characters/yexi/previews/idle_contact_sheet_24.png
+work/yexi-animation/video-runs/idle_20s_cuda_source_layout/qa/
 ```
 
 过程目录：
@@ -397,24 +396,24 @@ work/yexi-animation/video-runs/idle_20s_cuda_source_layout
 当前正式 `idle` 帧使用 `source` layout，保留原视频画布：
 
 ```text
-source video: C:/Users/Lenovo/Downloads/idle.mp4
+source video: <local-assets>/idle.mp4
 source duration: 20.083333s
-frame size: 816x1104
-frame count: 241
-fps: 12
-duration: ~20.08s
+frame size: 533x720
+frame count: 96
+fps: 8
+duration: ~12s
 anchor ranges: foot=1.00px, torso=3.00px, bbox=4.00px
 green edge refine: edge_green 43737 -> 0
 ```
 
-注意：用户口头描述是 12s，但 `ffprobe` 读取的实际视频时长是 `20.083333s`，本次按实际长度处理。
+注意：当前正式 `idle` 按 12 秒动作处理；如果源视频时长变化，以 `ffprobe` 读取的实际采样时长和 `8fps` 重新计算帧数。
 
 `avatar.json` 中配置：
 
 ```json
 "idle": {
   "path": "idle",
-  "fps": 12,
+  "fps": 8,
   "loop": true,
   "anchor": {
     "x": 0.5,
@@ -428,7 +427,7 @@ green edge refine: edge_green 43737 -> 0
 
 ```text
 lumina_lite/assets/characters/yexi/wave/
-lumina_lite/assets/characters/yexi/previews/wave_source_preview.gif
+work/yexi-animation/video-runs/<wave-run-name>/qa/
 ```
 
 `avatar.json` 中配置：
@@ -436,7 +435,7 @@ lumina_lite/assets/characters/yexi/previews/wave_source_preview.gif
 ```json
 "wave": {
   "path": "wave",
-  "fps": 12,
+  "fps": 8,
   "loop": true,
   "fallback": "idle",
   "anchor": {
@@ -456,9 +455,9 @@ work/yexi-animation/video-runs/wave_imagine3_72_cuda_source_layout
 当前正式 `wave` 帧使用 `source` layout，保留原视频画布：
 
 ```text
-frame size: 816x1104
-frame count: 72
-fps: 12
+frame size: 533x720
+frame count: 48
+fps: 8
 duration: ~6s
 green edge refine: edge_green 8002 -> 3
 ```

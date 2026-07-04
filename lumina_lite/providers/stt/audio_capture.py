@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from lumina_lite.config.models import AudioSection
+from lumina_lite.providers.stt.vad_processor import VADProcessor
+
+try:
+    import sounddevice as sd
+except ModuleNotFoundError:  # pragma: no cover - optional runtime dependency.
+    sd = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class AudioInputDevice:
+    index: int
+    name: str
+    channels: int
+    sample_rate: int
+    hostapi: str
+
+
+def list_input_devices() -> list[AudioInputDevice]:
+    if sd is None:
+        return []
+    devices: list[AudioInputDevice] = []
+    for index, device in enumerate(sd.query_devices()):
+        if int(device["max_input_channels"]) <= 0:
+            continue
+        hostapi_name = sd.query_hostapis(device["hostapi"])["name"]
+        devices.append(
+            AudioInputDevice(
+                index=index,
+                name=str(device["name"]),
+                channels=int(device["max_input_channels"]),
+                sample_rate=int(device["default_samplerate"]),
+                hostapi=str(hostapi_name),
+            )
+        )
+    return devices
+
+
+class MicrophoneCapture:
+    def __init__(
+        self,
+        *,
+        config: AudioSection,
+        on_speech_start: Callable[[], None],
+        on_speech_end: Callable[[object], None],
+        on_status: Callable[[str], None],
+    ) -> None:
+        if sd is None:
+            raise RuntimeError("sounddevice is required for microphone capture.")
+        self.config = config
+        self.on_speech_start = on_speech_start
+        self.on_speech_end = on_speech_end
+        self.on_status = on_status
+        self.vad = VADProcessor(
+            sample_rate=config.sample_rate,
+            frame_duration_ms=config.frame_duration_ms,
+            aggressiveness=config.vad_aggressiveness,
+            speech_start_threshold=config.speech_start_threshold,
+            speech_end_threshold=config.speech_end_threshold,
+            min_speech_frames=config.min_speech_frames,
+        )
+        self.frame_size = int(config.sample_rate * config.frame_duration_ms / 1000)
+        self.stream = None
+        self.device_index = self._resolve_device_index(config.device_name)
+
+    @property
+    def is_running(self) -> bool:
+        return self.stream is not None
+
+    def start(self) -> None:
+        if self.stream is not None:
+            return
+        self.stream = sd.InputStream(
+            device=self.device_index,
+            samplerate=self.config.sample_rate,
+            channels=1,
+            dtype="float32",
+            blocksize=self.frame_size,
+            callback=self._audio_callback,
+        )
+        self.stream.start()
+        self.on_status("idle")
+
+    def stop(self) -> None:
+        if self.stream is None:
+            return
+        try:
+            self.stream.stop()
+            self.stream.close()
+        finally:
+            self.stream = None
+            self.vad.reset()
+            self.on_status("idle")
+
+    def _audio_callback(self, indata, frames: int, time_info, status) -> None:
+        if status:
+            logger.debug("Audio input status: %s", status)
+        audio_frame = indata[:, 0].copy() if getattr(indata, "ndim", 1) > 1 else indata.copy()
+        result = self.vad.process_frame(audio_frame)
+        if result.status == "speech_start":
+            self.on_speech_start()
+            self.on_status("listening")
+        elif result.status == "speech_end" and result.audio_data is not None:
+            self.on_status("thinking")
+            self.on_speech_end(result.audio_data)
+
+    def _resolve_device_index(self, device_name: str) -> int | None:
+        wanted = device_name.strip()
+        if not wanted or wanted.lower() == "auto":
+            return None
+        for device in list_input_devices():
+            if device.name == wanted:
+                return device.index
+        logger.warning("Configured audio input device was not found: %s", wanted)
+        return None

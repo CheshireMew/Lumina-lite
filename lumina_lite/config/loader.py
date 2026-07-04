@@ -17,6 +17,7 @@ from lumina_lite.config.defaults import DEFAULT_CONFIG
 from lumina_lite.config.models import (
     AppConfig,
     AppSection,
+    AudioSection,
     CompanionSection,
     DesktopSection,
     MemorySection,
@@ -50,6 +51,7 @@ def _deep_update(target: dict[str, Any], source: dict[str, Any]) -> None:
 def _build_config(data: dict[str, Any]) -> AppConfig:
     app = data["app"]
     memory = data["memory"]
+    audio = data["audio"]
     return AppConfig(
         app=AppSection(
             name=str(app.get("name", "Lumina Lite")),
@@ -64,6 +66,15 @@ def _build_config(data: dict[str, Any]) -> AppConfig:
             recent_turn_limit=int(memory.get("recent_turn_limit", 20)),
             overflow_strategy=str(memory.get("overflow_strategy", "slide")),
             enable_embedding_index=bool(memory.get("enable_embedding_index", False)),
+        ),
+        audio=AudioSection(
+            device_name=str(audio.get("device_name", "")),
+            sample_rate=int(audio.get("sample_rate", 16000)),
+            frame_duration_ms=int(audio.get("frame_duration_ms", 30)),
+            vad_aggressiveness=int(audio.get("vad_aggressiveness", 3)),
+            speech_start_threshold=float(audio.get("speech_start_threshold", 0.8)),
+            speech_end_threshold=float(audio.get("speech_end_threshold", 0.15)),
+            min_speech_frames=int(audio.get("min_speech_frames", 15)),
         ),
         providers=_build_providers(data["providers"]),
         packaging=PackagingSection(**data["packaging"]),
@@ -87,7 +98,12 @@ def _build_providers(data: dict[str, Any]) -> ProvidersSection:
         llm_presence_penalty=float(provider_data.get("llm_presence_penalty", 0.0)),
         llm_frequency_penalty=float(provider_data.get("llm_frequency_penalty", 0.0)),
         llm_thinking_enabled=bool(provider_data.get("llm_thinking_enabled", False)),
-        tts=str(provider_data.get("tts", "none")),
-        stt=str(provider_data.get("stt", "none")),
+        tts=str(provider_data.get("tts", "edge")),
+        tts_voice=str(provider_data.get("tts_voice", "zh-CN-XiaoxiaoNeural")),
+        tts_rate=str(provider_data.get("tts_rate", "+0%")),
+        tts_pitch=str(provider_data.get("tts_pitch", "+0Hz")),
+        stt=str(provider_data.get("stt", "sensevoice")),
+        stt_device=str(provider_data.get("stt_device", "auto")),
+        stt_model_dir=str(provider_data.get("stt_model_dir", "./data/models/sense-voice")),
         vision=str(provider_data.get("vision", "none")),
     )

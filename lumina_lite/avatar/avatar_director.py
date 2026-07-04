@@ -10,12 +10,23 @@ class AvatarDirector:
         self._player = sprite_player or SpritePlayer()
         self.state = "idle"
 
-    def set_state(self, state: str, *, loop: bool | None = None) -> int:
+    def set_state(
+        self,
+        state: str,
+        *,
+        loop: bool | None = None,
+        duration_ms: int | None = None,
+    ) -> int:
         selected = self._player.set_motion(state)
         self.state = selected
         frame_paths = self._player.current_frame_paths()
         anchor = self._player.current_anchor()
         fps = self._player.current_fps()
+        resolved_loop = self._player.current_loop() if loop is None else loop
+        frame_duration_ms = 0
+        if duration_ms is not None and duration_ms > 0 and len(frame_paths) > 1:
+            frame_steps = len(frame_paths) if resolved_loop else len(frame_paths) - 1
+            frame_duration_ms = max(16, round(duration_ms / max(1, frame_steps)))
         self._events.publish(
             "avatar_motion_requested",
             {
@@ -24,7 +35,9 @@ class AvatarDirector:
                 "frame_path": str(frame_paths[0]) if frame_paths else "",
                 "frame_paths": [str(path) for path in frame_paths],
                 "fps": fps,
-                "loop": self._player.current_loop() if loop is None else loop,
+                "frame_duration_ms": frame_duration_ms,
+                "duration_ms": max(0, int(duration_ms or 0)),
+                "loop": resolved_loop,
                 "anchor": {
                     "x": anchor.x,
                     "y": anchor.y,
@@ -32,4 +45,6 @@ class AvatarDirector:
                 },
             },
         )
+        if duration_ms is not None and duration_ms > 0:
+            return int(duration_ms)
         return self._player.current_duration_ms()

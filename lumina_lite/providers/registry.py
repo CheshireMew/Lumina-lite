@@ -4,6 +4,8 @@ from lumina_lite.config.models import AppConfig
 from lumina_lite.providers.llm.echo import EchoLLMProvider
 from lumina_lite.providers.llm.pollinations import PollinationsLLMProvider
 from lumina_lite.providers.stt.none import NoneSTTProvider
+from lumina_lite.providers.stt.sensevoice import SenseVoiceSTTProvider
+from lumina_lite.providers.tts.edge import EdgeTTSProvider
 from lumina_lite.providers.tts.none import NoneTTSProvider
 from lumina_lite.providers.tts.sapi import SapiTTSProvider
 from lumina_lite.providers.types import LLMProvider, STTProvider, TTSProvider, VisionProvider
@@ -37,11 +39,24 @@ class ProviderRegistry:
     def _create_stt(self, provider_id: str) -> STTProvider:
         if provider_id == "none":
             return NoneSTTProvider()
+        if provider_id == "sensevoice":
+            providers = self._config.providers
+            return SenseVoiceSTTProvider(
+                model_dir=providers.stt_model_dir,
+                device=providers.stt_device,
+            )
         raise ValueError(f"Unsupported STT provider: {provider_id}")
 
     def _create_tts(self, provider_id: str) -> TTSProvider:
         if provider_id == "none":
             return NoneTTSProvider()
+        if provider_id == "edge":
+            providers = self._config.providers
+            return EdgeTTSProvider(
+                voice=providers.tts_voice,
+                rate=providers.tts_rate,
+                pitch=providers.tts_pitch,
+            )
         if provider_id == "sapi":
             return SapiTTSProvider()
         raise ValueError(f"Unsupported TTS provider: {provider_id}")
@@ -60,10 +75,12 @@ class ProviderRegistry:
             "stt": {
                 "provider": self.stt.provider_id,
                 "available": self.stt.available,
+                "reason": getattr(self.stt, "unavailable_reason", ""),
             },
             "tts": {
                 "provider": self.tts.provider_id,
                 "available": self.tts.available,
+                "reason": getattr(self.tts, "unavailable_reason", ""),
             },
             "vision": {
                 "provider": self.vision.provider_id,

@@ -7,3 +7,6 @@ class NoneSTTProvider:
 
     def transcribe(self, audio_path: str) -> str:
         raise RuntimeError("STT is disabled.")
+
+    def transcribe_audio(self, audio_data) -> str:
+        raise RuntimeError("STT is disabled.")

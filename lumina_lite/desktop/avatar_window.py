@@ -60,11 +60,13 @@ class AvatarWindow(QWidget):
             if not frame_paths and frame_path:
                 frame_paths = [frame_path]
             fps = int(event.payload.get("fps") or 8)
+            frame_duration_ms = int(event.payload.get("frame_duration_ms") or 0)
             self._loop = bool(event.payload.get("loop", True))
             anchor_x, anchor_y = parse_anchor(event.payload.get("anchor"))
             self._set_frames(
                 [str(path) for path in frame_paths],
                 fps,
+                frame_duration_ms,
                 display_name,
                 motion,
                 anchor_x,
@@ -105,6 +107,7 @@ class AvatarWindow(QWidget):
         self,
         frame_paths: list[str],
         fps: int,
+        frame_duration_ms: int,
         display_name: str,
         motion: str,
         anchor_x: float,
@@ -121,7 +124,8 @@ class AvatarWindow(QWidget):
         self._frame_index = 0
         self._display_current_frame(display_name, motion)
         if len(self._frame_paths) > 1:
-            self._frame_timer.start(max(16, int(1000 / max(1, fps))))
+            interval_ms = frame_duration_ms if frame_duration_ms > 0 else int(1000 / max(1, fps))
+            self._frame_timer.start(max(16, interval_ms))
 
     def _advance_frame(self) -> None:
         if not self._frame_paths:

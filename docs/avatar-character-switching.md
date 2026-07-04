@@ -17,7 +17,7 @@ default_motion: idle
 lumina_lite/assets/characters/yexi/idle/
 ```
 
-这组 `idle` 来自 `C:/Users/Lenovo/Downloads/idle.mp4`，按实际长度 `20.083333s` 抽帧，12fps，共 241 帧。它是当前项目里人物表现的默认参照。
+这组 `idle` 来自动作视频抽帧，当前主线统一按 `8fps` 接入，并通过视频抽帧后处理把帧高降到 `720px`。
 
 ## 目录标准
 
@@ -50,7 +50,7 @@ lumina_lite/assets/characters/<character_id>/
   "motions": {
     "idle": {
       "path": "idle",
-      "fps": 12,
+      "fps": 8,
       "loop": true,
       "anchor": {
         "x": 0.5,

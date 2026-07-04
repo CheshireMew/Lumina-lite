@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -60,15 +61,49 @@ class PollinationsLLMProvider:
                 data = json.loads(response.read().decode("utf-8"))
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 403 and "1010" in detail:
+                detail = (
+                    f"{detail}. 当前请求被 Pollinations 的访问规则拦截；"
+                    "请确认请求头、网络或代理没有被 Cloudflare 拦截。"
+                )
             raise RuntimeError(f"Pollinations request failed: HTTP {exc.code}: {detail}") from exc
         except URLError as exc:
             raise RuntimeError(f"Pollinations request failed: {exc.reason}") from exc
 
         return str(data["choices"][0]["message"].get("content") or "").strip()
 
+    def stream_reply(self, context: CompanionContext, pack: ContextPack) -> Iterator[str]:
+        payload = {
+            "model": self.model,
+            "messages": self._messages(context, pack),
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "presence_penalty": self.presence_penalty,
+            "frequency_penalty": self.frequency_penalty,
+            "stream": True,
+        }
+        request = Request(
+            self._chat_url(),
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=self._headers(),
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                for raw_line in response:
+                    chunk = _parse_stream_line(raw_line)
+                    if chunk is not None:
+                        yield chunk
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Pollinations stream failed: HTTP {exc.code}: {detail}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Pollinations stream failed: {exc.reason}") from exc
+
     def _messages(self, context: CompanionContext, pack: ContextPack) -> list[dict[str, str]]:
         system_parts = [
-            "你是 Lumina Lite，一个本地优先的 AI 伴侣。用自然、简洁的中文回复。",
+            pack.system_prompt.strip()
+            or "你是 Lumina Lite，一个本地优先的 AI 伴侣。用自然、简洁的中文回复。",
             f"当前用户名：{context.user_name}",
         ]
         if pack.memory_context.strip():
@@ -87,7 +122,36 @@ class PollinationsLLMProvider:
         return f"{self.base_url}/chat/completions"
 
     def _headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 LuminaLite/0.1",
+        }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
+
+
+def _parse_stream_line(raw_line: bytes) -> str | None:
+    line = raw_line.decode("utf-8", errors="replace").strip()
+    if not line:
+        return None
+    if line.startswith("data:"):
+        line = line[5:].strip()
+    if line == "[DONE]":
+        return None
+    try:
+        data = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+
+    choices = data.get("choices")
+    if not choices:
+        return None
+    delta = choices[0].get("delta") or {}
+    content = delta.get("content")
+    if isinstance(content, str):
+        return content
+    message = choices[0].get("message") or {}
+    content = message.get("content")
+    return content if isinstance(content, str) else None

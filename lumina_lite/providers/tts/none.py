@@ -7,3 +7,6 @@ class NoneTTSProvider:
 
     def speak(self, text: str) -> None:
         return None
+
+    def stop(self) -> None:
+        return None

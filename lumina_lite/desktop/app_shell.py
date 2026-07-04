@@ -36,6 +36,7 @@ class DesktopShell:
             store=MarkdownMemoryStore(self.config.memory.path),
             event_bus=self.events,
             recent_turn_limit=self.config.memory.recent_turn_limit,
+            overflow_strategy=self.config.memory.overflow_strategy,
         )
         self.providers = ProviderRegistry(self.config)
         self.runtime = CompanionRuntime(

@@ -16,6 +16,7 @@ class DesktopSection:
     start_avatar_window: bool = False
     start_control_window: bool = True
     avatar_always_on_top: bool = True
+    background_image: str = ""
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,7 @@ class CompanionSection:
     character_id: str = "yexi"
     user_id: str = "default_user"
     user_name: str = "User"
+    system_prompt: str = "你是 Lumina Lite，一个本地优先的 AI 伴侣。用自然、简洁的中文回复。"
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,17 @@ class MemorySection:
     recent_turn_limit: int = 20
     overflow_strategy: str = "slide"
     enable_embedding_index: bool = False
+
+
+@dataclass(frozen=True)
+class AudioSection:
+    device_name: str = ""
+    sample_rate: int = 16000
+    frame_duration_ms: int = 30
+    vad_aggressiveness: int = 3
+    speech_start_threshold: float = 0.8
+    speech_end_threshold: float = 0.15
+    min_speech_frames: int = 15
 
 
 @dataclass(frozen=True)
@@ -47,8 +60,13 @@ class ProvidersSection:
     llm_presence_penalty: float = 0.0
     llm_frequency_penalty: float = 0.0
     llm_thinking_enabled: bool = False
-    tts: str = "none"
-    stt: str = "none"
+    tts: str = "edge"
+    tts_voice: str = "zh-CN-XiaoxiaoNeural"
+    tts_rate: str = "+0%"
+    tts_pitch: str = "+0Hz"
+    stt: str = "sensevoice"
+    stt_device: str = "auto"
+    stt_model_dir: str = "./data/models/sense-voice"
     vision: str = "none"
 
 
@@ -63,5 +81,6 @@ class AppConfig:
     desktop: DesktopSection
     companion: CompanionSection
     memory: MemorySection
+    audio: AudioSection
     providers: ProvidersSection
     packaging: PackagingSection

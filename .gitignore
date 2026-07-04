@@ -1,8 +1,12 @@
-# Python
+# Python caches and local test output
 __pycache__/
 *.py[cod]
 *.pyo
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # Lite local environments and caches
 /.venv-lite/
@@ -14,8 +18,16 @@ __pycache__/
 /dist_lite/
 *.spec.bak
 
-# Local asset experiments and generated previews
+# Local asset experiments, generated previews, and raw media
 /outputs/
+/lumina_lite/assets/**/previews/
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.wav
+*.flac
 
 # Runtime data
 /data/
@@ -23,6 +35,11 @@ __pycache__/
 /Lumina_Data/
 /work/
 /models/
+*.onnx
+*.safetensors
+*.pt
+*.pth
+*.ckpt
 *.log
 *.pid
 *.pid.lock
@@ -30,10 +47,13 @@ __pycache__/
 # Local config and secrets
 .env
 .env.test
+.env.*
 config/lumina-lite.toml
 secrets.json
 *.key
 *.pem
+*.p12
+*.pfx
 *.secret
 lumina.secret
 secrets.encrypted
@@ -46,6 +66,8 @@ node_modules/
 .DS_Store
 Thumbs.db
 .vscode/
+.idea/
+*.code-workspace
 
 # Agentic workspace
 .agent/
@@ -54,5 +76,5 @@ Thumbs.db
 .codex_tools/
 
 # Archives
-archive/
+/archive/
 openspec/

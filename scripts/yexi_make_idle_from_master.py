@@ -17,7 +17,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--source",
         type=Path,
-        default=Path("C:/Users/Lenovo/Downloads/夜希图片集/设定集/正身图.png"),
+        default=None,
+        help="Front reference image. Required when --master-rgba is not provided.",
     )
     parser.add_argument(
         "--master-rgba",
@@ -322,6 +323,8 @@ def frame_metrics(frames: list[Image.Image]) -> list[dict[str, object]]:
 
 def main() -> None:
     args = parse_args()
+    if args.master_rgba is None and args.source is None:
+        raise SystemExit("Pass --source or --master-rgba; no local machine path is assumed.")
     if args.clear_output and args.out_root.exists():
         for child in args.out_root.rglob("*"):
             if child.is_file():
@@ -356,7 +359,7 @@ def main() -> None:
     save_contact_sheet(frames, qa_dir / "contact_sheet.png")
     save_preview(frames, qa_dir, args.fps)
     metrics = {
-        "source": str(args.source),
+        "source": str(args.source) if args.source is not None else "",
         "master": master_metrics,
         "frames": frame_metrics(frames),
     }

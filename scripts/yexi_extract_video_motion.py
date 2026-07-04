@@ -23,7 +23,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--end", type=float, default=0.0, help="End time in seconds. 0 means use full video.")
     parser.add_argument("--duration", type=float, default=0.0, help="Duration in seconds. Overrides --end when > 0.")
     parser.add_argument("--target-frames", type=int, default=0)
-    parser.add_argument("--fps", type=int, default=12)
+    parser.add_argument("--fps", type=int, default=8)
     return parser.parse_args()
 
 
@@ -96,6 +96,8 @@ def extract_video_frames(
             "-vf",
             f"fps={sample_fps:.8f}",
             "-vsync",
+            "0",
+            "-start_number",
             "0",
             str(raw_dir / "frame_%04d.png"),
         ]

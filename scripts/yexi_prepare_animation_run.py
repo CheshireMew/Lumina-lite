@@ -10,8 +10,6 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 
-DEFAULT_FRONT_REFERENCE = Path("C:/Users/Lenovo/Downloads/夜希图片集/设定集/正身图.png")
-DEFAULT_VIEW_REFERENCE = Path("C:/Users/Lenovo/Downloads/夜希图片集/设定集/三视图.png")
 DEFAULT_OUTPUT_ROOT = Path("work/yexi-animation")
 DEFAULT_KEY = "#00FF00"
 PROPORTION_CONTRACT = (
@@ -110,8 +108,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Prepare a high-quality Yexi animation-strip run folder."
     )
-    parser.add_argument("--front-reference", type=Path, default=DEFAULT_FRONT_REFERENCE)
-    parser.add_argument("--view-reference", type=Path, default=DEFAULT_VIEW_REFERENCE)
+    parser.add_argument("--front-reference", type=Path, required=True)
+    parser.add_argument("--view-reference", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--run-id", default="")
     parser.add_argument("--frame-width", type=int, default=1024)

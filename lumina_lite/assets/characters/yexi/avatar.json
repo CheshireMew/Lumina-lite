@@ -6,7 +6,7 @@
   "motions": {
     "idle": {
       "path": "idle",
-      "fps": 12,
+      "fps": 8,
       "loop": true,
       "anchor": {
         "x": 0.5,
@@ -22,31 +22,43 @@
     },
     "listening": {
       "path": "listening",
-      "fps": 12,
+      "fps": 8,
       "loop": true,
       "fallback": "idle"
     },
     "thinking": {
       "path": "thinking",
-      "fps": 12,
+      "fps": 8,
+      "loop": true,
+      "fallback": "idle"
+    },
+    "sad": {
+      "path": "sad",
+      "fps": 8,
+      "loop": true,
+      "fallback": "idle"
+    },
+    "sleepy": {
+      "path": "sleepy",
+      "fps": 8,
       "loop": true,
       "fallback": "idle"
     },
     "speaking": {
       "path": "speaking",
-      "fps": 12,
+      "fps": 8,
       "loop": true,
       "fallback": "idle"
     },
     "happy": {
       "path": "happy",
-      "fps": 12,
+      "fps": 8,
       "loop": false,
       "fallback": "idle"
     },
     "wave": {
       "path": "wave",
-      "fps": 12,
+      "fps": 8,
       "loop": true,
       "fallback": "idle",
       "anchor": {

@@ -8,3 +8,4 @@ class ContextPack:
     memory_context: str
     recent_turns: str
     user_message: str
+    system_prompt: str = ""

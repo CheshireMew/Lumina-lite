@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QFrame,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QTabWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -23,6 +25,7 @@ from PySide6.QtWidgets import (
 from lumina_lite.avatar.registry import list_avatar_characters
 from lumina_lite.config.models import AppConfig
 from lumina_lite.config.writer import save_config
+from lumina_lite.providers.stt.audio_capture import list_input_devices
 
 
 PRESET_PROVIDERS = {
@@ -53,8 +56,7 @@ class SettingsDialog(QDialog):
             "general": 0,
             "character": 1,
             "voice": 2,
-            "voiceprint": 3,
-            "llm": 4,
+            "llm": 3,
         }.get(tab_id, 0)
         self.tabs.setCurrentIndex(index)
 
@@ -136,7 +138,6 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(_scrollable(self._general_tab()), "General")
         self.tabs.addTab(_scrollable(self._character_tab()), "Character")
         self.tabs.addTab(_scrollable(self._voice_tab()), "Voice")
-        self.tabs.addTab(_scrollable(self._voiceprint_tab()), "Voiceprint")
         self.tabs.addTab(_scrollable(self._llm_tab()), "LLM")
         root.addWidget(self.tabs, 1)
 
@@ -171,13 +172,18 @@ class SettingsDialog(QDialog):
         layout.setVerticalSpacing(16)
         self.user_name = QLineEdit(self._config.companion.user_name)
         self.memory_path = QLineEdit(str(self._config.memory.path))
-        self.background_image = QLineEdit("")
-        self.high_dpi = QCheckBox("Enable high DPI avatar rendering")
-        self.high_dpi.setChecked(True)
+        self.background_image = QLineEdit(self._config.desktop.background_image)
+        browse_background = QPushButton("Browse")
+        browse_background.setObjectName("plainButton")
+        browse_background.clicked.connect(self._browse_background_image)
+        background_row = QHBoxLayout()
+        background_row.addWidget(self.background_image, 1)
+        background_row.addWidget(browse_background)
+        background_widget = QWidget()
+        background_widget.setLayout(background_row)
         layout.addRow(_section("Profile"), QLabel(""))
         layout.addRow("User Name", self.user_name)
-        layout.addRow("Background Image", self.background_image)
-        layout.addRow("Avatar High DPI", self.high_dpi)
+        layout.addRow("Background Image", background_widget)
         layout.addRow(_section("Memory"), QLabel(""))
         layout.addRow("Memory Store", QLabel(self._config.memory.store))
         layout.addRow("Memory Path", self.memory_path)
@@ -203,8 +209,33 @@ class SettingsDialog(QDialog):
             self.character_id.addItem(self._config.companion.character_id, self._config.companion.character_id)
         layout.addRow(_section("Character"), QLabel(""))
         layout.addRow("Current Character", self.character_id)
+        self.system_prompt = QTextEdit()
+        self.system_prompt.setPlainText(self._config.companion.system_prompt)
+        self.system_prompt.setMinimumHeight(130)
+        self.system_prompt.setStyleSheet(
+            """
+            QTextEdit {
+                border-radius: 12px;
+                border: 1px solid rgba(236, 72, 153, 55);
+                background: rgba(255, 255, 255, 150);
+                padding: 8px 10px;
+                color: #374151;
+            }
+            """
+        )
+        layout.addRow("System Prompt", self.system_prompt)
         layout.addRow("Switching", _wrap_label("保存后重启生效。新增人物时，把角色目录放到 assets/characters，并提供 avatar.json。"))
         return tab
+
+    def _browse_background_image(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择背景图片",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        if path:
+            self.background_image.setText(path)
 
     def _voice_tab(self) -> QWidget:
         tab = QWidget()
@@ -212,21 +243,49 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(34, 30, 34, 30)
         layout.setVerticalSpacing(16)
         self.tts = QComboBox()
-        self.tts.addItems(["none", "sapi"])
+        self.tts.addItems(["none", "edge", "sapi"])
         self.tts.setCurrentText(self._config.providers.tts)
+        self.tts_voice = QLineEdit(self._config.providers.tts_voice)
+        self.tts_rate = QLineEdit(self._config.providers.tts_rate)
+        self.tts_pitch = QLineEdit(self._config.providers.tts_pitch)
+        self.stt = QComboBox()
+        self.stt.addItems(["none", "sensevoice"])
+        self.stt.setCurrentText(self._config.providers.stt)
+        self.audio_device_name = QComboBox()
+        self.audio_device_name.addItem("系统默认麦克风", "")
+        devices = list_input_devices()
+        for device in devices:
+            self.audio_device_name.addItem(
+                f"{device.name} ({device.hostapi}, {device.channels}ch)",
+                device.name,
+            )
+        if not devices:
+            self.audio_device_name.addItem("未检测到输入设备", "")
+        current_device_index = self.audio_device_name.findData(self._config.audio.device_name)
+        if current_device_index < 0 and self._config.audio.device_name:
+            self.audio_device_name.addItem(
+                f"{self._config.audio.device_name} (当前未检测到)",
+                self._config.audio.device_name,
+            )
+            current_device_index = self.audio_device_name.count() - 1
+        if current_device_index >= 0:
+            self.audio_device_name.setCurrentIndex(current_device_index)
+        self.speech_start_threshold = _double_spin(0.1, 1.0, 0.05, self._config.audio.speech_start_threshold)
+        self.speech_end_threshold = _double_spin(0.07, 1.0, 0.05, self._config.audio.speech_end_threshold)
+        self.min_speech_frames = QSpinBox()
+        self.min_speech_frames.setRange(5, 100)
+        self.min_speech_frames.setValue(self._config.audio.min_speech_frames)
         layout.addRow(_section("Voice"), QLabel(""))
         layout.addRow("TTS Provider", self.tts)
-        layout.addRow("STT Provider", QLabel(self._config.providers.stt))
-        layout.addRow("Voice Status", QLabel("none 时文本聊天仍可用。"))
-        return tab
-
-    def _voiceprint_tab(self) -> QWidget:
-        tab = QWidget()
-        layout = QFormLayout(tab)
-        layout.setContentsMargins(34, 30, 34, 30)
-        layout.setVerticalSpacing(16)
-        layout.addRow(_section("Voiceprint"), QLabel(""))
-        layout.addRow("Status", QLabel("Lite 版暂未启用声纹识别。"))
+        layout.addRow("TTS Voice", self.tts_voice)
+        layout.addRow("TTS Rate", self.tts_rate)
+        layout.addRow("TTS Pitch", self.tts_pitch)
+        layout.addRow("STT Provider", self.stt)
+        layout.addRow("Input Device", self.audio_device_name)
+        layout.addRow("Speech Start", self.speech_start_threshold)
+        layout.addRow("Speech End", self.speech_end_threshold)
+        layout.addRow("Min Frames", self.min_speech_frames)
+        layout.addRow("Voice Status", QLabel("选择系统默认麦克风通常最稳，保存后重启生效。"))
         return tab
 
     def _llm_tab(self) -> QWidget:
@@ -349,6 +408,9 @@ class SettingsDialog(QDialog):
             self._config,
             character_id=str(self.character_id.currentData() or self._config.companion.character_id),
             user_name=self.user_name.text().strip() or self._config.companion.user_name,
+            system_prompt=self.system_prompt.toPlainText().strip()
+            or self._config.companion.system_prompt,
+            background_image=self.background_image.text().strip(),
             memory_path=self.memory_path.text().strip() or str(self._config.memory.path),
             llm=self.llm.currentText(),
             llm_model=self.llm_model.text().strip() or self._config.providers.llm_model,
@@ -364,6 +426,14 @@ class SettingsDialog(QDialog):
             llm_frequency_penalty=self.frequency_penalty.value(),
             llm_thinking_enabled=self.thinking_enabled.isChecked(),
             tts=self.tts.currentText(),
+            tts_voice=self.tts_voice.text().strip() or self._config.providers.tts_voice,
+            tts_rate=self.tts_rate.text().strip() or self._config.providers.tts_rate,
+            tts_pitch=self.tts_pitch.text().strip() or self._config.providers.tts_pitch,
+            stt=self.stt.currentText(),
+            audio_device_name=str(self.audio_device_name.currentData() or ""),
+            speech_start_threshold=self.speech_start_threshold.value(),
+            speech_end_threshold=self.speech_end_threshold.value(),
+            min_speech_frames=self.min_speech_frames.value(),
         )
         QMessageBox.information(self, "Settings", f"已保存到 {path}，重启后生效。")
 

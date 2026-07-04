@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from html import escape
+import queue
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRect, Qt, QThread, QTimer, Signal
@@ -10,8 +12,9 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QPushButton,
-    QTextEdit,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -22,6 +25,7 @@ from lumina_lite.desktop.event_bridge import QtEventBridge
 from lumina_lite.desktop.widgets.avatar_frame_view import AvatarFrameView, parse_anchor
 from lumina_lite.desktop.widgets.memory_dialog import MemoryDialog
 from lumina_lite.desktop.widgets.settings_dialog import SettingsDialog
+from lumina_lite.providers.stt.audio_capture import MicrophoneCapture
 
 
 class TurnThread(QThread):
@@ -37,10 +41,69 @@ class TurnThread(QThread):
         self.finished_text.emit()
 
 
+class VoiceInputThread(QThread):
+    transcript_ready = Signal(str)
+    status_changed = Signal(str)
+    error_text = Signal(str)
+
+    def __init__(self, *, runtime: CompanionRuntime) -> None:
+        super().__init__()
+        self._runtime = runtime
+        self._audio_queue: queue.Queue[object] = queue.Queue()
+        self._capture: MicrophoneCapture | None = None
+
+    def run(self) -> None:
+        if not self._runtime.stt_available():
+            reason = self._runtime.stt_unavailable_reason() or "STT provider is unavailable."
+            self.error_text.emit(reason)
+            return
+
+        try:
+            self._capture = MicrophoneCapture(
+                config=self._runtime.config.audio,
+                on_speech_start=lambda: self.status_changed.emit("listening"),
+                on_speech_end=self._audio_queue.put,
+                on_status=self.status_changed.emit,
+            )
+            self._capture.start()
+        except Exception as exc:
+            self.error_text.emit(str(exc))
+            return
+
+        try:
+            while not self.isInterruptionRequested():
+                try:
+                    audio_data = self._audio_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if self.isInterruptionRequested():
+                    break
+                try:
+                    self.status_changed.emit(
+                        "transcribing" if self._runtime.stt_model_ready() else "loading_model"
+                    )
+                    text = self._runtime.transcribe_user_audio(audio_data)
+                except Exception as exc:
+                    self.error_text.emit(str(exc))
+                    self.status_changed.emit("idle")
+                    continue
+                if text:
+                    self.transcript_ready.emit(text)
+                else:
+                    self.status_changed.emit("empty")
+                self.status_changed.emit("idle")
+        finally:
+            if self._capture is not None:
+                self._capture.stop()
+            self.status_changed.emit("idle")
+
+
 class StageWidget(QWidget):
-    def __init__(self) -> None:
+    def __init__(self, background_image: str = "") -> None:
         super().__init__()
         self._avatar_overlay: QWidget | None = None
+        self._background_path = Path(background_image).expanduser() if background_image else None
+        self._background_pixmap = QPixmap(str(self._background_path)) if self._background_path else QPixmap()
 
     def set_avatar_overlay(self, widget: QWidget) -> None:
         self._avatar_overlay = widget
@@ -56,6 +119,19 @@ class StageWidget(QWidget):
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        if not self._background_pixmap.isNull():
+            scaled = self._background_pixmap.scaled(
+                self.size(),
+                Qt.KeepAspectRatioByExpanding,
+                Qt.SmoothTransformation,
+            )
+            x = (self.width() - scaled.width()) // 2
+            y = (self.height() - scaled.height()) // 2
+            painter.drawPixmap(x, y, scaled)
+            painter.fillRect(self.rect(), QColor(255, 255, 255, 26))
+            super().paintEvent(event)
+            return
+
         gradient = QLinearGradient(0, 0, self.width(), self.height())
         gradient.setColorAt(0.0, QColor("#eef2ff"))
         gradient.setColorAt(0.52, QColor("#fae8ff"))
@@ -149,6 +225,8 @@ class IconButton(QPushButton):
             painter.drawRoundedRect(8, 12, 19, 15, 3, 3)
             painter.drawRect(12, 9, 7, 3)
             painter.drawEllipse(14, 15, 7, 7)
+        elif self._icon_name == "stop":
+            painter.drawRoundedRect(10, 10, 14, 14, 3, 3)
 
 
 class SendButton(QPushButton):
@@ -186,10 +264,14 @@ class ControlWindow(QMainWindow):
         super().__init__()
         self._runtime = runtime
         self._turn_thread: TurnThread | None = None
+        self._voice_thread: VoiceInputThread | None = None
+        self._pending_voice_text = ""
+        self._voice_status = ""
         self._event_bridge = QtEventBridge(self)
         self._event_bridge.event_received.connect(self.handle_event)
         self._assistant_text = ""
         self._reasoning_text = ""
+        self._messages: list[dict[str, str]] = []
         self._frame_paths: list[str] = []
         self._frame_index = 0
         self._loop = True
@@ -216,17 +298,27 @@ class ControlWindow(QMainWindow):
             self._refresh_capabilities()
         elif event.type == "turn_started":
             self._assistant_text = ""
+            self._set_status("正在思考", "thinking")
             self._show_chat_panel()
         elif event.type == "user_message_recorded":
             content = str(event.payload.get("content", ""))
-            self._append_message("You", content)
+            self._append_message("你", content, role="user")
+        elif event.type == "assistant_message_started":
+            self._append_message("Lumina", "", role="assistant")
         elif event.type == "assistant_message_delta":
             content = str(event.payload.get("content", ""))
             self._assistant_text = content
-            self._append_message("Lumina", content, replace_last_lumina=True)
+            self._append_message("Lumina", content, role="assistant", replace_last_lumina=True)
+        elif event.type == "assistant_message_interrupted":
+            self._set_status("已中断", "idle")
+        elif event.type == "turn_status":
+            self._set_status(
+                str(event.payload.get("message") or ""),
+                str(event.payload.get("status") or "idle"),
+            )
         elif event.type == "runtime_error":
             message = str(event.payload.get("message", ""))
-            self._append_message("System", message)
+            self._append_message("系统", message, role="system")
         elif event.type == "memory_turn_recorded":
             pass
         elif event.type == "turn_finished":
@@ -236,7 +328,7 @@ class ControlWindow(QMainWindow):
         self._event_bridge.post(event)
 
     def _build_stage(self) -> None:
-        root = StageWidget()
+        root = StageWidget(self._runtime.config.desktop.background_image)
         root.setObjectName("stage")
         stage_layout = QVBoxLayout(root)
         stage_layout.setContentsMargins(28, 24, 28, 34)
@@ -270,11 +362,11 @@ class ControlWindow(QMainWindow):
         llm = RoundToolButton("brain", "LLM Configuration", QColor(76, 175, 80, 58))
         memory = RoundToolButton("book", "Memory", QColor(45, 212, 191, 72))
         settings = RoundToolButton("settings", "Settings", QColor(96, 165, 250, 82))
-        motion = RoundToolButton("activity", "Wave", QColor(216, 180, 254, 108))
+        motion = RoundToolButton("activity", "动作", QColor(216, 180, 254, 108))
         llm.clicked.connect(self._show_llm_settings)
         memory.clicked.connect(self._show_memory)
         settings.clicked.connect(self._show_settings)
-        motion.clicked.connect(self._play_wave_motion)
+        motion.clicked.connect(lambda: self._show_motion_menu(motion))
         for button in (llm, memory, settings, motion):
             layout.addWidget(button)
         layout.addStretch(1)
@@ -293,7 +385,7 @@ class ControlWindow(QMainWindow):
                 border-top-left-radius: 24px;
                 border-top-right-radius: 24px;
             }
-            QTextEdit {
+            QTextBrowser {
                 background: transparent;
                 border: none;
                 color: #374151;
@@ -305,7 +397,7 @@ class ControlWindow(QMainWindow):
         )
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.chat = QTextEdit()
+        self.chat = QTextBrowser()
         self.chat.setReadOnly(True)
         layout.addWidget(self.chat)
         return panel
@@ -335,27 +427,33 @@ class ControlWindow(QMainWindow):
         layout.setContentsMargins(18, 8, 10, 8)
         layout.setSpacing(10)
 
+        self.status_label = QLabel("就绪")
+        self.status_label.setObjectName("statusPill")
+        self.status_label.setFixedHeight(34)
+        self.status_label.setMinimumWidth(92)
+        self.status_label.setAlignment(Qt.AlignCenter)
+
         self.input = QLineEdit()
         self.input.setPlaceholderText("Talk directly to Lumina...")
         self.input.returnPressed.connect(self._send_message)
 
         self.voice_button = IconButton("mic", "语音输入")
-        self.voice_button.clicked.connect(
-            lambda: self._append_message("System", "语音能力未安装时保持文本聊天可用。")
-        )
+        self.voice_button.setCheckable(True)
+        self.voice_button.clicked.connect(self._toggle_voice_input)
 
-        self.image_button = IconButton("camera", "图片理解")
-        self.image_button.clicked.connect(
-            lambda: self._append_message("System", "视觉能力未安装时保持文本聊天可用。")
-        )
+        self.stop_button = IconButton("stop", "中断")
+        self.stop_button.clicked.connect(self._interrupt_turn)
+        self.stop_button.setEnabled(False)
 
         self.send_button = SendButton()
         self.send_button.clicked.connect(self._send_message)
 
+        layout.addWidget(self.status_label)
         layout.addWidget(self.input, 1)
         layout.addWidget(self.voice_button)
-        layout.addWidget(self.image_button)
+        layout.addWidget(self.stop_button)
         layout.addWidget(self.send_button)
+        self._set_status("就绪", "idle")
         return bar
 
     def _send_message(self) -> None:
@@ -363,36 +461,191 @@ class ControlWindow(QMainWindow):
         if not text:
             return
         self.input.clear()
+        self._submit_text(text)
+
+    def _submit_text(self, text: str, *, queue_if_busy: bool = False) -> None:
+        if self._turn_thread is not None and self._turn_thread.isRunning():
+            if queue_if_busy:
+                self._pending_voice_text = text
+                self._set_status("已转写，等待发送", "thinking")
+            else:
+                self.input.setText(text)
+            return
         self._set_turn_running(True)
         self._turn_thread = TurnThread(runtime=self._runtime, text=text)
-        self._turn_thread.finished_text.connect(lambda: self._set_turn_running(False))
+        self._turn_thread.finished_text.connect(self._handle_turn_finished)
         self._turn_thread.finished_text.connect(self._turn_thread.deleteLater)
         self._turn_thread.start()
 
+    def _handle_turn_finished(self) -> None:
+        self._set_turn_running(False)
+        if self._turn_thread is not None:
+            self._turn_thread = None
+        pending = self._pending_voice_text.strip()
+        self._pending_voice_text = ""
+        if pending:
+            QTimer.singleShot(0, lambda text=pending: self._submit_text(text))
+
     def _set_turn_running(self, running: bool) -> None:
         self.send_button.setEnabled(not running)
+        self.stop_button.setEnabled(running)
         self.input.setEnabled(not running)
+        if running:
+            self._set_status("正在生成", "thinking")
+
+    def _interrupt_turn(self) -> None:
+        self._runtime.interrupt()
+        self._set_turn_running(False)
+
+    def _toggle_voice_input(self) -> None:
+        if self._voice_thread is not None and self._voice_thread.isRunning():
+            self._stop_voice_input()
+            return
+        self._start_voice_input()
+
+    def _start_voice_input(self) -> None:
+        self._voice_thread = VoiceInputThread(runtime=self._runtime)
+        self._voice_thread.transcript_ready.connect(self._handle_voice_transcript)
+        self._voice_thread.status_changed.connect(self._handle_voice_status)
+        self._voice_thread.error_text.connect(self._handle_voice_error)
+        self._voice_thread.finished.connect(self._clear_voice_thread)
+        self._voice_thread.finished.connect(self._voice_thread.deleteLater)
+        self._voice_thread.finished.connect(lambda: self.voice_button.setChecked(False))
+        self._voice_thread.start()
+        self.voice_button.setChecked(True)
+        self._voice_status = "started"
+        self._set_status("等待语音", "listening")
+
+    def _stop_voice_input(self) -> None:
+        if self._voice_thread is None:
+            self.voice_button.setChecked(False)
+            return
+        self._voice_thread.requestInterruption()
+        self._voice_thread.wait(1500)
+        self._voice_thread = None
+        self.voice_button.setChecked(False)
+        self._runtime.return_avatar_idle()
+        self._set_status("语音已关闭", "idle")
+
+    def _handle_voice_transcript(self, text: str) -> None:
+        message = text.strip()
+        if not message:
+            return
+        if self._turn_thread is not None and self._turn_thread.isRunning():
+            self._pending_voice_text = message
+            self._set_status("已转写，等待发送", "thinking")
+            return
+        self._submit_text(message, queue_if_busy=True)
+
+    def _handle_voice_status(self, status: str) -> None:
+        if status == self._voice_status:
+            return
+        self._voice_status = status
+        if status == "listening":
+            self._runtime.interrupt()
+            self._runtime.play_avatar_motion("listening", loop=True)
+            self._set_status("正在听", "listening")
+        elif status in {"thinking", "transcribing", "loading_model"}:
+            self._runtime.play_avatar_motion("thinking", loop=True)
+            if status == "transcribing":
+                self._set_status("正在转写", "thinking")
+            elif status == "loading_model":
+                self._set_status("加载语音模型", "thinking")
+        elif status == "empty":
+            self._set_status("未识别到文字", "idle")
+        elif status == "idle" and not (self._turn_thread is not None and self._turn_thread.isRunning()):
+            self._runtime.return_avatar_idle()
+            self._set_status("就绪", "idle")
+
+    def _handle_voice_error(self, message: str) -> None:
+        self._set_status(message, "error")
+        self.voice_button.setChecked(False)
+
+    def _clear_voice_thread(self) -> None:
+        self._voice_thread = None
 
     def _show_chat_panel(self) -> None:
         if not self.chat_panel.isVisible():
             self.chat_panel.show()
 
-    def _append_message(self, speaker: str, content: str, *, replace_last_lumina: bool = False) -> None:
-        if not content:
+    def _append_message(
+        self,
+        speaker: str,
+        content: str,
+        *,
+        role: str = "assistant",
+        replace_last_lumina: bool = False,
+    ) -> None:
+        if not content and not replace_last_lumina:
             return
         self._show_chat_panel()
         if replace_last_lumina:
-            lines = self.chat.toPlainText().splitlines()
-            while lines and not lines[-1].strip():
-                lines.pop()
-            if lines and lines[-1].startswith("Lumina: "):
-                lines[-1] = f"Lumina: {content}"
-                self.chat.setPlainText("\n".join(lines))
+            if self._messages and self._messages[-1]["role"] == "assistant":
+                self._messages[-1]["content"] = content
             else:
-                self.chat.append(f"Lumina: {content}")
+                self._messages.append({"speaker": speaker, "content": content, "role": role})
         else:
-            self.chat.append(f"{speaker}: {content}")
+            self._messages.append({"speaker": speaker, "content": content, "role": role})
+        self._render_messages()
         self.chat.verticalScrollBar().setValue(self.chat.verticalScrollBar().maximum())
+
+    def _render_messages(self) -> None:
+        blocks = []
+        for message in self._messages[-40:]:
+            role = message["role"]
+            speaker = escape(message["speaker"])
+            content = escape(message["content"]).replace("\n", "<br>")
+            if role == "user":
+                align = "right"
+                background = "#fce7f3"
+                border = "#f9a8d4"
+            elif role == "system":
+                align = "center"
+                background = "#fee2e2"
+                border = "#fecaca"
+            else:
+                align = "left"
+                background = "rgba(255,255,255,0.72)"
+                border = "rgba(139,92,246,0.20)"
+            blocks.append(
+                f'<div style="text-align:{align}; margin:10px 14px;">'
+                f'<div style="display:inline-block; max-width:88%; text-align:left; '
+                f'padding:10px 13px; border-radius:16px; background:{background}; '
+                f'border:1px solid {border}; color:#374151;">'
+                f'<div style="font-size:11px; font-weight:700; color:#6b7280; '
+                f'margin-bottom:4px;">{speaker}</div>'
+                f'<div style="font-size:15px; line-height:1.55;">{content}</div>'
+                f"</div></div>"
+            )
+        self.chat.setHtml(
+            "<html><body style='font-family:Microsoft YaHei, Segoe UI; margin:0;'>"
+            + "".join(blocks)
+            + "</body></html>"
+        )
+
+    def _set_status(self, text: str, status: str) -> None:
+        label = text.strip() or "就绪"
+        self.status_label.setText(label[:12])
+        palette = {
+            "thinking": ("#7c3aed", "rgba(237, 233, 254, 190)", "rgba(167, 139, 250, 120)"),
+            "listening": ("#dc2626", "rgba(254, 226, 226, 190)", "rgba(248, 113, 113, 120)"),
+            "error": ("#b91c1c", "rgba(254, 226, 226, 210)", "rgba(239, 68, 68, 145)"),
+            "idle": ("#4b5563", "rgba(255, 255, 255, 145)", "rgba(255, 255, 255, 170)"),
+        }
+        color, background, border = palette.get(status, palette["idle"])
+        self.status_label.setStyleSheet(
+            f"""
+            QLabel#statusPill {{
+                color: {color};
+                background: {background};
+                border: 1px solid {border};
+                border-radius: 15px;
+                font-size: 12px;
+                font-weight: 700;
+                padding: 0 10px;
+            }}
+            """
+        )
 
     def _refresh_capabilities(self) -> None:
         return
@@ -410,11 +663,70 @@ class ControlWindow(QMainWindow):
         dialog.set_initial_tab("llm")
         dialog.exec()
 
-    def _play_wave_motion(self) -> None:
+    def _show_motion_menu(self, button: QWidget) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background: rgba(255, 255, 255, 235);
+                border: 1px solid rgba(255, 255, 255, 180);
+                border-radius: 10px;
+                padding: 6px;
+                color: #374151;
+                font-size: 14px;
+            }
+            QMenu::item {
+                padding: 7px 22px 7px 10px;
+                border-radius: 6px;
+            }
+            QMenu::item:selected {
+                background: rgba(216, 180, 254, 110);
+            }
+            QMenu::separator {
+                height: 1px;
+                background: rgba(156, 163, 175, 95);
+                margin: 5px 4px;
+            }
+            """
+        )
+        for label, motion, mode in (
+            ("Idle", "idle", "loop"),
+            ("Speaking", "speaking", "once"),
+            ("Listening", "listening", "once"),
+            ("Thinking", "thinking", "once"),
+            ("Sad", "sad", "once"),
+            ("Sleepy", "sleepy", "once"),
+            ("Wave", "wave", "once"),
+            ("Happy", "happy", "once"),
+        ):
+            if label == "Wave":
+                menu.addSeparator()
+            action = menu.addAction(label)
+            action.triggered.connect(
+                lambda checked=False, motion=motion, mode=mode: self._play_avatar_motion(
+                    motion,
+                    loop=False if mode == "once" else None,
+                    auto_return=mode == "once",
+                )
+            )
+        menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
+
+    def _play_avatar_motion(
+        self,
+        motion: str,
+        *,
+        loop: bool | None = None,
+        auto_return: bool = False,
+    ) -> None:
         if self._turn_thread is not None and self._turn_thread.isRunning():
             return
-        duration_ms = self._runtime.play_avatar_motion("wave", loop=False)
-        self._motion_return_timer.start(max(500, duration_ms))
+        self._motion_return_timer.stop()
+        if motion == "idle":
+            self._runtime.return_avatar_idle()
+            return
+        duration_ms = self._runtime.play_avatar_motion(motion, loop=loop)
+        if auto_return:
+            self._motion_return_timer.start(max(500, duration_ms))
 
     def _return_avatar_idle(self) -> None:
         if self._turn_thread is not None and self._turn_thread.isRunning():
@@ -431,11 +743,13 @@ class ControlWindow(QMainWindow):
         if not frame_paths and frame_path:
             frame_paths = [frame_path]
         fps = int(event.payload.get("fps") or 8)
+        frame_duration_ms = int(event.payload.get("frame_duration_ms") or 0)
         self._loop = bool(event.payload.get("loop", True))
         anchor_x, anchor_y = parse_anchor(event.payload.get("anchor"))
         self._set_avatar_frames(
             [str(path) for path in frame_paths],
             fps,
+            frame_duration_ms,
             display_name,
             motion,
             anchor_x,
@@ -446,6 +760,7 @@ class ControlWindow(QMainWindow):
         self,
         frame_paths: list[str],
         fps: int,
+        frame_duration_ms: int,
         display_name: str,
         motion: str,
         anchor_x: float,
@@ -462,7 +777,8 @@ class ControlWindow(QMainWindow):
         self._frame_index = 0
         self._display_current_avatar_frame()
         if len(self._frame_paths) > 1:
-            self._frame_timer.start(max(16, int(1000 / max(1, fps))))
+            interval_ms = frame_duration_ms if frame_duration_ms > 0 else int(1000 / max(1, fps))
+            self._frame_timer.start(max(16, interval_ms))
 
     def _advance_avatar_frame(self) -> None:
         if not self._frame_paths:

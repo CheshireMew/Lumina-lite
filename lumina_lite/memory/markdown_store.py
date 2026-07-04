@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from lumina_lite.companion.context import CompanionContext
 
@@ -10,12 +12,12 @@ class MarkdownMemoryStore:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
         self.episodes_dir = self.root / "episodes"
-        self.raw_turns_dir = self.root / "raw_turns"
+        self.history_dir = self.root / "history"
         self.index_dir = self.root / "index"
 
     def ensure_initialized(self) -> None:
         self.episodes_dir.mkdir(parents=True, exist_ok=True)
-        self.raw_turns_dir.mkdir(parents=True, exist_ok=True)
+        self.history_dir.mkdir(parents=True, exist_ok=True)
         self.index_dir.mkdir(parents=True, exist_ok=True)
         for name, heading in {
             "profile.md": "# Profile\n",
@@ -37,22 +39,46 @@ class MarkdownMemoryStore:
                     parts.append(text)
         return "\n\n".join(parts)
 
-    def read_recent_turns(self, limit: int) -> str:
-        files = sorted(self.raw_turns_dir.glob("*.md"), reverse=True)
+    def read_recent_turns(self, limit: int, *, since: datetime | None = None) -> str:
+        turns = self.list_history_turns(limit, since=since)
         chunks: list[str] = []
-        remaining = limit
+        for item in turns:
+            time_text = str(item.get("time") or "")
+            user_message = str(item.get("user_message") or "")
+            assistant_message = str(item.get("assistant_message") or "")
+            chunks.append(
+                f"## {time_text}\n\n### User\n\n{user_message}\n\n"
+                f"### Assistant\n\n{assistant_message}"
+            )
+        return "\n\n".join(chunks)
+
+    def list_history_turns(
+        self,
+        limit: int,
+        *,
+        since: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        turns: list[dict[str, Any]] = []
+        files = sorted(self.history_dir.glob("*.jsonl"), reverse=True)
         for path in files:
-            if remaining <= 0:
+            if len(turns) >= limit:
                 break
-            turns = [
-                block.strip()
-                for block in path.read_text(encoding="utf-8").split("\n## ")
-                if block.strip()
-            ]
-            for turn in reversed(turns[-remaining:]):
-                chunks.append(turn if turn.startswith("## ") else f"## {turn}")
-            remaining = limit - len(chunks)
-        return "\n\n".join(reversed(chunks))
+            day_turns: list[dict[str, Any]] = []
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(item, dict):
+                    if since is not None and not _is_after(item.get("time"), since):
+                        continue
+                    day_turns.append(item)
+            turns.extend(reversed(day_turns[-(limit - len(turns)) :]))
+        return list(reversed(turns[:limit]))
 
     def search_episodes(self, query: str, limit: int = 5) -> str:
         terms = [term.lower() for term in query.split() if len(term) >= 2]
@@ -69,7 +95,7 @@ class MarkdownMemoryStore:
                 break
         return "\n\n".join(matches)
 
-    def append_raw_turn(
+    def append_history_turn(
         self,
         *,
         context: CompanionContext,
@@ -79,20 +105,18 @@ class MarkdownMemoryStore:
     ) -> str:
         day = created_at.strftime("%Y-%m-%d")
         turn_id = f"turn_{created_at.strftime('%Y%m%d_%H%M%S_%f')}"
-        path = self.raw_turns_dir / f"{day}.md"
-        entry = (
-            f"\n## {turn_id}\n\n"
-            f"- time: {created_at.isoformat()}\n"
-            f"- user_id: {context.user_id}\n"
-            f"- character_id: {context.character_id}\n"
-            f"- session_id: {context.session_id}\n\n"
-            "### User\n\n"
-            f"{user_message}\n\n"
-            "### Assistant\n\n"
-            f"{assistant_message}\n"
-        )
+        path = self.history_dir / f"{day}.jsonl"
+        entry = {
+            "id": turn_id,
+            "time": created_at.isoformat(),
+            "user_id": context.user_id,
+            "character_id": context.character_id,
+            "session_id": context.session_id,
+            "user_message": user_message,
+            "assistant_message": assistant_message,
+        }
         with path.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(entry)
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
         return turn_id
 
     def append_memory_item(
@@ -134,3 +158,12 @@ class MarkdownMemoryStore:
         value = category.strip().lower()
         allowed = {"profile", "relationship", "preference", "instruction", "episode"}
         return value if value in allowed else "episode"
+
+
+def _is_after(value: object, cutoff: datetime) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        return datetime.fromisoformat(value) > cutoff
+    except ValueError:
+        return False
