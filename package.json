@@ -7,6 +7,9 @@
   "scripts": {
     "start": "powershell -ExecutionPolicy Bypass -File scripts/start_lite.ps1",
     "build": "powershell -ExecutionPolicy Bypass -File scripts/build_lite.ps1",
+    "iterate": "powershell -ExecutionPolicy Bypass -File scripts/run_lite_iteration_checks.ps1",
+    "continue": "powershell -ExecutionPolicy Bypass -File scripts/continue_lite_iteration.ps1",
+    "status": "powershell -ExecutionPolicy Bypass -File scripts/iteration_status.ps1",
     "test": "python -m pytest tests/test_lumina_lite_runtime.py -q",
     "lint": "python -m compileall -q lumina_lite"
   }

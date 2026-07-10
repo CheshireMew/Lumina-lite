@@ -23,7 +23,7 @@ a = Analysis(
         "webrtcvad",
         "sherpa_onnx",
     ],
-    hookspath=[],
+    hookspath=[str(ROOT / "lumina_lite" / "packaging" / "hooks")],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[

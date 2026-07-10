@@ -8,8 +8,8 @@
 - `lumina_lite/desktop/`：透明角色窗口、聊天控制台、托盘、设置和记忆面板。
 - `lumina_lite/companion/`：`CompanionRuntime`、对话回合、上下文和事件。
 - `lumina_lite/avatar/`：图片帧角色基座和 manifest。
-- `lumina_lite/memory/`：Markdown 记忆真源、索引和读写服务。
-- `lumina_lite/providers/`：LLM、STT、TTS、Vision provider。
+- `lumina_lite/memory/`：Markdown 记忆真源、轻量索引和读写服务。
+- `lumina_lite/providers/`：LLM、STT、TTS provider。
 - `config/lumina-lite.example.toml`：Lite 配置示例。
 - `scripts/`：Lite 环境、启动和打包脚本。
 - `tests/`：Lite 测试。
@@ -57,7 +57,11 @@ npm run build
 - 两个窗口共享同一个 runtime。
 - Markdown 文件是长期记忆唯一真源。
 - 图片帧角色基座替代旧形象运行时。
-- STT、TTS、Vision 是可选 provider；关闭时文本聊天必须可用。
+- Agent 级任务执行能力必须进入同一个 `CompanionRuntime`，不要新增第二套聊天或任务入口。
+- 默认是普通聊天模式；只有用户明确开启 Agent 模式时，才允许判断并执行本地操作。
+- Agent 模式必须有授权文件夹；Agent 只能修改授权文件夹内的内容，不能修改文件夹外的路径。
+- STT、TTS 是可选 provider；关闭时文本聊天和 Agent 任务必须可用。
+- 不做 Vision、embedding 或向量库主线。
 - 打包产物必须来自 `scripts/build_lite.ps1`。
 - 不恢复旧前端、旧后端、旧数据库、旧动态资源运行时。
 

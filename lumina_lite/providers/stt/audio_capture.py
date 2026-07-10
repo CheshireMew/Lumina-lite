@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -70,6 +71,8 @@ class MicrophoneCapture:
         self.frame_size = int(config.sample_rate * config.frame_duration_ms / 1000)
         self.stream = None
         self.device_index = self._resolve_device_index(config.device_name)
+        self._suspended = threading.Event()
+        self._vad_lock = threading.Lock()
 
     @property
     def is_running(self) -> bool:
@@ -100,11 +103,25 @@ class MicrophoneCapture:
             self.vad.reset()
             self.on_status("idle")
 
+    def set_suspended(self, suspended: bool) -> None:
+        if suspended:
+            self._suspended.set()
+            with self._vad_lock:
+                self.vad.reset()
+            self.on_status("idle")
+        else:
+            self._suspended.clear()
+
     def _audio_callback(self, indata, frames: int, time_info, status) -> None:
         if status:
             logger.debug("Audio input status: %s", status)
+        if self._suspended.is_set():
+            return
         audio_frame = indata[:, 0].copy() if getattr(indata, "ndim", 1) > 1 else indata.copy()
-        result = self.vad.process_frame(audio_frame)
+        with self._vad_lock:
+            if self._suspended.is_set():
+                return
+            result = self.vad.process_frame(audio_frame)
         if result.status == "speech_start":
             self.on_speech_start()
             self.on_status("listening")

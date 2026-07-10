@@ -8,17 +8,16 @@ from lumina_lite.providers.stt.sensevoice import SenseVoiceSTTProvider
 from lumina_lite.providers.tts.edge import EdgeTTSProvider
 from lumina_lite.providers.tts.none import NoneTTSProvider
 from lumina_lite.providers.tts.sapi import SapiTTSProvider
-from lumina_lite.providers.types import LLMProvider, STTProvider, TTSProvider, VisionProvider
-from lumina_lite.providers.vision.none import NoneVisionProvider
+from lumina_lite.providers.types import LLMProvider, STTProvider, TTSProvider
 
 
 class ProviderRegistry:
     def __init__(self, config: AppConfig) -> None:
         self._config = config
+        self._provider_errors: dict[str, str] = {}
         self.llm = self._create_llm(config.providers.llm)
         self.stt = self._create_stt(config.providers.stt)
         self.tts = self._create_tts(config.providers.tts)
-        self.vision = self._create_vision(config.providers.vision)
 
     def _create_llm(self, provider_id: str) -> LLMProvider:
         if provider_id == "echo":
@@ -29,12 +28,9 @@ class ProviderRegistry:
                 model=providers.llm_model,
                 base_url=providers.llm_base_url,
                 api_key=providers.llm_api_key,
-                temperature=providers.llm_temperature,
-                top_p=providers.llm_top_p,
-                presence_penalty=providers.llm_presence_penalty,
-                frequency_penalty=providers.llm_frequency_penalty,
             )
-        raise ValueError(f"Unsupported LLM provider: {provider_id}")
+        self._provider_errors["llm"] = f"Unsupported LLM provider: {provider_id}"
+        return EchoLLMProvider()
 
     def _create_stt(self, provider_id: str) -> STTProvider:
         if provider_id == "none":
@@ -45,7 +41,8 @@ class ProviderRegistry:
                 model_dir=providers.stt_model_dir,
                 device=providers.stt_device,
             )
-        raise ValueError(f"Unsupported STT provider: {provider_id}")
+        self._provider_errors["stt"] = f"Unsupported STT provider: {provider_id}"
+        return NoneSTTProvider()
 
     def _create_tts(self, provider_id: str) -> TTSProvider:
         if provider_id == "none":
@@ -59,31 +56,29 @@ class ProviderRegistry:
             )
         if provider_id == "sapi":
             return SapiTTSProvider()
-        raise ValueError(f"Unsupported TTS provider: {provider_id}")
-
-    def _create_vision(self, provider_id: str) -> VisionProvider:
-        if provider_id == "none":
-            return NoneVisionProvider()
-        raise ValueError(f"Unsupported Vision provider: {provider_id}")
+        self._provider_errors["tts"] = f"Unsupported TTS provider: {provider_id}"
+        return NoneTTSProvider()
 
     def capability_status(self) -> dict[str, dict[str, object]]:
         return {
             "llm": {
                 "provider": getattr(self.llm, "provider_id", self._config.providers.llm),
-                "available": True,
+                "configured_provider": self._config.providers.llm,
+                "available": "llm" not in self._provider_errors,
+                "reason": self._provider_errors.get("llm", ""),
             },
             "stt": {
                 "provider": self.stt.provider_id,
-                "available": self.stt.available,
-                "reason": getattr(self.stt, "unavailable_reason", ""),
+                "configured_provider": self._config.providers.stt,
+                "available": self.stt.available and "stt" not in self._provider_errors,
+                "reason": self._provider_errors.get("stt", "")
+                or getattr(self.stt, "unavailable_reason", ""),
             },
             "tts": {
                 "provider": self.tts.provider_id,
-                "available": self.tts.available,
-                "reason": getattr(self.tts, "unavailable_reason", ""),
-            },
-            "vision": {
-                "provider": self.vision.provider_id,
-                "available": self.vision.available,
+                "configured_provider": self._config.providers.tts,
+                "available": self.tts.available and "tts" not in self._provider_errors,
+                "reason": self._provider_errors.get("tts", "")
+                or getattr(self.tts, "unavailable_reason", ""),
             },
         }

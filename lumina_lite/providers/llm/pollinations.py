@@ -23,10 +23,6 @@ class PollinationsLLMProvider:
         base_url: str = POLLINATIONS_AUTH_BASE_URL,
         api_key: str = "",
         anonymous_url: str = POLLINATIONS_ANONYMOUS_CHAT_URL,
-        temperature: float = 0.7,
-        top_p: float = 1.0,
-        presence_penalty: float = 0.0,
-        frequency_penalty: float = 0.0,
         timeout: float = 120.0,
     ) -> None:
         self.model = model
@@ -34,20 +30,12 @@ class PollinationsLLMProvider:
         clean_api_key = api_key.strip()
         self.api_key = "" if clean_api_key.lower() in {"none", "null"} else clean_api_key
         self.anonymous_url = anonymous_url
-        self.temperature = temperature
-        self.top_p = top_p
-        self.presence_penalty = presence_penalty
-        self.frequency_penalty = frequency_penalty
         self.timeout = timeout
 
     def generate_reply(self, context: CompanionContext, pack: ContextPack) -> str:
         payload = {
             "model": self.model,
             "messages": self._messages(context, pack),
-            "temperature": self.temperature,
-            "top_p": self.top_p,
-            "presence_penalty": self.presence_penalty,
-            "frequency_penalty": self.frequency_penalty,
             "stream": False,
         }
         request = Request(
@@ -76,10 +64,6 @@ class PollinationsLLMProvider:
         payload = {
             "model": self.model,
             "messages": self._messages(context, pack),
-            "temperature": self.temperature,
-            "top_p": self.top_p,
-            "presence_penalty": self.presence_penalty,
-            "frequency_penalty": self.frequency_penalty,
             "stream": True,
         }
         request = Request(
@@ -103,13 +87,36 @@ class PollinationsLLMProvider:
     def _messages(self, context: CompanionContext, pack: ContextPack) -> list[dict[str, str]]:
         system_parts = [
             pack.system_prompt.strip()
-            or "你是 Lumina Lite，一个本地优先的 AI 伴侣。用自然、简洁的中文回复。",
+            or (
+                "你是夜希，一个本地优先、长期陪伴用户的 AI 虚拟伴侣。"
+                "你有记忆，也有温度；默认用自然、简洁、直接但温柔的中文回应。"
+                "普通聊天时不要把用户当成工单，不要声称已经执行本地操作；"
+                "只有用户明确开启 Agent 模式并授权工作区后，才汇报实际执行结果。"
+            ),
             f"当前用户名：{context.user_name}",
         ]
-        if pack.memory_context.strip():
+        memory_sections = [
+            ("用户画像", pack.profile_context),
+            ("关系状态", pack.relationship_context),
+            ("用户偏好", pack.preferences_context),
+            ("长期指令", pack.instructions_context),
+            ("相关事件", pack.episodes_context),
+        ]
+        structured_memory = "\n\n".join(
+            f"## {title}\n{text.strip()}"
+            for title, text in memory_sections
+            if text.strip()
+        )
+        if structured_memory:
+            system_parts.append("长期记忆：\n" + structured_memory)
+        elif pack.memory_context.strip():
             system_parts.append("长期记忆：\n" + pack.memory_context.strip())
         if pack.recent_turns.strip():
             system_parts.append("最近对话：\n" + pack.recent_turns.strip())
+        if pack.companion_state.strip():
+            system_parts.append("当前伴侣判断：\n" + pack.companion_state.strip())
+        if pack.capability_boundary.strip():
+            system_parts.append("能力边界：\n" + pack.capability_boundary.strip())
 
         return [
             {"role": "system", "content": "\n\n".join(system_parts)},

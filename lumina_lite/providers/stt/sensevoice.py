@@ -72,8 +72,9 @@ class SenseVoiceSTTProvider:
         if not self.available:
             raise RuntimeError(self.unavailable_reason)
         self._ensure_initialized()
-        if audio_data.dtype != np.float32:
-            audio_data = audio_data.astype(np.float32)
+        audio_data = _prepare_audio_for_sensevoice(audio_data)
+        if audio_data.size == 0:
+            return ""
         stream = self.recognizer.create_stream()
         stream.accept_waveform(16000, audio_data)
         self.recognizer.decode_stream(stream)
@@ -175,7 +176,36 @@ class SenseVoiceSTTProvider:
 
 
 def _clean_sensevoice_text(text: str) -> str:
-    return re.sub(r"<\|?[A-Z]+\|?>", "", text).strip()
+    return re.sub(r"<\|?[^|<>]+\|?>", "", text).strip()
+
+
+def _prepare_audio_for_sensevoice(audio_data):
+    if np is None:
+        raise RuntimeError("numpy is required for SenseVoice audio preprocessing.")
+    audio = np.asarray(audio_data, dtype=np.float32)
+    if audio.ndim > 1:
+        audio = audio[:, 0]
+    audio = audio.reshape(-1)
+    if audio.size == 0:
+        return audio
+    audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+    audio = audio - float(np.mean(audio))
+
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    if peak <= 0.00001:
+        return np.array([], dtype=np.float32)
+    if peak > 1.0:
+        audio = audio / peak
+        peak = 1.0
+
+    rms = float(np.sqrt(np.mean(audio**2)))
+    if 0.0 < rms < 0.04:
+        gain = min(16.0, 0.06 / rms)
+        audio = np.clip(audio * gain, -1.0, 1.0)
+    elif peak > 0.98:
+        audio = np.clip(audio / peak * 0.95, -1.0, 1.0)
+
+    return np.ascontiguousarray(audio, dtype=np.float32)
 
 
 def _is_safe_path(base: Path, target: Path) -> bool:

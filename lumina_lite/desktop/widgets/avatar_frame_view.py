@@ -1,11 +1,18 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, Qt, Signal
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QWidget
 
 
+MIN_AVATAR_SCALE = 0.1
+MAX_AVATAR_SCALE = 5.0
+WHEEL_SCALE_FACTOR = 1.1
+
+
 class AvatarFrameView(QWidget):
+    view_transform_changed = Signal()
+
     def __init__(
         self,
         *,
@@ -40,6 +47,19 @@ class AvatarFrameView(QWidget):
         self._offset = QPointF(0, 0)
         self._scale = 1.0
         self.update()
+        self.view_transform_changed.emit()
+
+    def set_view_transform(self, *, offset_x: float = 0.0, offset_y: float = 0.0, scale: float = 1.0) -> None:
+        self._offset = QPointF(offset_x, offset_y)
+        self._scale = min(MAX_AVATAR_SCALE, max(MIN_AVATAR_SCALE, scale))
+        self.update()
+
+    def view_transform(self) -> dict[str, float]:
+        return {
+            "offset_x": self._offset.x(),
+            "offset_y": self._offset.y(),
+            "scale": self._scale,
+        }
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
@@ -85,6 +105,7 @@ class AvatarFrameView(QWidget):
         if self._allow_drag and event.button() == Qt.LeftButton:
             self._drag_start = None
             self.setCursor(Qt.OpenHandCursor)
+            self.view_transform_changed.emit()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -98,13 +119,14 @@ class AvatarFrameView(QWidget):
             super().wheelEvent(event)
             return
         old_scale = self._scale
-        factor = 1.08 ** steps
-        self._scale = min(2.4, max(0.45, self._scale * factor))
+        factor = WHEEL_SCALE_FACTOR ** steps
+        self._scale = min(MAX_AVATAR_SCALE, max(MIN_AVATAR_SCALE, self._scale * factor))
         if self._scale != old_scale:
             anchor = QPointF(self.width() * self._anchor_x, self.height() * self._anchor_y)
             cursor = event.position()
             self._offset = cursor - (cursor - anchor - self._offset) * (self._scale / old_scale) - anchor
             self.update()
+            self.view_transform_changed.emit()
         event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:  # type: ignore[override]

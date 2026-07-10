@@ -13,7 +13,7 @@ class SapiTTSProvider:
         self._process: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, *, style: str = "natural") -> None:
         if not self.available:
             raise RuntimeError("Windows SAPI TTS is only available on Windows.")
 
@@ -21,9 +21,11 @@ class SapiTTSProvider:
         if not message:
             return
 
+        rate = _sapi_rate_for_style(style)
         script = (
             "$inputText = [Console]::In.ReadToEnd(); "
             "$voice = New-Object -ComObject SAPI.SpVoice; "
+            f"$voice.Rate = {rate}; "
             "$voice.Speak($inputText) | Out-Null"
         )
         with self._lock:
@@ -49,3 +51,14 @@ class SapiTTSProvider:
             process = self._process
         if process is not None and process.poll() is None:
             process.terminate()
+
+
+def _sapi_rate_for_style(style: str) -> int:
+    value = style.strip().lower()
+    if value == "soft":
+        return -2
+    if value == "bright":
+        return 2
+    if value == "quiet":
+        return -4
+    return 0

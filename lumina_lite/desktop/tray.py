@@ -4,6 +4,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
+from lumina_lite.desktop.i18n import translator
+
 
 class TrayController:
     def __init__(
@@ -12,10 +14,12 @@ class TrayController:
         app: QApplication,
         avatar_window: QWidget,
         control_window: QWidget,
+        language: str = "zh-CN",
     ) -> None:
         self._app = app
         self._avatar_window = avatar_window
         self._control_window = control_window
+        self._i18n = translator(language)
         self._tray = QSystemTrayIcon(_app_icon(), app)
         self._tray.setToolTip("Lumina Lite")
         self._tray.setContextMenu(self._build_menu())
@@ -24,15 +28,15 @@ class TrayController:
     def _build_menu(self) -> QMenu:
         menu = QMenu()
 
-        open_chat = QAction("打开聊天", menu)
+        open_chat = QAction(self._i18n.t("tray.open_chat"), menu)
         open_chat.triggered.connect(self._control_window.show)
         menu.addAction(open_chat)
 
-        toggle_avatar = QAction("显示/隐藏角色", menu)
+        toggle_avatar = QAction(self._i18n.t("tray.toggle_avatar"), menu)
         toggle_avatar.triggered.connect(self._toggle_avatar)
         menu.addAction(toggle_avatar)
 
-        quit_action = QAction("退出", menu)
+        quit_action = QAction(self._i18n.t("tray.quit"), menu)
         quit_action.triggered.connect(self._app.quit)
         menu.addAction(quit_action)
 

@@ -75,6 +75,12 @@ Thumbs.db
 .claude/
 .codex_tools/
 
+# External reference repositories and large comparison drops
+/example/
+/docs/N.E.K.O-main/
+/docs/MakoCode-master/
+/docs/hermes-agent-main/
+
 # Archives
 /archive/
 openspec/

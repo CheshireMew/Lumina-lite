@@ -32,16 +32,8 @@ class TTSProvider(Protocol):
     provider_id: str
     available: bool
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, *, style: str = "natural") -> None:
         ...
 
     def stop(self) -> None:
-        ...
-
-
-class VisionProvider(Protocol):
-    provider_id: str
-    available: bool
-
-    def describe_image(self, image_path: str) -> str:
         ...

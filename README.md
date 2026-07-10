@@ -1,6 +1,18 @@
 # Lumina Lite
 
-Lumina Lite 的新目标是一个轻量、本地优先、便于打包的桌面 AI 伴侣。
+## 目标定位
+
+Lumina Lite 的定位是一个轻量、本地优先、便于打包的 AI 虚拟伴侣。
+
+这里的 Lite 指的是去掉重型主线，而不是削弱成普通聊天窗口。它要保留的是桌面陪伴、聊天控制台、Markdown 记忆和本地 Agent 任务执行；要删除的是旧前端、旧后端、旧数据库、旧 Live2D 运行时，以及围绕 Vision/embedding/向量库形成的重型主线。
+
+产品北极星不是“工具最多的 Agent”，而是“有记忆、有温度、能长期陪伴用户的虚拟伴侣”。Agent 能力、语音、角色动作和项目自动化都必须服务这个目标。详细原则见 [docs/companion-product-principles.md](docs/companion-product-principles.md)。
+
+详细设计见 [docs/companion-experience-architecture.md](docs/companion-experience-architecture.md)。它把记忆、温度、Agent 边界、桌面反馈和验收场景串成一个可实现闭环。
+
+工程推进路线见 [docs/companion-implementation-roadmap.md](docs/companion-implementation-roadmap.md)。它把伴侣原则拆成阶段、验收场景和下一批实现顺序。
+
+Hermes Agent 只作为参考架构研究使用，具体可吸收机制和拒绝迁移的边界见 [docs/hermes-agent-reference-analysis.md](docs/hermes-agent-reference-analysis.md)。
 
 当前重构方向已经从 `Electron + React + Live2D + FastAPI + PostgreSQL` 收束为：
 
@@ -9,12 +21,22 @@ Python 本地原生桌面应用
   + 透明角色窗口
   + 完整聊天控制台
   + CompanionRuntime
+  + Agent 级任务执行能力
   + 图片帧角色基座
   + Markdown 记忆真源
-  + 可选 STT/TTS/Vision worker
+  + 可选 STT/TTS 交互能力
 ```
 
 默认人物形象已经接入夜希，后续新增人物继续走图片帧 manifest，不恢复 Live2D 主链路。
+
+Lite 主线不做 Vision 和 embedding。视觉、多模态理解、向量库和 embedding 索引都不是未来扩展方向；需要长期上下文时，优先使用结构化 Markdown 记忆、最近对话、明确的任务记录和工具执行结果。
+
+后续计划只围绕已有边界补强，不另开多模态、数据库或 Web 前端路线：
+
+- 先稳定伴侣体验：关系记忆、当前气氛判断、角色一致性和自然的桌面反馈。
+- 稳定 `CompanionRuntime` 内的 Agent 任务执行，让目标拆解、工具调用、错误恢复和结果汇报可检查。
+- 把记忆、偏好、任务结果稳定沉淀到 Markdown，而不是引入数据库或向量索引。
+- 把桌面体验、人物帧、可选语音输入输出和 PyInstaller 打包流程做稳，不恢复旧架构兼容层。
 
 ## 当前状态
 
@@ -22,12 +44,13 @@ Python 本地原生桌面应用
 
 - `lumina_lite/`：Python 原生应用基座。
 - `CompanionRuntime`：伴侣行为唯一入口。
+- `CompanionTurnAssessment`：每轮对话的意图、情绪、亲近度、记忆动作、角色动作和回复风格判断。
 - `AvatarWindow`：透明角色窗口基座。
 - `avatar registry`：扫描 `assets/characters/*/avatar.json`，支持用户切换人物形象。
 - `ControlWindow`：聊天控制台基座。
 - `MarkdownMemoryStore`：Markdown 记忆真源。
 - `PollinationsLLMProvider`：OpenAI-compatible 远程 LLM provider。
-- `none` STT/TTS/Vision provider：可选能力关闭时的正式降级边界。
+- `none` STT/TTS provider：语音能力关闭时的正式降级边界。
 - `edge` TTS provider：在线 Edge TTS，默认语音输出。
 - `sapi` TTS provider：Windows 自带语音能力，作为备用方案。
 - `sensevoice` STT provider：麦克风采集、VAD 分句和 SenseVoice 离线转写。
@@ -41,10 +64,10 @@ Python 本地原生桌面应用
 lumina_lite/
   main.py
   desktop/      PySide6 桌面窗口、托盘、设置和记忆面板
-  companion/    CompanionRuntime、TurnService、事件
+  companion/    CompanionRuntime、TurnService、Agent 任务、事件
   avatar/       图片帧角色基座
-  memory/       Markdown 记忆、索引、检索
-  providers/    LLM/STT/TTS/Vision provider
+  memory/       Markdown 记忆、结构化检索
+  providers/    LLM/STT/TTS provider
   config/       lite 配置加载和写入
   packaging/    PyInstaller spec
 
@@ -112,6 +135,113 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_lite_env.ps1
 ```
 
 如果麦克风不是系统默认设备，可以在设置页 `Voice` 里填写设备名；留空时使用系统默认麦克风。
+
+## Agent 能力
+
+Lumina Lite 不是只负责闲聊的聊天窗口。当前和后续的能力重点都是 Agent 级任务执行：理解用户目标、拆解步骤、调用本地工具、读写项目文件、执行脚本、整理结果，并把稳定偏好和任务事实沉淀到 Markdown 记忆。
+
+Agent 能力必须进入同一个 `CompanionRuntime`，不能新增第二套聊天入口。runtime 只连接 `AgentRuntimeService`，具体执行由 backend 承接：第三方 CLI 优先接入 `claude_code` / `codex_cli`，现有本地工具执行收口为 `local_tools` backend。详细边界见 [docs/agent-cli-architecture.md](docs/agent-cli-architecture.md)。
+
+### 聊天模式与 Agent 模式
+
+Lumina Lite 默认运行在普通聊天模式。普通聊天模式只负责对话、记忆和语音交互，不读写用户项目文件，不执行本地命令，也不尝试替用户修改文件。
+
+Agent 模式必须由用户明确开启。开启后，用户仍然从同一个聊天入口输入需求，但 runtime 要先判断这句话应该直接回复，还是需要进入 Agent 任务。能用普通回复解决的问题，仍然直接回复；只有需要查文件、改文件、运行脚本或整理本地结果时，才进入 Agent 任务。
+
+这个判断不是靠另一套聊天入口，也不是只靠快捷命令。Agent 模式会先让 LLM 输出结构化决策：`reply` 表示直接回复用户，`agent` 表示把目标交给 `AgentRuntimeService`。结构化决策无法解析时，回落到普通聊天，不直接执行本地操作。
+
+Planner 对 `local_tools` 和第三方 CLI 的要求不同：`local_tools` 必须带结构化 `actions`；`claude_code` / `codex_cli` 可以只带 `goal`，由 CLI 根据原始用户消息自行规划执行。
+
+Agent 模式需要一个明确的授权文件夹。Agent 只能修改这个文件夹里面的内容；写入、删除、移动、生成文件、运行会产生文件变化的命令，都必须限制在这个授权文件夹内。授权文件夹外的内容不能被 Agent 修改。授权文件夹内部则视为用户给 Agent 的工作区，允许 Agent 自由创建、改写、删除和重组文件。
+
+`local_tools` backend 会统一解析授权文件夹边界；命令执行会固定工作目录，并拒绝参数中明显指向授权文件夹外的绝对路径或 `..` 路径。第三方 CLI backend 也必须以授权文件夹作为工作目录，并通过 Lumina 的统一事件和结果格式回到同一轮对话。当前第三方入口已经拆成 `ClaudeCodeBackend` 和 `CodexCliBackend`，前者默认使用 `claude --output-format stream-json --input-format stream-json --print`，后者默认使用 `codex exec -`。stdout JSON、stderr、文本增量和工具权限问题会先归一成 Lumina 事件；桌面 UI 收到权限请求后，会通过 `CompanionRuntime.answer_agent_permission()` 把用户选择写回 CLI stdin。
+
+Agent CLI 可用性通过 `CompanionRuntime.capability_snapshot()["agent"]` 暴露。设置页展示当前引擎的默认命令、覆盖规则和连接测试；窗口启动会读取 setup snapshot，提示缺少 Node/Git/Claude/Codex、任务 API 未配置或授权文件夹不存在。
+
+普通聊天 API 和任务 Agent API 已经分开保存。`[providers].llm_*` 只服务伴侣聊天和 Agent planner；`[agent].cli_*` 只服务 Claude Code / Codex CLI 任务执行。两处设置使用同一套一键预设目录，用户可以在聊天设置里选择预设，也可以在任务 API 设置里选择同一个预设。Claude Code backend 会把任务 API 注入为 `ANTHROPIC_*`、`--model`、`--permission-mode`、`--allowedTools` 和 `--settings {"env": ...}`，防止全局 Claude 配置覆盖 Lumina 的产品壳配置；Codex backend 会把任务模型、API Key、base URL 和权限模式注入为 `--model`、`OPENAI_*`、本次执行的 `-c model_providers.*`、`--sandbox` 和 `--ask-for-approval` 覆盖。
+
+聊天输入支持少量产品级 slash 命令：`/chat` 切回普通聊天，`/agent` 切到 Agent 模式，`/permission default|plan|edit|auto` 切换第三方 CLI 权限模式，`/help` 查看命令。任务型快捷命令仍是 `/read`、`/write`、`/list`、`/delete`、`/move`、`/run`，都进入同一个 `CompanionRuntime` 和授权文件夹边界。附件按钮会把用户选中的文件复制到授权文件夹的 `uploads/` 下，并把相对路径注入输入框，供本地工具或第三方 CLI 读取。
+
+Agent 失败后的下一步建议由 `AgentTaskService` 统一生成，最终聊天回复和 Markdown 任务记忆共用同一套文案。第三方 CLI 的依赖缺失、配置缺失、权限等待、CLI 错误和中断会给出对应修复方向。
+
+这条规则是产品边界，不是安全营销。它的目的很简单：用户平时得到的是普通聊天体验；需要 AI 做事时，用户能清楚知道 AI 可以动哪里、不能动哪里。
+
+当前已建立项目自动化迭代检查入口：`CompanionRuntime.run_project_iteration_checks()`。默认检查包括工作区快照、Python 编译、Lite runtime 测试、Qt offscreen 桌面烟测、旧 Vision/embedding 运行时残留扫描、文档边界扫描，以及 PyInstaller 打包检查。检查过程通过 `AgentRuntimeService` 执行，结果会写入 Markdown 记忆，作为后续迭代上下文。
+
+项目迭代检查固定走内部 `local_tools` runtime，不受用户当前选择的 `claude_code` / `codex_cli` 影响；第三方 CLI 只用于普通 Agent turn。
+
+`npm run iterate` 是主入口：它会顺序生成检查报告、下一轮任务、当前 active task 和工作区稳定化报告。`next_task.json` 会记录 source report 路径、生成时间和 digest；`active_task.json` 和 `stabilization_report.json` 会继续记录上游 task/report digest。生成完成后会自动校验 `artifact_chain_ok`。`npm run continue` 只用于在已有 `next_task.json` 的基础上重新生成 active task 和稳定化报告；如果 `next_task.json` 落后于 `latest.json`、指向另一份 report，或 digest 对不上，它会拒绝继续，避免基于过期交接文件推进。
+
+脚本不直接拼装 artifact 链；统一通过 `write_project_iteration_artifacts()` 写出并校验，避免 CLI 和 runtime/service 边界各维护一套流程。
+
+命令行入口：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\run_lite_iteration_checks.ps1
+npm run iterate
+powershell -ExecutionPolicy Bypass -File scripts\continue_lite_iteration.ps1
+npm run continue
+powershell -ExecutionPolicy Bypass -File scripts\iteration_status.ps1
+npm run status
+```
+
+报告输出到：
+
+```text
+outputs/iteration_checks/latest.json
+outputs/iteration_checks/latest.md
+outputs/iteration_checks/next_task.json
+outputs/iteration_checks/next_task.md
+outputs/iteration_checks/active_task.json
+outputs/iteration_checks/active_task.md
+outputs/iteration_checks/stabilization_report.json
+outputs/iteration_checks/stabilization_report.md
+outputs/iteration_checks/artifact_chain.json
+outputs/iteration_checks/artifact_chain.md
+outputs/iteration_checks/iteration_status.json
+outputs/iteration_checks/iteration_status.md
+```
+
+报告包含：
+
+- 每个检查的命令、退出码和受限输出；输出过长时会明确标记截断，避免把大日志灌进报告和记忆。
+- `git status --short` 工作区快照。
+- `diagnosis.failed_checks`。
+- `diagnosis.dirty_paths`。
+- `diagnosis.next_actions`，用于提示下一轮应优先修什么。
+- `next_task.*`，用于把检查结果转成下一轮 Agent 可执行的修复/迭代任务。
+- `active_task.*`，用于把下一轮任务归类为 `repair`、`stabilize_current_worktree` 或 `next_scope`。
+- `stabilization_report.*`，用于在工作区已有变更时按架构边界分组，并写出 `stabilization_items` 逐组收口清单，避免在 dirty worktree 上继续扩大 scope。
+- `artifact_chain.*` 和 `artifact_chain_ok`，用于证明 `latest -> next_task -> active_task -> stabilization_report` 这条交接链的路径和 digest 一致。
+- `iteration_status.*`，用于保存 `npm run status` 的只读接手状态，摘要列出 `latest.*` 中每个检查的结果，并给出下一条 `next_stabilization_item`。
+
+`npm run continue` 会读取 `next_task.json` 并生成当前 active task，同时刷新并打印和 `npm run status` 一致的接手摘要：
+
+- `repair`：上一轮检查失败，先修复失败检查。
+- `stabilize_current_worktree`：检查通过但工作区仍有未整理变更，先稳定当前改动。
+- `next_scope`：检查通过且工作区干净，可以进入新的小范围实现任务。
+
+当模式是 `stabilize_current_worktree` 时，`stabilization_report.md` 会把 dirty paths 分成 docs、config、companion_agent、desktop_ui、memory、providers、tests、scripts、packaging、project_meta、deleted_legacy 和 other，并为每组生成 status、path_count 和 focus。`next_stabilization_item` 按稳定化优先级选择，先处理 deleted_legacy 和 companion_agent，docs 靠后确认。这个报告不是发布文档，而是下一轮 Agent 工作交接：先确认已有改动都服务 Lite Agent 目标，再决定是否提交、继续修复或开启新 scope。
+
+`npm run iterate` 和 `npm run continue` 结束时都会刷新 `iteration_status.*`。`npm run status` 是只读入口，不重新跑测试，不改写 `latest.*` 检查报告，只检查现有 artifact chain、active task 和 stabilization report，并刷新同一份 status 快照，用于快速判断当前是否可以接手、当前模式是什么、下一步该读哪份交接文件。它会摘要显示上次检查的名称、结果、skipped 状态和退出码，也会用最新检查证据自动验证可机器判断的 stabilization item，例如 deleted legacy 无残留引用。下一条 item 会带上 paths 和 `git diff -- ...` review command；完整检查输出仍以 `latest.*` 为准，`iteration_status.*` 只负责接手判断。
+
+Agent 执行边界由配置控制：
+
+```toml
+[agent]
+mode = "chat"
+engine = "local_tools"
+permission_mode = "default"
+workspace_root = "./data/agent-workspace"
+allow_shell = false
+command_timeout_seconds = 120
+cli_command = ""
+cli_platform = "custom"
+```
+
+`mode = "chat"` 表示普通聊天模式，也是默认值。切到 Agent 模式后，`workspace_root` 就是授权文件夹；Agent 只能修改这个文件夹里面的内容。`engine` 可选 `local_tools`、`claude_code`、`codex_cli`；`permission_mode` 可选 `default`、`plan`、`accept_edits`、`bypass`；`cli_platform` 记录任务 API 当前选择的一键预设。`cli_command` 为空时使用内置默认命令，填写后覆盖第三方 CLI 启动命令。Claude Code 的内置默认命令是 `claude --output-format stream-json --input-format stream-json --print`，Codex 的内置默认命令是 `codex exec -`。
+
+设置页的 Agent 模式、执行引擎、CLI 命令、权限模式、任务 API、授权文件夹和 shell 开关保存后会立即应用到当前 `CompanionRuntime`，不需要重启；其它 provider、人物和语音设置仍按各自说明重启生效。
 
 ## 人物形象
 
@@ -193,8 +323,8 @@ $env:LUMINA_LITE_SMOKE_MS="300"
 - 一个 CompanionRuntime，不做两套聊天流程。
 - 两个窗口共享同一套 runtime。
 - Markdown 文件是长期记忆唯一真源。
-- 索引和缓存可以删除重建，不能成为真源。
+- 不引入 embedding 或向量库；需要检索时优先使用结构化 Markdown、关键词、标签和最近上下文。
 - 图片帧角色基座替代 Live2D 主链路。
-- STT、TTS、Vision 都是可选能力。
-- 没有语音和视觉能力时，文本聊天仍可用。
+- STT、TTS 是可选交互能力；关闭时文本聊天和 Agent 任务仍可用。
+- Vision 不属于 Lite 主线，不作为待迁移能力保留。
 - 迁移完成后删除旧架构，不保留兼容层。

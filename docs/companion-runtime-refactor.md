@@ -1,8 +1,10 @@
-# Lumina Lite 本地原生重构计划
+# Lumina Lite 定位与架构边界
 
-本文档是 Lumina 后续重构的唯一执行边界。它不是讨论稿，也不是兼容计划。
+本文档是 Lumina Lite 当前产品定位、架构边界和历史迁移验收依据。它不是讨论稿，也不是旧架构兼容计划。
 
-新的目标很明确：把 Lumina 从 `Electron + React + Live2D + FastAPI + PostgreSQL` 收束成一个轻量、本地优先、便于打包的 AI 伴侣应用。
+当前目标很明确：把 Lumina 从 `Electron + React + Live2D + FastAPI + PostgreSQL` 收束成一个轻量、本地优先、便于打包的桌面 AI 虚拟伴侣应用。
+
+产品北极星见 [companion-product-principles.md](companion-product-principles.md)：Lumina Lite 追求的是有记忆、有温度、能长期陪伴用户的虚拟伴侣。Agent 能力是伴侣能力的一部分，不是产品中心。
 
 最终形态不是网页壳，也不是前后端分离系统，而是：
 
@@ -10,12 +12,15 @@
 Python 本地原生桌面应用
   + 一个 CompanionRuntime
   + 两个界面窗口
+  + Agent 级任务执行能力
   + 图片帧角色基座
   + Markdown 记忆真源
-  + 可选重能力 worker
+  + 可选 STT/TTS 交互能力
 ```
 
-人物形象本轮只做基座，不处理具体 IP 资源、不生成动作帧、不绑定正式角色设定。后续拿到正身图后，再单独设计角色资源、动作拆分、表情状态和视觉风格。
+人物资源以图片帧 manifest 为唯一入口。当前默认人物已经接入夜希；后续新增人物继续放在 `lumina_lite/assets/characters/<character_id>/`，并通过 `avatar.json` 描述动作帧、fallback 和显示信息。不恢复 Live2D，不让运行时扫描散落图片或猜测角色状态。
+
+Lite 主线不做 Vision 和 embedding。视觉理解、多模态输入、向量库、embedding 索引都不作为未来迁移目标；上下文能力优先来自结构化 Markdown 记忆、最近对话、任务记录和明确工具结果。
 
 ## 0. 当前状态
 
@@ -29,8 +34,13 @@ Python 本地原生桌面应用
 - 旧 Live2D/Pixi 运行时和资源已删除。
 - 旧 Node 依赖已从 `package.json` 和 `package-lock.json` 移除。
 - 当前产品代码只保留 `lumina_lite/`、Lite 配置、Lite 脚本和 Lite 测试。
+- `CompanionRuntime` 已建立第一版 `CompanionTurnAssessment` 边界，会在每轮对话前判断意图、情绪、亲近度、记忆动作、角色动作和回复风格，并注入 prompt 上下文。
+- Agent 任务、项目自动化检查、artifact 交接链已经进入 `CompanionRuntime` 边界。
+- 默认人物资源已经切到夜希图片帧 manifest。
 
-本文档后续章节仍保留完整迁移计划和删除标准，用作验收依据。
+后续章节同时包含当前必须遵守的架构边界、已经完成的历史迁移标准，以及尚需继续补齐的验收要求。历史阶段描述不能解释为要恢复旧 Electron、React、FastAPI、PostgreSQL、Live2D、Vision 或 embedding 主线。
+
+阅读顺序以当前真源为准：先读 `companion-product-principles.md` 判断产品方向，再读 `companion-implementation-roadmap.md` 确认后续实现顺序，然后读本文第 0-5、11、15、16 节确认当前架构边界；第 13 节只保留历史迁移验收记录，不是新的路线图或待办清单。
 
 ## 1. 重构判断
 
@@ -41,7 +51,7 @@ Python 本地原生桌面应用
 这是一次产品和架构边界重定：
 
 - 旧目标：复杂桌面端，Electron 负责前端，FastAPI 负责后端，Live2D 负责人物，PostgreSQL/pgvector 负责记忆。
-- 新目标：轻量本地伴侣，Python 原生壳负责桌面体验，图片帧负责人物表现，Markdown 文件负责记忆真源。
+- 新目标：轻量本地 Agent 伴侣，Python 原生壳负责桌面体验，图片帧负责人物表现，Markdown 文件负责记忆真源，Agent 能力负责把用户目标推进到可交付结果。
 
 因此修法不能围绕“让旧架构继续能跑”，而要围绕“旧架构最终消失”。
 
@@ -56,6 +66,18 @@ CompanionRuntime
 TurnService
   对话回合唯一入口。
 
+AgentTaskService
+  Agent 任务编排唯一入口。
+
+ToolRegistry
+  本地工具、脚本和文件能力登记唯一入口。
+
+ActionExecutor
+  Agent 动作执行唯一入口。
+
+ProjectIterationService
+  项目自动化检查和迭代验证唯一入口。
+
 MemoryService
   记忆读写唯一入口。
 
@@ -69,7 +91,7 @@ AvatarDirector
   人物状态和动作切换唯一入口。
 
 ProviderRegistry
-  LLM、STT、TTS、Vision 等能力选择唯一入口。
+  LLM、STT、TTS 能力选择唯一入口。
 ```
 
 不再允许 Electron 前端、FastAPI router、worker、UI 组件各自拼自己的业务流程。
@@ -115,22 +137,79 @@ ControlWindow
 
 角色窗口双击默认打开聊天控制台。
 
-### 2.3 第一阶段不做的事
+### 2.3 主线不做的事
 
-人物形象 IP 暂时不处理。当前只做接口和占位能力：
+人物资源已经从“占位基座”进入“图片帧 manifest 主线”。新增角色和新增动作只能沿 manifest 扩展：
 
-- 不生成正式角色图。
-- 不设计最终动作集。
-- 不做正式表情拆分。
+- 不恢复 Live2D、Pixi 或动态模型运行时。
+- 不让 UI 或 runtime 直接扫描散落图片。
+- 不把角色设定、动作选择或资源路径散落到 provider、聊天服务或配置 helper。
 - 不做口型精细同步。
-- 不做 Live2D 兼容。
+- 不做 Vision。
+- 不做 embedding 或向量库检索。
 
-第一阶段只要求角色基座可用：
+角色基座的通过标准：
 
-- 能加载一个占位帧目录。
+- 能加载 `assets/characters/<character_id>/avatar.json`。
 - 能播放 idle/speaking/thinking 三种占位状态。
 - 能接收 runtime 事件切换状态。
 - 资源缺失时能显示最小占位，不影响聊天。
+
+### 2.4 Agent 能力
+
+Lite 不是多模态平台，也不是只闲聊的桌宠。它需要具备 Agent 级任务执行能力：
+
+- 理解用户目标并拆成可执行步骤。
+- 调用本地工具、脚本和文件读写能力。
+- 在执行中汇报状态、处理错误、继续推进。
+- 产出可检查的文件、修改、报告或运行结果。
+- 将稳定偏好、长期事实和重要任务结果沉淀到 Markdown 记忆。
+
+Agent 能力必须进入同一个 `CompanionRuntime`。用户文本、语音转写、主动触发和 Agent 任务都不能绕开 `TurnService` / `AgentTaskService` 另建入口。
+
+### 2.5 聊天模式与 Agent 模式
+
+Lite 默认是普通聊天模式，不是默认 Agent 模式。
+
+普通聊天模式只做这些事：
+
+- 正常对话。
+- 读取记忆上下文。
+- 写入对话记忆。
+- 驱动人物状态和可选语音。
+
+普通聊天模式不允许：
+
+- 修改用户文件。
+- 执行本地命令。
+- 扫描或整理用户项目。
+- 自动把一句普通聊天升级成文件操作。
+
+Agent 模式必须由用户明确开启。开启后，入口仍然是同一个聊天入口，但 runtime 要先做意图判断：
+
+```text
+用户输入
+  -> CompanionRuntime.submit_user_text()
+  -> 判断当前是否开启 Agent 模式
+     -> 未开启：普通聊天
+     -> 已开启：判断是否需要本地操作
+        -> 不需要操作：普通回复
+        -> 需要操作：进入 AgentTaskService
+```
+
+Agent 模式不是“所有消息都交给工具执行”。它只是允许 AI 在必要时调用本地工具。能直接回答的问题，仍然走普通聊天回复。
+
+Agent 模式必须配置一个授权文件夹。所有会修改状态的动作只能发生在授权文件夹内：
+
+- 写文件。
+- 删除文件。
+- 移动或重命名文件。
+- 生成报告、草稿、脚本或资源。
+- 运行会产生文件变化的命令。
+
+授权文件夹外的内容不能被 Agent 修改。授权文件夹内部是 Agent 工作区，用户开启 Agent 模式后，默认允许 Agent 在里面自由创建、改写、删除和重组文件。
+
+这个边界服务产品体验：默认聊天保持轻量和安静；开启 Agent 模式后，用户明确知道 AI 可以动的范围。
 
 ## 3. 技术选型
 
@@ -191,15 +270,14 @@ subprocess + stdin/stdout JSON lines
 
 长期记忆唯一真源使用 Markdown 文件。
 
-可选索引可以存在，但只能是缓存：
+轻量索引可以存在，但只能是缓存：
 
 ```text
 memory_index.json
-embeddings.cache
 sqlite_cache.db
 ```
 
-缓存可以删除重建，不能成为真源。
+缓存可以删除重建，不能成为真源。Lite 不引入 embedding 索引；检索优先使用 Markdown 结构、标签、关键词、时间范围和最近上下文。
 
 ### 3.4 打包
 
@@ -221,11 +299,11 @@ LuminaLite/
   models/
 ```
 
-模型和重能力 runtime 默认不塞进主 exe。
+语音模型和可选运行时默认不塞进主 exe。
 
-## 4. 目标目录
+## 4. 当前目录边界
 
-推荐最终目录：
+本节说明当前 Lite 主线的目录边界，不是逐文件同步清单。新增文件必须落在这些边界内；具体文件名以仓库当前状态为准，不按旧规划补回已不存在的模块。
 
 ```text
 lumina_lite/
@@ -233,79 +311,66 @@ lumina_lite/
   main.py
 
   desktop/
-    __init__.py
     app_shell.py
     avatar_window.py
     control_window.py
+    event_bridge.py
     tray.py
-    theme.py
     widgets/
-      chat_panel.py
-      input_bar.py
-      settings_panel.py
-      memory_panel.py
-      status_bar.py
+      avatar_frame_view.py
+      llm_config_dialog.py
+      memory_dialog.py
+      settings_dialog.py
 
   companion/
-    __init__.py
     runtime.py
     turn_service.py
+    agent_task_service.py
+    tool_registry.py
+    action_executor.py
+    project_iteration.py
+    iteration_controller.py
     context.py
     context_pack.py
     events.py
-    emotion.py
-    proactive.py
-    transcript.py
 
   avatar/
-    __init__.py
     avatar_director.py
+    registry.py
     sprite_player.py
     manifest.py
-    fallback_assets.py
 
   memory/
-    __init__.py
     memory_service.py
     markdown_store.py
     schemas.py
-    retrieval.py
-    consolidation.py
     indexer.py
 
   providers/
-    __init__.py
     registry.py
     types.py
     llm/
-      base.py
       pollinations.py
-      openai_compatible.py
+      echo.py
     tts/
-      base.py
       edge.py
       none.py
+      sapi.py
     stt/
-      base.py
       none.py
-    vision/
-      base.py
-      none.py
-
-  workers/
-    __init__.py
-    process_host.py
-    protocol.py
+      sensevoice.py
+      audio_capture.py
+      vad_processor.py
 
   config/
-    __init__.py
     loader.py
     models.py
     defaults.py
+    writer.py
 
   packaging/
-    pyinstaller.spec
-    build_windows.ps1
+    lumina_lite.spec
+    hooks/
 ```
 
 旧目录迁移完成后应删除：
@@ -332,6 +397,8 @@ main.py
        -> TrayController
   -> CompanionRuntime
        -> TurnService
+       -> AgentTaskService
+       -> ProjectIterationService
        -> MemoryService
        -> ProviderRegistry
        -> AvatarDirector
@@ -342,6 +409,9 @@ main.py
 ```text
 ControlWindow 输入
   -> CompanionRuntime.submit_user_text()
+  -> 检查当前 interaction mode
+     -> chat：进入普通对话
+     -> agent：先判断是否需要本地操作
   -> TurnService.run_turn()
   -> MemoryService.build_context()
   -> LLM provider stream
@@ -374,7 +444,112 @@ ProactiveService 触发
 
 主动行为也必须进入同一个 TurnService。
 
-### 5.4 人物动作
+### 5.4 Agent 任务
+
+```text
+ControlWindow 输入任务
+  -> CompanionRuntime.submit_user_text()
+  -> CompanionRuntime 确认 Agent 模式已开启
+  -> 判断本轮是否需要本地操作
+  -> 不需要操作时仍走 TurnService 普通回复
+  -> 需要操作时进入 AgentTaskService
+  -> AgentTaskService.plan_task()
+  -> ToolRegistry 选择可用工具
+  -> ActionExecutor 在授权文件夹内执行动作
+  -> RuntimeEvent agent_step_started / agent_step_finished
+  -> ControlWindow 显示进度和结果
+  -> MemoryService.record_task_result()
+```
+
+Agent 任务不能形成第二套聊天入口。它是对同一轮对话的扩展，不是另一个 runtime。
+
+Agent 工具的修改边界是授权文件夹。`ActionExecutor` 必须把写入、删除、移动、命令 cwd 和命令产生的文件变化限制在授权文件夹内。授权文件夹外的路径不能作为写目标或命令工作目录。
+
+### 5.5 项目自动化迭代检查
+
+```text
+CompanionRuntime.run_project_iteration_checks()
+  -> ProjectIterationService.run_checks()
+  -> AgentTaskService.run_actions()
+  -> ActionExecutor 执行 compile/test/architecture scan
+  -> RuntimeEvent agent_step_started / agent_step_finished
+  -> MemoryService.record_task_result()
+```
+
+默认检查至少覆盖：
+
+- `python -m compileall -q lumina_lite`
+- `python -m pytest tests/test_lumina_lite_runtime.py -q`
+- Qt offscreen 桌面烟测：`QT_QPA_PLATFORM=offscreen`、`LUMINA_LITE_SMOKE_MS=300`、`python -m lumina_lite.main`
+- 旧 Vision/embedding 运行时残留扫描。
+- 文档边界扫描，确认 README、AGENTS 和本文件没有把旧 Electron/React/FastAPI/PostgreSQL/Live2D、Vision 或 embedding 写成未来路线。
+- PyInstaller 打包检查：`powershell -ExecutionPolicy Bypass -File scripts/build_lite.ps1`
+
+命令行入口：
+
+```text
+scripts/run_lite_iteration_checks.ps1
+scripts/continue_lite_iteration.ps1
+scripts/iteration_status.ps1
+npm run iterate
+npm run continue
+npm run status
+```
+
+`npm run iterate` 是完整迭代状态生成入口，必须一次性写出 `latest.*`、`next_task.*`、`active_task.*` 和 `stabilization_report.*`。`next_task.json` 必须记录 source report 路径、生成时间和稳定 digest；`active_task.json` 和 `stabilization_report.json` 必须继续记录上游 task/report digest，保证交接链可追溯。生成完成后必须自动校验 `artifact_chain_ok`，证明 `latest -> next_task -> active_task -> stabilization_report` 的路径和 digest 一致。`npm run continue` 只消费已有 `next_task.json`，用于重建当前 active task 和稳定化报告，不能替代检查入口；如果 `next_task.json` 落后于 `latest.json`、指向另一份 source report，或 digest 对不上，必须拒绝继续，除非显式允许 stale task。`npm run continue` 成功后必须打印和 `npm run status` 一致的接手摘要，包括 next stabilization item 和 review command。
+
+artifact 链的写入和校验必须集中在 `write_project_iteration_artifacts()`。CLI 脚本只能调用这个统一入口并展示结果，不能自己维护第二套 artifact 编排。
+
+`npm run iterate` 和 `npm run continue` 结束时都必须刷新 `iteration_status.*`。`npm run status` 是只读状态入口。它不能运行测试，不能改写 `latest.*` 检查报告，只能读取现有 artifact chain、active task、latest check summary 和 stabilization report，输出当前 `mode`、`dirty_path_count`、`failed_check_count`、`skipped_check_count`、上次检查摘要、下一条 `next_stabilization_item`、`next_action` 和 chain issues，并刷新同一份 status 快照。它可以用最新检查证据自动验证可机器判断的 stabilization item，例如 deleted legacy 无残留引用；下一条 item 必须包含 paths 和 `git diff -- ...` review command，方便下一轮直接审查对应分组；完整检查证据仍以 `latest.*` 为准。
+
+报告输出：
+
+```text
+outputs/iteration_checks/latest.json
+outputs/iteration_checks/latest.md
+outputs/iteration_checks/next_task.json
+outputs/iteration_checks/next_task.md
+outputs/iteration_checks/active_task.json
+outputs/iteration_checks/active_task.md
+outputs/iteration_checks/stabilization_report.json
+outputs/iteration_checks/stabilization_report.md
+outputs/iteration_checks/artifact_chain.json
+outputs/iteration_checks/artifact_chain.md
+outputs/iteration_checks/iteration_status.json
+outputs/iteration_checks/iteration_status.md
+```
+
+报告必须包含：
+
+- 每个检查的命令、退出码、输出和失败原因。
+- 因前置失败未执行的检查必须以 `skipped` 形式保留在报告里，不能从 `latest.*` 消失。
+- CLI 摘要必须复用同一套 `ok / failed / skipped` 状态语义，不能把 skipped 打印成 failed。
+- 当前 `git status --short` 工作区快照。
+- 失败检查分类。
+- 下一步动作建议。
+- 下一轮任务交接文件，失败时是修复任务，通过时是继续迭代任务。
+- 当前 active task 文件，自动区分修复、稳定当前工作区和新 scope 三种模式。
+- 当前工作区稳定化报告，按架构边界分组 dirty paths，并写出 `stabilization_items` 逐组收口清单，防止在未收口的变更上继续扩大 scope。
+- artifact chain 校验文件和校验结果，失败时命令必须非零退出。
+- iteration status 文件，用于下一轮 Agent 不重跑测试也能读取当前接手状态，摘要列出 `latest.*` 中每个检查的结果，并给出下一条 `next_stabilization_item`；它不是测试报告的替代品，完整检查证据仍在 `latest.*`。
+
+Active task 模式：
+
+```text
+repair
+  上一轮检查失败，下一轮只处理失败检查。
+
+stabilize_current_worktree
+  检查通过但有 dirty paths，下一轮先整理和验证当前改动。
+  必须读取 stabilization_report.*，确认每组改动都服务当前 Lite Agent 目标。
+
+next_scope
+  检查通过且工作区干净，下一轮可以选择新的小范围任务。
+```
+
+`stabilization_report.*` 是工作区交接文件，不是用户功能说明。它只回答四个问题：当前有哪些 dirty paths、这些路径分别属于哪个架构边界、每组当前 status/path_count/focus 是什么、下一轮应该先稳定哪一组。下一组必须按稳定化优先级选择，先处理 deleted legacy 和 Companion/Agent 核心；scripts、packaging 和 project_meta 代表命令入口、打包边界和项目元数据；docs 靠后确认。它不能替代 `latest.*` 的检查证据，也不能作为跳过测试的理由。
+
+### 5.6 人物动作
 
 ```text
 RuntimeEvent thinking_started
@@ -474,6 +649,7 @@ lumina_lite/companion/runtime.py
 
 - 作为伴侣行为唯一入口。
 - 接收文本、语音转写、主动触发。
+- 接收需要 Agent 执行的用户目标。
 - 创建 `CompanionContext`。
 - 调用 `TurnService`。
 - 发布 RuntimeEvent。
@@ -486,7 +662,94 @@ lumina_lite/companion/runtime.py
 - UI 渲染。
 - worker 内部实现。
 
-### 6.5 TurnService
+### 6.5 AgentTaskService
+
+文件：
+
+```text
+lumina_lite/companion/agent_task_service.py
+```
+
+职责：
+
+- 将用户目标拆成可执行步骤。
+- 选择需要调用的本地工具。
+- 组织执行顺序和错误恢复。
+- 把每一步进度通过 runtime 事件发出。
+- 把最终结果交回 `TurnService` 和 `MemoryService`。
+- 空 action list 必须明确失败，不能因为没有失败步骤就记为成功。
+
+不负责：
+
+- 绕过 `CompanionRuntime` 接收用户输入。
+- 直接渲染 UI。
+- 直接读写长期记忆文件。
+- 持有 provider 实例。
+
+### 6.6 ToolRegistry
+
+文件：
+
+```text
+lumina_lite/companion/tool_registry.py
+```
+
+职责：
+
+- 登记 Agent 可调用的本地工具。
+- 描述每个工具的输入、输出、风险和工作目录边界。
+- 根据配置和运行环境暴露可用能力。
+
+不负责：
+
+- 自行规划任务。
+- 保存会话历史。
+- 决定哪些记忆应该沉淀。
+
+### 6.7 ActionExecutor
+
+文件：
+
+```text
+lumina_lite/companion/action_executor.py
+```
+
+职责：
+
+- 执行 `AgentTaskService` 选定的动作。
+- 统一处理命令、脚本、文件读写和超时。
+- 返回结构化执行结果。
+- 在执行前校验动作参数；检查定义错误必须明确失败，不能伪装成命令运行失败。
+- 所有 Agent 工具输出都必须有默认上限；命令、文件读取和目录列表超出时都要写明截断，避免报告和记忆被大输出污染。
+
+不负责：
+
+- 解释用户意图。
+- 拼接 prompt。
+- 直接更新 UI。
+
+### 6.8 ProjectIterationService
+
+文件：
+
+```text
+lumina_lite/companion/project_iteration.py
+```
+
+职责：
+
+- 编排项目自动化迭代检查。
+- 复用 `AgentTaskService` 执行检查步骤。
+- 固化 Lite 的默认验证门槛。
+- 将检查结果作为任务结果交回记忆系统。
+
+不负责：
+
+- 直接运行 shell 命令。
+- 直接读写 Markdown 记忆文件。
+- 替代人工判断要改什么代码。
+
+### 6.9 TurnService
 
 文件：
 
@@ -505,7 +768,7 @@ lumina_lite/companion/turn_service.py
 
 这是唯一允许调用 LLM chat/completion 的业务模块。
 
-### 6.6 MemoryService
+### 6.10 MemoryService
 
 文件：
 
@@ -519,6 +782,7 @@ lumina_lite/memory/memory_service.py
 - 调用 MarkdownMemoryStore。
 - 构建 prompt 所需记忆上下文。
 - 记录原始对话流水。
+- 记录重要任务结果。
 - 管理长期记忆提炼。
 - 管理索引刷新。
 
@@ -528,7 +792,7 @@ lumina_lite/memory/memory_service.py
 - 直接操作 UI。
 - 持有 provider 状态。
 
-### 6.7 MarkdownMemoryStore
+### 6.11 MarkdownMemoryStore
 
 文件：
 
@@ -547,9 +811,9 @@ lumina_lite/memory/markdown_store.py
 
 - 判断哪些内容重要。
 - 生成总结。
-- 调 embedding。
+- 做 embedding 或向量检索。
 
-### 6.8 ProviderRegistry
+### 6.12 ProviderRegistry
 
 文件：
 
@@ -559,7 +823,7 @@ lumina_lite/providers/registry.py
 
 职责：
 
-- 根据配置创建 LLM/STT/TTS/Vision provider。
+- 根据配置创建 LLM/STT/TTS provider。
 - 对外返回稳定接口。
 - 处理 provider 不可用时的降级。
 
@@ -596,6 +860,13 @@ user_message_recorded
 assistant_message_started
 assistant_message_delta
 assistant_message_finished
+
+companion_turn_assessed
+
+agent_task_started
+agent_step_started
+agent_step_finished
+agent_task_finished
 
 emotion_changed
 avatar_motion_requested
@@ -728,7 +999,6 @@ data/memory/
     2026-07-02.md
   index/
     memory_index.json
-    embeddings.cache
 ```
 
 ### 9.2 文件职责
@@ -758,7 +1028,7 @@ raw_turns/
   只追加，不直接代表长期记忆。
 
 index/
-  可删除重建的检索缓存。
+  可删除重建的轻量检索缓存。
 ```
 
 ### 9.3 Markdown 条目格式
@@ -803,16 +1073,18 @@ index/
 执行顺序：
 
 1. MemoryService 读取 profile、relationship、preferences、instructions。
-2. 根据用户输入检索 episodes。
+2. 根据用户输入和当前任务检索 episodes。
 3. 读取最近 raw_turns 中的短期上下文。
-4. 合成 `MemoryContextPack`。
-5. TurnService 只消费 `MemoryContextPack`，不直接读文件。
+4. 读取相关任务记录和明确工具结果。
+5. 合成 `MemoryContextPack`。
+6. TurnService 只消费 `MemoryContextPack`，不直接读文件。
 
 通过标准：
 
 - prompt 动态上下文只来自 MemoryService。
 - Markdown 文件是长期记忆唯一真源。
 - 删除 index 后，系统能从 Markdown 重建索引。
+- 不依赖 embedding 或向量库也能取到可解释的上下文。
 
 失败处理：
 
@@ -859,30 +1131,53 @@ language = "zh-CN"
 data_dir = "./data"
 
 [desktop]
-start_avatar_window = true
+start_avatar_window = false
 start_control_window = true
 avatar_always_on_top = true
+background_image = ""
 
 [companion]
-character_id = "default"
+character_id = "yexi"
 user_id = "default_user"
 user_name = "User"
+system_prompt = """你是夜希，一个本地优先、长期陪伴用户的 AI 虚拟伴侣。你有记忆，也有温度；默认用自然、简洁、直接但温柔的中文回应。普通聊天时不要把用户当成工单，不要声称已经执行本地操作；只有用户明确开启 Agent 模式并授权工作区后，才汇报实际执行结果。"""
+
+[agent]
+mode = "chat"
+workspace_root = "./data/agent-workspace"
+allow_shell = false
+command_timeout_seconds = 120
 
 [memory]
 store = "markdown"
 path = "./data/memory"
 recent_turn_limit = 20
-enable_embedding_index = false
+overflow_strategy = "slide"
+
+[audio]
+device_name = ""
+sample_rate = 16000
+frame_duration_ms = 30
+vad_aggressiveness = 2
+speech_start_threshold = 0.8
+speech_end_threshold = 0.15
+min_speech_frames = 15
 
 [providers]
 llm = "pollinations"
+llm_mode = "free_tier"
+llm_platform = "pollinations"
 llm_model = "openai-fast"
 llm_base_url = "https://gen.pollinations.ai/v1"
 llm_api_key = ""
-llm_temperature = 0.7
-tts = "none"
-stt = "none"
-vision = "none"
+llm_thinking_enabled = false
+tts = "edge"
+tts_voice = "zh-CN-XiaoxiaoNeural"
+tts_rate = "+0%"
+tts_pitch = "+0Hz"
+stt = "sensevoice"
+stt_device = "auto"
+stt_model_dir = "./data/models/sense-voice"
 
 [packaging]
 portable_mode = true
@@ -907,6 +1202,11 @@ portable_mode = true
 - 运行期只读 RuntimeConfig。
 - 修改设置必须通过 ConfigService。
 - 配置写入位置固定。
+- 默认 `agent.mode` 是 `chat`，不会自动执行本地操作。
+- `agent.mode = "agent"` 时，`CompanionRuntime` 必须先让 LLM 输出结构化决策：直接回复走同一轮对话，操作任务进入 `AgentTaskService`。
+- `agent.workspace_root` 是 Agent 授权文件夹；Agent 模式下所有修改都必须限制在这里。
+- 文件类工具必须统一解析授权文件夹边界；命令执行必须固定工作目录，并拒绝参数中明显指向授权文件夹外的绝对路径或 `..` 路径。
+- 设置页保存 Agent 模式、授权文件夹和 shell 开关后，必须立即更新当前 `CompanionRuntime` 的 Agent 工具边界。
 - Pollinations 默认走免 key 匿名接口；配置 key 后才切到带 Authorization 的兼容接口。
 
 失败处理：
@@ -916,7 +1216,7 @@ portable_mode = true
 - provider 不存在：降级到 none provider 或阻断启动，视能力是否必需。
 - 远程 LLM 请求失败：应用仍启动，发送消息时通过 `runtime_error` 把接口错误显示给用户。
 
-## 11. Provider 和 Worker
+## 11. Provider、Agent 工具和 Worker
 
 ### 11.1 Provider 类型
 
@@ -931,10 +1231,9 @@ TTS provider
 
 STT provider
   可选。没有 STT 时文本输入仍可用。
-
-Vision provider
-  可选。没有 Vision 时对话和记忆仍可用。
 ```
+
+Vision 不属于 Lite 主线。Agent 任务需要读文件、运行脚本或操作本地项目时，走 `ToolRegistry` 和 `ActionExecutor`，不新增 Vision provider 或多模态 provider。
 
 ### 11.2 None provider
 
@@ -943,19 +1242,32 @@ Vision provider
 ```text
 tts.none
 stt.none
-vision.none
 ```
 
 作用不是兼容旧架构，而是表达“能力关闭”。
 
-### 11.3 Worker 边界
+### 11.3 Agent 工具边界
 
-Worker 只用于重能力：
+Agent 工具只服务任务执行：
+
+- 文件读取和写入。
+- 命令、脚本和测试执行。
+- 项目检查、整理和报告生成。
+- 其它明确可验证的本地动作。
+
+Agent 工具禁止拥有：
+
+- 长期记忆真源。
+- 独立聊天历史。
+- 独立 provider 配置。
+- 绕过 `CompanionRuntime` 的用户入口。
+
+### 11.4 Worker 边界
+
+Worker 只用于语音重能力：
 
 - 本地 STT。
 - 本地 TTS。
-- 本地 Vision。
-- 未来可能的 embedding。
 
 Worker 禁止拥有：
 
@@ -1147,7 +1459,11 @@ Live2D 配置项
 - 旧 Live2D 动作无法等价迁移：记录为新 IP 设计需求，不保留 Live2D。
 - 口型无法精细同步：第一阶段降级为 speaking 循环。
 
-## 13. 迁移阶段
+## 13. 迁移阶段验收记录
+
+本节是历史迁移顺序和验收边界，不是当前要重新执行的路线图。已经删除的旧架构不能因为阶段文字再次被引入；未完成事项只能沿 `lumina_lite/`、`CompanionRuntime`、Markdown 记忆、图片帧 manifest 和 Agent 工具边界继续补齐。
+
+下面每个阶段里的“目标、任务、验收、删除”用于解释迁移为什么这样收口；判断当前下一步时，以 README 的目标定位、本文件第 0-5 节的当前架构边界，以及 `npm run iterate` / `npm run status` 的最新报告为准。
 
 ### 阶段 0：锁定新路线
 
@@ -1191,10 +1507,10 @@ Live2D 配置项
 - 输入框能触发一条本地 echo 回复。
 - 透明角色窗口能显示占位图。
 
-删除：
+历史状态：
 
-- 本阶段不删除旧 Electron，避免基座未成时断主线。
-- 但不能新增旧 Electron 功能。
+- 该阶段发生在旧主线尚未完全删除之前；当前仓库已经删除旧 Electron/React 主线。
+- 后续不得恢复旧 Electron 功能或兼容入口。
 
 ### 阶段 2：建立 CompanionRuntime
 
@@ -1323,32 +1639,39 @@ Live2D 配置项
 
 - 不再新增 Live2D 相关功能。
 
-### 阶段 7：语音和重能力按需迁移
+### 阶段 7：Agent 能力和语音按需迁移
 
 目标：
 
-- STT/TTS/Vision 作为可选能力回归。
+- 建立 Agent 级任务执行能力。
+- STT/TTS 作为可选交互能力回归。
+- Vision 和 embedding 不进入 Lite 主线。
 
 任务：
 
-- 建立 none provider。
+- 新建或补齐 `AgentTaskService`。
+- 新建或补齐 `ToolRegistry`。
+- 新建或补齐 `ActionExecutor`。
+- 建立 `stt.none` 和 `tts.none` provider。
 - 迁移 TTS provider。第一阶段允许使用 Windows SAPI 作为轻量 provider，不引入大模型。
 - 迁移 STT provider。
-- 迁移 Vision provider。
-- 需要模型的能力放入 worker。
+- 需要模型的语音能力可以放入 worker。
 
 验收：
 
-- 无 STT/TTS/Vision 时文本聊天可用。
-- `ProviderRegistry` 中存在 `stt.none`、`tts.none`、`vision.none` 的正式 provider 边界。
+- Agent 任务从 `CompanionRuntime` 进入，不产生第二套聊天入口。
+- Agent 工具调用通过 `ToolRegistry` 和 `ActionExecutor`，不直接散落在 UI 或 provider 内。
+- 无 STT/TTS 时文本聊天和 Agent 任务可用。
+- `ProviderRegistry` 中存在 `stt.none`、`tts.none` 的正式 provider 边界。
 - `ProviderRegistry` 中存在 `tts.sapi` 或等价轻量 TTS provider，开启后由 `tts_started/tts_finished` 事件驱动 speaking 状态。
-- 控制台能显示 LLM/STT/TTS/Vision 当前 provider 和开关状态。
+- 控制台能显示 LLM/STT/TTS 当前 provider 和开关状态。
 - 开启 TTS 后 speaking 状态跟随播放。
-- worker 崩溃不影响主 UI。
+- 语音 worker 崩溃不影响主 UI 和 Agent 任务。
 
 删除：
 
-- 旧 worker 只在能力迁完后删除。
+- 不迁移旧 Vision 能力。
+- 不新增 embedding、向量库或相关缓存主线。
 - 旧 worker 控制协议不保留兼容层。
 
 ### 阶段 8：打包和便携模式
@@ -1412,16 +1735,15 @@ Live2D 配置项
 
 ### 14.1 基础测试
 
-必须新增：
+当前 Lite 测试集中在 `tests/test_lumina_lite_runtime.py`。是否拆成多个测试文件只按维护需要决定，不作为架构目标。基础测试至少覆盖：
 
-```text
-tests/test_runtime_turn.py
-tests/test_markdown_memory_store.py
-tests/test_memory_service.py
-tests/test_avatar_manifest.py
-tests/test_provider_registry.py
-tests/test_config_loader.py
-```
+- `CompanionRuntime` 和对话回合。
+- Agent task、工具注册、动作执行和项目迭代 artifact 链。
+- Markdown memory store、记忆窗口和时间顺序。
+- avatar manifest、角色 registry 和桌面窗口基座。
+- provider registry、LLM/STT/TTS 降级边界。
+- 配置 loader、defaults、writer 和本地示例配置。
+- PyInstaller spec 和本地 hook 边界。
 
 ### 14.2 手工验证
 
@@ -1456,10 +1778,13 @@ tests/test_config_loader.py
 - 人物形象暂时只有基座，但接口完整。
 - 文本聊天可用。
 - Markdown 是长期记忆唯一真源。
-- 删除缓存后可重建索引。
+- 删除缓存后可重建轻量索引。
 - 无数据库也能运行。
-- STT/TTS/Vision 是可选能力。
-- 无 STT/TTS/Vision 时文本聊天可用。
+- 具备 Agent 级任务执行能力。
+- STT/TTS 是可选交互能力。
+- 无 STT/TTS 时文本聊天和 Agent 任务可用。
+- 不依赖 Vision。
+- 不依赖 embedding 或向量库。
 - 主应用不依赖 Electron。
 - 主应用不依赖 React。
 - 主应用不依赖 FastAPI 内部主链路。

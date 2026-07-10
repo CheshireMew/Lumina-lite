@@ -2,10 +2,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 
+from lumina_lite.companion.assessment import CompanionTurnAssessment
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextPack
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.providers.registry import ProviderRegistry
+
+
+DEFAULT_CAPABILITY_BOUNDARY = (
+    "默认作为普通陪伴聊天回应。"
+    "不要声称自己已经读取、写入、删除、移动或运行了本地文件/命令；"
+    "只有 CompanionRuntime 已经进入 Agent 执行路径并返回结果时，才汇报本地操作结果。"
+)
 
 
 class TurnService:
@@ -20,20 +28,18 @@ class TurnService:
         self._providers = providers
         self._system_prompt = system_prompt
 
-    def run_turn(self, context: CompanionContext, user_message: str) -> str:
-        pack = self.build_context_pack(user_message)
-        assistant_message = self._providers.llm.generate_reply(context, pack)
-        self.record_turn(context, user_message, assistant_message)
-        return assistant_message
-
     def stream_turn(
         self,
         context: CompanionContext,
         user_message: str,
         *,
+        assessment: CompanionTurnAssessment | None = None,
         should_stop: Callable[[], bool] | None = None,
+        on_context_pack: Callable[[ContextPack], None] | None = None,
     ) -> Iterator[str]:
-        pack = self.build_context_pack(user_message)
+        pack = self.build_context_pack(user_message, assessment=assessment)
+        if on_context_pack is not None:
+            on_context_pack(pack)
         stream_reply = getattr(self._providers.llm, "stream_reply", None)
         if callable(stream_reply):
             source = stream_reply(context, pack)
@@ -46,12 +52,26 @@ class TurnService:
             if chunk:
                 yield str(chunk)
 
-    def build_context_pack(self, user_message: str) -> ContextPack:
+    def build_context_pack(
+        self,
+        user_message: str,
+        *,
+        assessment: CompanionTurnAssessment | None = None,
+    ) -> ContextPack:
+        memory_pack = self._memory.build_memory_context_pack(user_message)
+        episodes_context = memory_pack.prompt_episodes_text()
         return ContextPack(
-            memory_context=self._memory.build_context(user_message),
-            recent_turns=self._memory.get_recent_turns_text(),
+            memory_context=memory_pack.prompt_full_text(),
+            recent_turns=memory_pack.recent_turns,
             user_message=user_message,
             system_prompt=self._system_prompt,
+            companion_state=assessment.to_prompt_section() if assessment is not None else "",
+            profile_context=memory_pack.profile,
+            relationship_context=memory_pack.prompt_relationship_text(),
+            preferences_context=memory_pack.preferences,
+            instructions_context=memory_pack.instructions,
+            episodes_context=episodes_context,
+            capability_boundary=DEFAULT_CAPABILITY_BOUNDARY,
         )
 
     def record_turn(

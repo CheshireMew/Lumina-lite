@@ -42,7 +42,7 @@ class EdgeTTSProvider:
             return "Edge TTS playback is currently wired for Windows."
         return ""
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, *, style: str = "natural") -> None:
         message = text.strip()
         if not message:
             return
@@ -52,7 +52,7 @@ class EdgeTTSProvider:
         self._stop_event.clear()
         with tempfile.TemporaryDirectory(prefix="lumina_edge_tts_") as tmp_dir:
             audio_path = Path(tmp_dir) / "speech.mp3"
-            asyncio.run(self._write_audio(message, audio_path))
+            asyncio.run(self._write_audio(message, audio_path, style=style))
             if self._stop_event.is_set():
                 return
             self._play_audio(audio_path, max_seconds=_playback_timeout_seconds(message))
@@ -60,12 +60,13 @@ class EdgeTTSProvider:
     def stop(self) -> None:
         self._stop_event.set()
 
-    async def _write_audio(self, text: str, audio_path: Path) -> None:
+    async def _write_audio(self, text: str, audio_path: Path, *, style: str = "natural") -> None:
+        rate, pitch = _voice_tuning_for_style(style, default_rate=self.rate, default_pitch=self.pitch)
         communicate = edge_tts.Communicate(
             text,
             self.voice,
-            rate=self.rate or "+0%",
-            pitch=self.pitch or "+0Hz",
+            rate=rate,
+            pitch=pitch,
         )
         await communicate.save(str(audio_path))
 
@@ -99,3 +100,21 @@ class EdgeTTSProvider:
 
 def _playback_timeout_seconds(text: str) -> int:
     return max(10, min(180, round(len(text.strip()) / 3) + 10))
+
+
+def _voice_tuning_for_style(
+    style: str,
+    *,
+    default_rate: str = "+0%",
+    default_pitch: str = "+0Hz",
+) -> tuple[str, str]:
+    value = style.strip().lower()
+    if value == "soft":
+        return "-8%", "-10Hz"
+    if value == "bright":
+        return "+8%", "+20Hz"
+    if value == "quiet":
+        return "-14%", "-20Hz"
+    if value == "clear":
+        return "+0%", "+0Hz"
+    return default_rate or "+0%", default_pitch or "+0Hz"

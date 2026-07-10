@@ -26,6 +26,11 @@ class SpritePlayer:
         frames = self.current_frame_paths()
         return frames[0] if frames else None
 
+    def has_motion(self, motion: str) -> bool:
+        if not self._manifest:
+            return True
+        return motion in self._manifest.motions
+
     def current_frame_paths(self) -> list[Path]:
         if not self._manifest:
             return []

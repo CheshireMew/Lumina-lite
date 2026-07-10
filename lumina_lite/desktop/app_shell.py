@@ -55,9 +55,11 @@ class DesktopShell:
             app=self.app,
             avatar_window=self.avatar_window,
             control_window=self.control_window,
+            language=self.config.app.language,
         )
         self.events.subscribe(self.avatar_window.post_event)
         self.events.subscribe(self.control_window.post_event)
+        self.app.aboutToQuit.connect(self.control_window.shutdown)
 
     def run(self) -> int:
         if self.config.desktop.start_avatar_window:
