@@ -6,7 +6,6 @@ from pathlib import Path
 from lumina_lite.assets import package_asset_path
 from lumina_lite.avatar.manifest import load_avatar_manifest
 
-
 DEFAULT_CHARACTER_ID = "yexi"
 
 

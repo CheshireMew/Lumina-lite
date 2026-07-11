@@ -3,33 +3,30 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from lumina_lite.config.defaults import DEFAULT_CONFIG
+
 
 @dataclass(frozen=True)
 class AppSection:
-    name: str = "Lumina Lite"
-    language: str = "zh-CN"
-    data_dir: Path = Path("./data")
+    name: str = str(DEFAULT_CONFIG["app"]["name"])
+    language: str = str(DEFAULT_CONFIG["app"]["language"])
+    data_dir: Path = Path(DEFAULT_CONFIG["app"]["data_dir"])
 
 
 @dataclass(frozen=True)
 class DesktopSection:
-    start_avatar_window: bool = False
-    start_control_window: bool = True
-    avatar_always_on_top: bool = True
-    background_image: str = ""
+    start_avatar_window: bool = bool(DEFAULT_CONFIG["desktop"]["start_avatar_window"])
+    start_control_window: bool = bool(DEFAULT_CONFIG["desktop"]["start_control_window"])
+    avatar_always_on_top: bool = bool(DEFAULT_CONFIG["desktop"]["avatar_always_on_top"])
+    background_image: str = str(DEFAULT_CONFIG["desktop"]["background_image"])
 
 
 @dataclass(frozen=True)
 class CompanionSection:
-    character_id: str = "yexi"
-    user_id: str = "default_user"
-    user_name: str = "User"
-    system_prompt: str = (
-        "你是夜希，一个本地优先、长期陪伴用户的 AI 虚拟伴侣。"
-        "你有记忆，也有温度；默认用自然、简洁、直接但温柔的中文回应。"
-        "普通聊天时不要把用户当成工单，不要声称已经执行本地操作；"
-        "只有用户明确开启 Agent 模式并授权工作区后，才汇报实际执行结果。"
-    )
+    character_id: str = str(DEFAULT_CONFIG["companion"]["character_id"])
+    user_id: str = str(DEFAULT_CONFIG["companion"]["user_id"])
+    user_name: str = str(DEFAULT_CONFIG["companion"]["user_name"])
+    system_prompt: str = str(DEFAULT_CONFIG["companion"]["system_prompt"])
 
 
 @dataclass(frozen=True)
@@ -46,76 +43,67 @@ class AgentCliConfig:
 
 @dataclass(frozen=True)
 class AgentSection:
-    mode: str = "chat"
-    engine: str = "local_tools"
-    workspace_root: Path = Path("./data/agent-workspace")
-    allow_shell: bool = False
-    command_timeout_seconds: float = 120.0
-    permission_mode: str = "default"
-    cli_command: str = ""
-    cli_platform: str = "custom"
-    cli_base_url: str = ""
-    cli_api_key: str = ""
-    cli_model: str = ""
-    cli_heavy_model: str = ""
-    cli_balanced_model: str = ""
-    cli_light_model: str = ""
-    cli_subagent_model: str = ""
-    cli_effort_level: str = ""
+    mode: str = str(DEFAULT_CONFIG["agent"]["mode"])
+    engine: str = str(DEFAULT_CONFIG["agent"]["engine"])
+    workspace_root: Path = Path(DEFAULT_CONFIG["agent"]["workspace_root"])
+    command_timeout_seconds: float = float(DEFAULT_CONFIG["agent"]["command_timeout_seconds"])
+    permission_mode: str = str(DEFAULT_CONFIG["agent"]["permission_mode"])
+    cli_executable: str = str(DEFAULT_CONFIG["agent"]["cli_executable"])
 
-    def cli_config(self) -> AgentCliConfig:
-        return AgentCliConfig(
-            base_url=self.cli_base_url,
-            api_key=self.cli_api_key,
-            model=self.cli_model,
-            heavy_model=self.cli_heavy_model,
-            balanced_model=self.cli_balanced_model,
-            light_model=self.cli_light_model,
-            subagent_model=self.cli_subagent_model,
-            effort_level=self.cli_effort_level,
-        )
+
+@dataclass(frozen=True)
+class AiConnectionProfile:
+    profile_id: str
+    name: str
+    template_id: str = "custom"
+    api_key: str = ""
+    chat_endpoint: str = ""
+    chat_model: str = ""
+    claude_base_url: str = ""
+    claude_model: str = ""
+    claude_heavy_model: str = ""
+    claude_balanced_model: str = ""
+    claude_light_model: str = ""
+    claude_subagent_model: str = ""
+    claude_effort_level: str = ""
+    codex_base_url: str = ""
+    codex_model: str = ""
+
+
+@dataclass(frozen=True)
+class AiSection:
+    chat_connection_id: str = str(DEFAULT_CONFIG["ai"]["chat_connection_id"])
+    agent_connection_id: str = str(DEFAULT_CONFIG["ai"]["agent_connection_id"])
+    profiles: tuple[AiConnectionProfile, ...] = ()
 
 
 @dataclass(frozen=True)
 class MemorySection:
-    store: str = "markdown"
-    path: Path = Path("./data/memory")
-    recent_turn_limit: int = 20
-    overflow_strategy: str = "slide"
+    path: Path = Path(DEFAULT_CONFIG["memory"]["path"])
+    recent_turn_limit: int = int(DEFAULT_CONFIG["memory"]["recent_turn_limit"])
+    overflow_strategy: str = str(DEFAULT_CONFIG["memory"]["overflow_strategy"])
 
 
 @dataclass(frozen=True)
 class AudioSection:
-    device_name: str = ""
-    sample_rate: int = 16000
-    frame_duration_ms: int = 30
-    vad_aggressiveness: int = 2
-    speech_start_threshold: float = 0.8
-    speech_end_threshold: float = 0.15
-    min_speech_frames: int = 15
+    device_name: str = str(DEFAULT_CONFIG["audio"]["device_name"])
+    sample_rate: int = int(DEFAULT_CONFIG["audio"]["sample_rate"])
+    frame_duration_ms: int = int(DEFAULT_CONFIG["audio"]["frame_duration_ms"])
+    vad_aggressiveness: int = int(DEFAULT_CONFIG["audio"]["vad_aggressiveness"])
+    speech_start_threshold: float = float(DEFAULT_CONFIG["audio"]["speech_start_threshold"])
+    speech_end_threshold: float = float(DEFAULT_CONFIG["audio"]["speech_end_threshold"])
+    min_speech_frames: int = int(DEFAULT_CONFIG["audio"]["min_speech_frames"])
 
 
 @dataclass(frozen=True)
 class ProvidersSection:
-    llm: str = "pollinations"
-    llm_mode: str = "free_tier"
-    llm_platform: str = "pollinations"
-    llm_model: str = "openai-fast"
-    llm_base_url: str = "https://gen.pollinations.ai/v1"
-    llm_api_key: str = ""
-    llm_thinking_enabled: bool = False
-    tts: str = "edge"
-    tts_voice: str = "zh-CN-XiaoxiaoNeural"
-    tts_rate: str = "+0%"
-    tts_pitch: str = "+0Hz"
-    stt: str = "sensevoice"
-    stt_device: str = "auto"
-    stt_model_dir: str = "./data/models/sense-voice"
-
-
-@dataclass(frozen=True)
-class PackagingSection:
-    portable_mode: bool = True
+    tts: str = str(DEFAULT_CONFIG["providers"]["tts"])
+    tts_voice: str = str(DEFAULT_CONFIG["providers"]["tts_voice"])
+    tts_rate: str = str(DEFAULT_CONFIG["providers"]["tts_rate"])
+    tts_pitch: str = str(DEFAULT_CONFIG["providers"]["tts_pitch"])
+    stt: str = str(DEFAULT_CONFIG["providers"]["stt"])
+    stt_device: str = str(DEFAULT_CONFIG["providers"]["stt_device"])
+    stt_model_dir: str = str(DEFAULT_CONFIG["providers"]["stt_model_dir"])
 
 
 @dataclass(frozen=True)
@@ -123,17 +111,17 @@ class ConfigRecoveryStatus:
     recovered: bool = False
     reason: str = ""
     source_path: str = ""
-    invalid_sections: tuple[str, ...] = ()
+    invalid_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class AppConfig:
-    app: AppSection
-    desktop: DesktopSection
-    companion: CompanionSection
-    memory: MemorySection
-    audio: AudioSection
-    providers: ProvidersSection
-    packaging: PackagingSection
+    app: AppSection = field(default_factory=AppSection)
+    desktop: DesktopSection = field(default_factory=DesktopSection)
+    companion: CompanionSection = field(default_factory=CompanionSection)
+    memory: MemorySection = field(default_factory=MemorySection)
+    audio: AudioSection = field(default_factory=AudioSection)
+    ai: AiSection = field(default_factory=AiSection)
+    providers: ProvidersSection = field(default_factory=ProvidersSection)
     agent: AgentSection = field(default_factory=AgentSection)
     config_recovery: ConfigRecoveryStatus = field(default_factory=ConfigRecoveryStatus)

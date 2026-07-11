@@ -169,7 +169,7 @@ def make_blink_frames(master: Image.Image) -> list[Image.Image]:
     left_eye = (345, 360, 485, 485)
     right_eye = (535, 360, 675, 485)
     frames: list[Image.Image] = []
-    for close, breathe in zip(close_values, breathe_values):
+    for close, breathe in zip(close_values, breathe_values, strict=False):
         frame = subtle_breathe(master, breathe)
         draw_blink_eye(frame, left_eye, close, skin)
         draw_blink_eye(frame, right_eye, close, skin)

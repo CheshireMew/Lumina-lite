@@ -157,23 +157,23 @@ CompanionTurnAssessment
 长期记忆分层：
 
 ```text
-profile.md
+items/profile/
   用户稳定画像。
 
-relationship.md
+items/relationship/
   用户和夜希之间的相处方式、共同目标、长期约定。
 
-preferences.md
+items/preference/
   回答风格、语言、节奏、禁忌、工具偏好。
 
-instructions.md
+items/instruction/
   用户明确要求长期遵守的规则。
 
-episodes/
+items/episode/ 与 items/task/
   阶段性事件、完成过的重要任务、关系节点。
 
-raw_turns/
-  原始对话流水，只追加，不直接等同长期记忆。
+history/*.jsonl
+  原始对话流水，按日期只追加，不直接等同长期记忆。
 ```
 
 已经具备：
@@ -182,7 +182,7 @@ raw_turns/
 - 用户偏好和关系定位会通过 `MemoryService` 捕获。
 - Agent 任务结果可以写入 episodes。
 - UI 会显示记忆捕获状态。
-- 每条长期记忆已经有 source、confidence 和 status；Markdown header 保留 created_at。
+- 每条长期记忆独占一个 Markdown 文件；首行 JSON 元数据保留 source、confidence、status 和 created_at。
 - 冲突或重要关系变化会先进入 pending，不直接覆盖 prompt；pending relationship 会带确认原因、当前已启用关系、待确认候选和可读候选对比。
 - 用户可以在记忆面板或聊天里确认、停用、批量确认、批量停用待确认记忆。
 - relationship 已有 prompt 摘要，避免完整 Markdown 元数据和过长历史直接进入 prompt。
@@ -198,8 +198,8 @@ raw_turns/
 ```text
 用户：以后你和我讨论这个项目时，直接一点，但不要变成冷冰冰的工具。
 期望：
-  preferences.md 记录“直接一点”。
-  relationship.md 记录“不要变成冷冰冰的工具”这类相处约定。
+  items/preference/ 记录“直接一点”。
+  items/relationship/ 记录“不要变成冷冰冰的工具”这类相处约定。
   后续回复能体现这个偏好。
 ```
 
@@ -208,7 +208,7 @@ raw_turns/
 期望：
   新旧记忆有可追踪来源。
   旧条目不再作为当前关系状态注入。
-  relationship.md 保留修正后的产品方向。
+  items/relationship/ 保留修正后的产品方向。
 ```
 
 ## 6. 阶段四：Prompt 和回复契约
@@ -231,7 +231,7 @@ raw_turns/
 
 已经具备：
 
-- `PollinationsLLMProvider` 会注入结构化记忆和能力边界。
+- `OpenAICompatibleLLMProvider` 会注入结构化记忆和能力边界。
 - `EchoLLMProvider` 会用关系和偏好上下文做测试回显。
 - `ContextPack` 已经是 provider 的统一输入。
 

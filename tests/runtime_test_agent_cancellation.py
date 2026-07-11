@@ -1,0 +1,321 @@
+from __future__ import annotations
+
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import lumina_lite.companion.action_executor as action_executor_module
+import lumina_lite.companion.agent_runtime as agent_runtime_module
+from lumina_lite.avatar.avatar_director import AvatarDirector
+from lumina_lite.companion.action_executor import ActionExecutor, AgentAction
+from lumina_lite.companion.agent_runtime import AgentExecutionRequest, AgentRuntimeService
+from lumina_lite.companion.agent_task_service import AgentTaskResult
+from lumina_lite.companion.events import EventBus, EventType
+from lumina_lite.companion.runtime import CompanionRuntime
+from lumina_lite.config.models import (
+    AgentSection,
+    AiSection,
+    AppConfig,
+    AppSection,
+    AudioSection,
+    CompanionSection,
+    DesktopSection,
+    MemorySection,
+    ProvidersSection,
+)
+from lumina_lite.config.service import ConfigService
+from lumina_lite.memory.markdown_store import MarkdownMemoryStore
+from lumina_lite.memory.memory_service import MemoryService
+from lumina_lite.providers.registry import ProviderRegistry
+
+
+def _memory(events: EventBus, root: Path) -> MemoryService:
+    return MemoryService(
+        store=MarkdownMemoryStore(root),
+        event_bus=events,
+        recent_turn_limit=20,
+    )
+
+
+def _agent_runtime(
+    tmp_path: Path,
+    *,
+    engine: str,
+    allow_shell: bool,
+) -> AgentRuntimeService:
+    events = EventBus()
+    return AgentRuntimeService(
+        engine=engine,
+        events=events,
+        memory=_memory(events, tmp_path / "memory"),
+        workspace_root=tmp_path / "workspace",
+        allow_shell=allow_shell,
+        command_timeout_seconds=10,
+    )
+
+
+def _override_test_cli_process(runtime: AgentRuntimeService, command: list[str]) -> None:
+    runtime._backend._command = lambda: list(command)  # type: ignore[method-assign]
+
+
+def test_local_tools_cancel_between_prepare_and_run_does_not_write(tmp_path: Path) -> None:
+    runtime = _agent_runtime(tmp_path, engine="local_tools", allow_shell=False)
+    request = AgentExecutionRequest(
+        goal="write",
+        actions=[AgentAction("write_text", {"path": "cancelled.txt", "content": "no"})],
+    )
+
+    token = runtime.prepare_execution()
+    runtime.cancel()
+    cancelled = runtime.run(request, execution_token=token)
+
+    assert cancelled.interrupted is True
+    assert not (tmp_path / "workspace" / "cancelled.txt").exists()
+
+    completed = runtime.run(
+        AgentExecutionRequest(
+            goal="next",
+            actions=[AgentAction("write_text", {"path": "next.txt", "content": "yes"})],
+        )
+    )
+    assert completed.ok is True
+    assert (tmp_path / "workspace" / "next.txt").read_text(encoding="utf-8") == "yes"
+    assert runtime.cancel() is False
+
+
+def test_action_executor_cancelled_command_token_cannot_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = ActionExecutor(workspace_root=tmp_path, allow_shell=True)
+    action = AgentAction("run_command", {"command": ["python", "-c", "print('ok')"]})
+    token = executor.prepare_execution()
+    executor.cancel()
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            action_executor_module.subprocess,
+            "Popen",
+            lambda *args, **kwargs: pytest.fail("cancelled execution spawned a process"),
+        )
+        cancelled = executor.execute(action, execution_token=token)
+
+    assert cancelled.error_type == "interrupted"
+    assert executor.execute(action).ok is True
+
+
+def test_external_cancel_between_prepare_and_run_has_no_side_effects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = tmp_path / "success_cli.py"
+    script.write_text(
+        "import json, sys\nsys.stdin.read()\nprint(json.dumps({'type': 'task_complete', 'summary': 'ok'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    runtime = _agent_runtime(
+        tmp_path,
+        engine="codex_cli",
+        allow_shell=False,
+    )
+    _override_test_cli_process(runtime, [sys.executable, str(script)])
+    token = runtime.prepare_execution()
+    runtime.cancel()
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            agent_runtime_module.subprocess,
+            "Popen",
+            lambda *args, **kwargs: pytest.fail("cancelled execution spawned a process"),
+        )
+        cancelled = runtime.run(
+            AgentExecutionRequest(goal="cancel before run"),
+            execution_token=token,
+        )
+
+    assert cancelled.interrupted is True
+    assert not (tmp_path / "workspace").exists()
+    assert runtime.run(AgentExecutionRequest(goal="fresh run")).ok is True
+    assert runtime.cancel() is False
+
+
+def test_external_cancel_after_popen_terminates_and_next_run_starts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = tmp_path / "barrier_cli.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "import sys",
+                "import time",
+                "prompt = sys.stdin.read()",
+                "if 'Goal: fresh run' in prompt:",
+                "    print(json.dumps({'type': 'task_complete', 'summary': 'fresh ok'}), flush=True)",
+                "else:",
+                "    time.sleep(30)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    runtime = _agent_runtime(
+        tmp_path,
+        engine="codex_cli",
+        allow_shell=False,
+    )
+    _override_test_cli_process(runtime, [sys.executable, str(script)])
+    real_popen = subprocess.Popen
+    spawned = threading.Event()
+
+    def barrier_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
+        process = real_popen(*args, **kwargs)
+        spawned.set()
+        return process
+
+    monkeypatch.setattr(agent_runtime_module.subprocess, "Popen", barrier_popen)
+    results: list[AgentTaskResult] = []
+    thread = threading.Thread(
+        target=lambda: results.append(runtime.run(AgentExecutionRequest(goal="long run"))),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        assert spawned.wait(timeout=5), "CLI process did not reach the Popen barrier"
+        assert runtime.cancel() is True
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert results and results[0].interrupted is True
+
+        fresh = runtime.run(AgentExecutionRequest(goal="fresh run"))
+        assert fresh.ok is True
+        assert "fresh ok" in fresh.results[0].output
+    finally:
+        runtime.cancel()
+        thread.join(timeout=2)
+
+
+def test_companion_interrupt_between_agent_prepare_and_run_records_no_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    config = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        desktop=DesktopSection(),
+        companion=CompanionSection(user_name="Tester"),
+        memory=MemorySection(path=tmp_path / "memory"),
+        audio=AudioSection(),
+        ai=AiSection(chat_connection_id="builtin:echo"),
+        providers=ProvidersSection(stt="none", tts="none"),
+        agent=AgentSection(mode="agent", engine="local_tools", workspace_root=workspace),
+    )
+    events = EventBus()
+    seen: list[EventType] = []
+    turn_statuses: list[str] = []
+
+    def capture(event) -> None:
+        seen.append(event.type)
+        if event.type == EventType.TURN_STATUS:
+            turn_statuses.append(str(event.payload.get("message") or ""))
+
+    events.subscribe(capture)
+    runtime = CompanionRuntime(
+        config_service=ConfigService.in_memory(config),
+        event_bus=events,
+        memory=_memory(events, config.memory.path),
+        providers=ProviderRegistry(config),
+        avatar_director=AvatarDirector(events),
+    )
+    prepared = threading.Event()
+    release = threading.Event()
+    original_prepare = runtime._agent_runtime.prepare_execution
+
+    def barrier_prepare() -> int:
+        token = original_prepare()
+        prepared.set()
+        assert release.wait(timeout=5), "test did not release prepared Agent execution"
+        return token
+
+    monkeypatch.setattr(runtime._agent_runtime, "prepare_execution", barrier_prepare)
+    thread = threading.Thread(
+        target=lambda: runtime.submit_user_text("/write cancelled.txt:no"),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        assert prepared.wait(timeout=5), "turn did not reach Agent prepare barrier"
+        runtime.interrupt()
+        release.set()
+        thread.join(timeout=5)
+
+        assert not thread.is_alive()
+        assert not (workspace / "cancelled.txt").exists()
+        assert EventType.ASSISTANT_MESSAGE_FINISHED not in seen
+        assert EventType.AGENT_TASK_FINISHED not in seen
+        assert "完成" not in turn_statuses
+        assert runtime.recent_history() == []
+    finally:
+        release.set()
+        runtime.shutdown()
+        thread.join(timeout=2)
+
+
+def test_companion_interrupt_after_agent_return_records_no_assistant_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    config = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        desktop=DesktopSection(),
+        companion=CompanionSection(user_name="Tester"),
+        memory=MemorySection(path=tmp_path / "memory"),
+        audio=AudioSection(),
+        ai=AiSection(chat_connection_id="builtin:echo"),
+        providers=ProvidersSection(stt="none", tts="none"),
+        agent=AgentSection(mode="agent", engine="local_tools", workspace_root=workspace),
+    )
+    events = EventBus()
+    seen: list[EventType] = []
+    turn_statuses: list[str] = []
+
+    def capture(event) -> None:
+        seen.append(event.type)
+        if event.type == EventType.TURN_STATUS:
+            turn_statuses.append(str(event.payload.get("message") or ""))
+
+    events.subscribe(capture)
+    runtime = CompanionRuntime(
+        config_service=ConfigService.in_memory(config),
+        event_bus=events,
+        memory=_memory(events, config.memory.path),
+        providers=ProviderRegistry(config),
+        avatar_director=AvatarDirector(events),
+    )
+    original_run = runtime._agent_runtime.run
+
+    def interrupt_after_run(
+        request: AgentExecutionRequest,
+        *,
+        execution_token: int | None = None,
+    ) -> AgentTaskResult:
+        result = original_run(request, execution_token=execution_token)
+        runtime.interrupt()
+        return result
+
+    monkeypatch.setattr(runtime._agent_runtime, "run", interrupt_after_run)
+    try:
+        runtime.submit_user_text("/write action-finished.txt:yes")
+
+        assert (workspace / "action-finished.txt").read_text(encoding="utf-8") == "yes"
+        assert EventType.AGENT_TASK_FINISHED in seen
+        assert EventType.ASSISTANT_MESSAGE_FINISHED not in seen
+        assert "完成" not in turn_statuses
+        assert runtime.recent_history() == []
+    finally:
+        runtime.shutdown()

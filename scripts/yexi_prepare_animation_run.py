@@ -9,7 +9,6 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-
 DEFAULT_OUTPUT_ROOT = Path("work/yexi-animation")
 DEFAULT_KEY = "#00FF00"
 PROPORTION_CONTRACT = (

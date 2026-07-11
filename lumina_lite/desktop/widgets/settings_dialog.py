@@ -3,18 +3,16 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QFont, QShowEvent
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFormLayout,
     QFrame,
-    QFileDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -26,36 +24,58 @@ from PySide6.QtWidgets import (
 )
 
 from lumina_lite.avatar.registry import list_avatar_characters
-from lumina_lite.companion.agent_runtime import default_agent_cli_command
-from lumina_lite.config.connection_test import test_chat_completion_connection
-from lumina_lite.config.llm_presets import get_provider_preset, provider_preset_ids
+from lumina_lite.companion.agent_runtime import default_agent_cli_argv
+from lumina_lite.config.ai_connections import resolve_connection
 from lumina_lite.config.models import AppConfig
-from lumina_lite.config.writer import save_config
-from lumina_lite.desktop.i18n import SUPPORTED_LANGUAGES, normalize_language, translator
+from lumina_lite.desktop.i18n import (
+    SUPPORTED_LANGUAGES,
+    Translator,
+    normalize_language,
+    translator,
+)
 from lumina_lite.providers.stt.audio_capture import list_input_devices
 
 
 class SettingsDialog(QDialog):
     settings_saved = Signal(dict)
 
-    def __init__(self, *, config: AppConfig, parent=None) -> None:
+    def __init__(self, *, config: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._config = config
         self._i18n = translator(config.app.language)
-        self.setWindowTitle(self._i18n.t("settings.title"))
+        self.setWindowTitle(f"{config.app.name} · {self._i18n.t('settings.title')}")
+        self.setFont(_settings_font())
         self._opening_animation_started = False
         self._opening_animations: list[QPropertyAnimation] = []
         self._config_recovery_card_widget: QFrame | None = None
         self._build_ui()
+        self._apply_readable_font()
         self._fit_to_parent()
+
+    def _apply_readable_font(self) -> None:
+        for widget in self.findChildren(QWidget):
+            font = _settings_font()
+            object_name = widget.objectName()
+            if object_name in {"sideTab", "saveButton", "plainButton"}:
+                font.setWeight(QFont.Weight.Bold)
+            elif object_name == "settingsHeader":
+                font.setPointSizeF(18.0)
+                font.setWeight(QFont.Weight.Bold)
+            elif object_name == "sectionTitle":
+                font.setWeight(QFont.Weight.Bold)
+            elif object_name == "sliderValue":
+                font.setFamily("Consolas")
+                font.setPointSizeF(9.0)
+            elif object_name == "sliderHint":
+                font.setPointSizeF(9.0)
+            widget.setFont(font)
 
     def set_initial_tab(self, tab_id: str) -> None:
         index = {
             "general": 0,
             "character": 1,
             "voice": 2,
-            "voiceprint": 3,
-            "agent": 4,
+            "agent": 3,
         }.get(tab_id, 0)
         self.tabs.setCurrentIndex(index)
 
@@ -65,8 +85,10 @@ class SettingsDialog(QDialog):
             QDialog {
                 background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
                     stop:0 #eef2ff, stop:0.5 #fae8ff, stop:1 #f0fdf4);
-                color: #374151;
-                font-family: "Microsoft YaHei", "Segoe UI";
+                color: #1f2937;
+            }
+            QLabel {
+                color: #1f2937;
             }
             QFrame#settingsBody {
                 border: 1px solid rgba(255, 255, 255, 150);
@@ -90,8 +112,7 @@ class SettingsDialog(QDialog):
                 border-radius: 15px;
                 border: none;
                 text-align: left;
-                color: #6b7280;
-                font-weight: 700;
+                color: #475569;
                 background: transparent;
             }
             QPushButton#sideTab[active="true"] {
@@ -105,7 +126,7 @@ class SettingsDialog(QDialog):
                 border: 1px solid rgba(236, 72, 153, 55);
                 background: rgba(255, 255, 255, 150);
                 padding: 4px 10px;
-                color: #374151;
+                color: #1f2937;
             }
             QComboBox {
                 padding-right: 34px;
@@ -125,10 +146,6 @@ class SettingsDialog(QDialog):
             }
             QLabel#sectionTitle {
                 color: #ec4899;
-                font-size: 12px;
-                font-weight: 800;
-                letter-spacing: 1px;
-                text-transform: uppercase;
             }
             QPushButton#saveButton {
                 min-height: 38px;
@@ -136,7 +153,6 @@ class SettingsDialog(QDialog):
                 border-radius: 13px;
                 border: none;
                 color: white;
-                font-weight: 800;
                 background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
                     stop:0 #ec4899, stop:1 #8b5cf6);
             }
@@ -146,8 +162,7 @@ class SettingsDialog(QDialog):
                 border-radius: 13px;
                 border: 1px solid rgba(0, 0, 0, 18);
                 background: rgba(255, 255, 255, 180);
-                color: #6b7280;
-                font-weight: 700;
+                color: #475569;
             }
             QSlider::groove:horizontal {
                 height: 6px;
@@ -169,9 +184,8 @@ class SettingsDialog(QDialog):
 
         tr = self._i18n.t
         header = QLabel(tr("settings.title"))
-        header.setStyleSheet(
-            "font-size: 24px; font-weight: 900; color: #374151; padding-left: 4px;"
-        )
+        header.setObjectName("settingsHeader")
+        header.setStyleSheet("color: #1f2937; padding-left: 4px;")
         root.addWidget(header)
 
         body = QFrame()
@@ -192,13 +206,12 @@ class SettingsDialog(QDialog):
                 tr("settings.tab.general"),
                 tr("settings.tab.character"),
                 tr("settings.tab.voice"),
-                tr("settings.tab.voiceprint"),
                 tr("settings.tab.agent"),
             )
         ):
             button = QPushButton(label)
             button.setObjectName("sideTab")
-            button.setCursor(Qt.PointingHandCursor)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.clicked.connect(lambda checked=False, index=index: self._select_tab(index))
             sidebar_layout.addWidget(button)
             self._tab_buttons.append(button)
@@ -208,7 +221,6 @@ class SettingsDialog(QDialog):
         self.tabs.addWidget(_scrollable(self._general_tab()))
         self.tabs.addWidget(_scrollable(self._character_tab()))
         self.tabs.addWidget(_scrollable(self._voice_tab()))
-        self.tabs.addWidget(_scrollable(self._voiceprint_tab()))
         self.tabs.addWidget(_scrollable(self._agent_tab()))
         body_layout.addWidget(sidebar)
         body_layout.addWidget(self.tabs, 1)
@@ -247,7 +259,7 @@ class SettingsDialog(QDialog):
         self.resize(760, 560)
         self.setMaximumSize(820, 620)
 
-    def showEvent(self, event) -> None:  # type: ignore[override]
+    def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
         if self._opening_animation_started:
             return
@@ -260,13 +272,13 @@ class SettingsDialog(QDialog):
         opacity_animation.setDuration(300)
         opacity_animation.setStartValue(0.0)
         opacity_animation.setEndValue(1.0)
-        opacity_animation.setEasingCurve(QEasingCurve.OutCubic)
+        opacity_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         position_animation = QPropertyAnimation(self, b"pos", self)
         position_animation.setDuration(300)
         position_animation.setStartValue(target_pos + QPoint(0, 20))
         position_animation.setEndValue(target_pos)
-        position_animation.setEasingCurve(QEasingCurve.OutCubic)
+        position_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self._opening_animations = [opacity_animation, position_animation]
         opacity_animation.start()
@@ -302,9 +314,23 @@ class SettingsDialog(QDialog):
         appearance_layout = QFormLayout(appearance_card)
         _prepare_form(appearance_layout)
         self.memory_path = QLineEdit(str(self._config.memory.path))
+        self.memory_turn_limit = QSpinBox()
+        self.memory_turn_limit.setRange(1, 100)
+        self.memory_turn_limit.setValue(self._config.memory.recent_turn_limit)
+        self.memory_overflow = QComboBox()
+        self.memory_overflow.addItem(self._i18n.t("memory.overflow.slide"), "slide")
+        self.memory_overflow.addItem(self._i18n.t("memory.overflow.reset"), "reset")
+        self.memory_overflow.setCurrentIndex(
+            max(0, self.memory_overflow.findData(self._config.memory.overflow_strategy))
+        )
         self.background_image = QLineEdit(self._config.desktop.background_image)
+        background_label_text = self._i18n.t("settings.background_image")
+        self.background_image.setAccessibleName(background_label_text)
         browse_background = QPushButton(self._i18n.t("common.browse"))
         browse_background.setObjectName("plainButton")
+        browse_background.setAccessibleName(
+            f"{background_label_text} · {self._i18n.t('common.browse')}"
+        )
         browse_background.clicked.connect(self._browse_background_image)
         background_row = QHBoxLayout()
         background_row.setContentsMargins(0, 0, 0, 0)
@@ -314,7 +340,8 @@ class SettingsDialog(QDialog):
         background_widget = QWidget()
         background_widget.setLayout(background_row)
         appearance_layout.addRow(_section(self._i18n.t("settings.appearance")), QLabel(""))
-        _add_form_row(appearance_layout, self._i18n.t("settings.background_image"), background_widget)
+        background_label = _add_form_row(appearance_layout, background_label_text, background_widget)
+        background_label.setBuddy(self.background_image)
         _add_form_row(
             appearance_layout,
             self._i18n.t("settings.avatar_rendering"),
@@ -326,8 +353,9 @@ class SettingsDialog(QDialog):
         memory_layout = QFormLayout(memory_card)
         _prepare_form(memory_layout)
         memory_layout.addRow(_section(self._i18n.t("main.memory")), QLabel(""))
-        _add_form_row(memory_layout, self._i18n.t("settings.memory_store"), QLabel(self._config.memory.store))
         _add_form_row(memory_layout, self._i18n.t("settings.memory_path"), self.memory_path)
+        _add_form_row(memory_layout, self._i18n.t("memory.context_window"), self.memory_turn_limit)
+        _add_form_row(memory_layout, self._i18n.t("memory.overflow_strategy"), self.memory_overflow)
         _add_form_row(
             memory_layout,
             self._i18n.t("settings.memory_boundary"),
@@ -351,7 +379,7 @@ class SettingsDialog(QDialog):
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(10)
         content_layout.addWidget(_wrap_label(_settings_config_recovery_text(self._config, self._i18n)))
-        content_layout.addWidget(open_button, 0, Qt.AlignLeft)
+        content_layout.addWidget(open_button, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addRow(_section(self._i18n.t("settings.config_recovery")), QLabel(""))
         _add_form_row(layout, self._i18n.t("common.status"), content)
         return card
@@ -509,21 +537,16 @@ class SettingsDialog(QDialog):
         _add_form_row(layout, self._i18n.t("settings.stt_provider"), self.stt)
         _add_form_row(layout, self._i18n.t("settings.input_device"), self.audio_device_name)
         _add_form_row(layout, self._i18n.t("settings.noise_filter"), self.vad_aggressiveness)
-        _add_form_row(layout, self._i18n.t("settings.speech_start"), self.speech_start_threshold)
-        _add_form_row(layout, self._i18n.t("settings.speech_end"), self.speech_end_threshold)
+        speech_start_text = self._i18n.t("settings.speech_start")
+        speech_start_label = _add_form_row(layout, speech_start_text, self.speech_start_threshold)
+        self.speech_start_threshold.slider.setAccessibleName(speech_start_text)
+        speech_start_label.setBuddy(self.speech_start_threshold.slider)
+        speech_end_text = self._i18n.t("settings.speech_end")
+        speech_end_label = _add_form_row(layout, speech_end_text, self.speech_end_threshold)
+        self.speech_end_threshold.slider.setAccessibleName(speech_end_text)
+        speech_end_label.setBuddy(self.speech_end_threshold.slider)
         _add_form_row(layout, self._i18n.t("settings.min_frames"), self.min_speech_frames)
         _add_form_row(layout, self._i18n.t("settings.voice_status"), QLabel(self._i18n.t("settings.voice_status.detail")))
-        return tab
-
-    def _voiceprint_tab(self) -> QWidget:
-        tab = QWidget()
-        layout = QFormLayout(tab)
-        layout.setContentsMargins(34, 30, 34, 30)
-        _prepare_form(layout, vertical_spacing=16)
-        layout.addRow(_section(self._i18n.t("settings.voiceprint")), QLabel(""))
-        _add_form_row(layout, self._i18n.t("common.status"), _wrap_label(self._i18n.t("settings.voiceprint.status")))
-        _add_form_row(layout, self._i18n.t("common.profile"), _wrap_label(self._i18n.t("settings.voiceprint.profile")))
-        _add_form_row(layout, self._i18n.t("common.filter"), _wrap_label(self._i18n.t("settings.voiceprint.filter")))
         return tab
 
     def _agent_tab(self) -> QWidget:
@@ -549,20 +572,52 @@ class SettingsDialog(QDialog):
         current_engine = self.agent_engine.findData(self._config.agent.engine)
         self.agent_engine.setCurrentIndex(max(0, current_engine))
         _add_form_row(mode_layout, self._i18n.t("settings.agent_engine"), self.agent_engine)
-        self.agent_cli_command = QLineEdit(self._config.agent.cli_command)
-        self.agent_cli_command.setPlaceholderText(_agent_cli_default_command(str(self.agent_engine.currentData() or "")))
-        _add_form_row(mode_layout, self._i18n.t("settings.agent_cli_command"), self.agent_cli_command)
-        self.agent_cli_hint = _wrap_label(_agent_cli_command_hint(str(self.agent_engine.currentData() or ""), self._i18n))
-        _add_form_row(mode_layout, self._i18n.t("settings.agent_cli_default"), self.agent_cli_hint)
+        agent_connection = resolve_connection(
+            self._config.ai,
+            self._config.ai.agent_connection_id,
+        )
+        agent_connection_name = (
+            agent_connection.name
+            if agent_connection is not None
+            else self._i18n.t("settings.agent_connection.none")
+        )
+        self.agent_connection_value = _wrap_label(agent_connection_name)
+        self.agent_connection_label = _add_form_row(
+            mode_layout,
+            self._i18n.t("settings.agent_connection"),
+            self.agent_connection_value,
+        )
+        self.agent_cli_executable = QLineEdit(self._config.agent.cli_executable)
+        self.agent_cli_executable.setPlaceholderText(
+            _agent_cli_default_executable(str(self.agent_engine.currentData() or ""))
+        )
+        self.agent_cli_executable_label = _add_form_row(
+            mode_layout,
+            self._i18n.t("settings.agent_cli_executable"),
+            self.agent_cli_executable,
+        )
+        self.agent_cli_hint = _wrap_label(
+            _agent_cli_executable_hint(
+                str(self.agent_engine.currentData() or ""),
+                self._i18n,
+            )
+        )
+        self.agent_cli_hint_label = _add_form_row(
+            mode_layout,
+            self._i18n.t("settings.agent_cli_default"),
+            self.agent_cli_hint,
+        )
         self.agent_engine.currentIndexChanged.connect(self._sync_agent_cli_hint)
         self.agent_permission_mode = QComboBox()
-        self.agent_permission_mode.addItem(self._i18n.t("settings.agent_permission.default"), "default")
         self.agent_permission_mode.addItem(self._i18n.t("settings.agent_permission.plan"), "plan")
         self.agent_permission_mode.addItem(self._i18n.t("settings.agent_permission.edit"), "accept_edits")
-        self.agent_permission_mode.addItem(self._i18n.t("settings.agent_permission.auto"), "bypass")
         current_permission = self.agent_permission_mode.findData(self._config.agent.permission_mode)
         self.agent_permission_mode.setCurrentIndex(max(0, current_permission))
-        _add_form_row(mode_layout, self._i18n.t("settings.agent_permission_mode"), self.agent_permission_mode)
+        self.agent_permission_label = _add_form_row(
+            mode_layout,
+            self._i18n.t("settings.agent_permission_mode"),
+            self.agent_permission_mode,
+        )
         _add_form_row(
             mode_layout,
             self._i18n.t("settings.behavior"),
@@ -575,53 +630,17 @@ class SettingsDialog(QDialog):
         )
         layout.addWidget(mode_card)
 
-        api_card = _settings_card()
-        api_layout = QFormLayout(api_card)
-        _prepare_form(api_layout)
-        self.agent_cli_platform = QComboBox()
-        for name in provider_preset_ids():
-            self.agent_cli_platform.addItem(name)
-        current_platform = self.agent_cli_platform.findText(self._config.agent.cli_platform)
-        self.agent_cli_platform.setCurrentIndex(max(0, current_platform))
-        self.agent_cli_platform.currentTextChanged.connect(self._apply_agent_cli_preset)
-        self.agent_cli_base_url = QLineEdit(self._config.agent.cli_base_url)
-        self.agent_cli_base_url.setPlaceholderText("https://api.anthropic.com")
-        self.agent_cli_api_key = QLineEdit(self._config.agent.cli_api_key)
-        self.agent_cli_api_key.setEchoMode(QLineEdit.Password)
-        self.agent_cli_model = QLineEdit(self._config.agent.cli_model)
-        self.agent_cli_heavy_model = QLineEdit(self._config.agent.cli_heavy_model)
-        self.agent_cli_balanced_model = QLineEdit(self._config.agent.cli_balanced_model)
-        self.agent_cli_light_model = QLineEdit(self._config.agent.cli_light_model)
-        self.agent_cli_subagent_model = QLineEdit(self._config.agent.cli_subagent_model)
-        self.agent_cli_effort_level = QLineEdit(self._config.agent.cli_effort_level)
-        self.agent_cli_effort_level.setPlaceholderText("high")
-        api_layout.addRow(_section(self._i18n.t("settings.agent_task_api")), QLabel(""))
-        _add_form_row(api_layout, self._i18n.t("settings.agent_cli_platform"), self.agent_cli_platform)
-        _add_form_row(api_layout, self._i18n.t("settings.agent_cli_base_url"), self.agent_cli_base_url)
-        _add_form_row(api_layout, self._i18n.t("settings.agent_cli_api_key"), self.agent_cli_api_key)
-        _add_form_row(api_layout, self._i18n.t("settings.agent_cli_model"), self.agent_cli_model)
-        _add_form_row(api_layout, self._i18n.t("settings.agent_cli_heavy_model"), self.agent_cli_heavy_model)
-        _add_form_row(api_layout, self._i18n.t("settings.agent_cli_balanced_model"), self.agent_cli_balanced_model)
-        _add_form_row(api_layout, self._i18n.t("settings.agent_cli_light_model"), self.agent_cli_light_model)
-        _add_form_row(api_layout, self._i18n.t("settings.agent_cli_subagent_model"), self.agent_cli_subagent_model)
-        _add_form_row(api_layout, self._i18n.t("settings.agent_cli_effort_level"), self.agent_cli_effort_level)
-        test_agent_api = QPushButton(self._i18n.t("settings.agent_cli_test"))
-        test_agent_api.setObjectName("plainButton")
-        test_agent_api.clicked.connect(self._test_agent_cli_connection)
-        _add_form_row(api_layout, self._i18n.t("settings.agent_cli_connection"), test_agent_api)
-        _add_form_row(
-            api_layout,
-            self._i18n.t("settings.agent_task_api_boundary"),
-            _wrap_label(self._i18n.t("settings.agent_task_api_boundary.detail")),
-        )
-        layout.addWidget(api_card)
-
         workspace_card = _settings_card()
         workspace_layout = QFormLayout(workspace_card)
         _prepare_form(workspace_layout)
         self.agent_workspace_root = QLineEdit(str(self._config.agent.workspace_root))
+        workspace_label_text = self._i18n.t("settings.authorized_folder")
+        self.agent_workspace_root.setAccessibleName(workspace_label_text)
         browse_workspace = QPushButton(self._i18n.t("common.browse"))
         browse_workspace.setObjectName("plainButton")
+        browse_workspace.setAccessibleName(
+            f"{workspace_label_text} · {self._i18n.t('common.browse')}"
+        )
         browse_workspace.clicked.connect(self._browse_agent_workspace)
         workspace_row = QHBoxLayout()
         workspace_row.setContentsMargins(0, 0, 0, 0)
@@ -630,11 +649,9 @@ class SettingsDialog(QDialog):
         workspace_row.addWidget(browse_workspace)
         workspace_widget = QWidget()
         workspace_widget.setLayout(workspace_row)
-        self.agent_allow_shell = QCheckBox(self._i18n.t("settings.allow_shell"))
-        self.agent_allow_shell.setChecked(self._config.agent.allow_shell)
         workspace_layout.addRow(_section(self._i18n.t("settings.workspace")), QLabel(""))
-        _add_form_row(workspace_layout, self._i18n.t("settings.authorized_folder"), workspace_widget)
-        _add_form_row(workspace_layout, self._i18n.t("settings.shell"), self.agent_allow_shell)
+        workspace_label = _add_form_row(workspace_layout, workspace_label_text, workspace_widget)
+        workspace_label.setBuddy(self.agent_workspace_root)
         _add_form_row(
             workspace_layout,
             self._i18n.t("settings.boundary"),
@@ -642,12 +659,25 @@ class SettingsDialog(QDialog):
         )
         layout.addWidget(workspace_card)
         layout.addStretch(1)
+        self._sync_agent_cli_hint()
         return tab
 
     def _sync_agent_cli_hint(self) -> None:
         engine = str(self.agent_engine.currentData() or "")
-        self.agent_cli_command.setPlaceholderText(_agent_cli_default_command(engine))
-        self.agent_cli_hint.setText(_agent_cli_command_hint(engine, self._i18n))
+        self.agent_cli_executable.setPlaceholderText(_agent_cli_default_executable(engine))
+        self.agent_cli_hint.setText(_agent_cli_executable_hint(engine, self._i18n))
+        uses_external_cli = engine in {"claude_code", "codex_cli"}
+        if engine == "claude_code":
+            self.agent_permission_mode.setCurrentIndex(self.agent_permission_mode.findData("plan"))
+        self.agent_permission_mode.setEnabled(engine == "codex_cli")
+        for label, field in (
+            (self.agent_connection_label, self.agent_connection_value),
+            (self.agent_cli_executable_label, self.agent_cli_executable),
+            (self.agent_cli_hint_label, self.agent_cli_hint),
+            (self.agent_permission_label, self.agent_permission_mode),
+        ):
+            label.setVisible(uses_external_cli)
+            field.setVisible(uses_external_cli)
 
     def _browse_agent_workspace(self) -> None:
         path = QFileDialog.getExistingDirectory(
@@ -658,97 +688,58 @@ class SettingsDialog(QDialog):
         if path:
             self.agent_workspace_root.setText(path)
 
-    def _apply_agent_cli_preset(self, preset_id: str) -> None:
-        preset = get_provider_preset(preset_id)
-        if preset is None or preset.preset_id == "custom":
-            return
-        self.agent_cli_base_url.setText(preset.base_url)
-        self.agent_cli_model.setText(preset.default_model)
-        self.agent_cli_heavy_model.setText(preset.heavy_model)
-        self.agent_cli_balanced_model.setText(preset.balanced_model)
-        self.agent_cli_light_model.setText(preset.light_model)
-        self.agent_cli_subagent_model.setText(preset.subagent_model)
-
-    def _test_agent_cli_connection(self) -> None:
-        result = test_chat_completion_connection(
-            base_url=self.agent_cli_base_url.text().strip(),
-            api_key=self.agent_cli_api_key.text().strip(),
-            model=self.agent_cli_model.text().strip(),
-        )
-        key = "settings.agent_cli_connection_ok" if result.ok else "settings.agent_cli_connection_failed"
-        QMessageBox.information(
-            self,
-            self._i18n.t("settings.title"),
-            self._i18n.t(key, endpoint=result.endpoint, reason=result.reason or str(result.status_code)),
-        )
-
     def _save(self) -> None:
-        path = save_config(
-            self._config,
-            language=str(self.language.currentData() or self._config.app.language),
-            character_id=str(self.character_id.currentData() or self._config.companion.character_id),
-            user_name=self.user_name.text().strip() or self._config.companion.user_name,
-            system_prompt=self.system_prompt.toPlainText().strip()
-            or self._config.companion.system_prompt,
-            background_image=self.background_image.text().strip(),
-            memory_path=self.memory_path.text().strip() or str(self._config.memory.path),
-            tts=self.tts.currentText(),
-            tts_voice=self.tts_voice.text().strip() or self._config.providers.tts_voice,
-            tts_rate=self.tts_rate.text().strip() or self._config.providers.tts_rate,
-            tts_pitch=self.tts_pitch.text().strip() or self._config.providers.tts_pitch,
-            stt=self.stt.currentText(),
-            audio_device_name=str(self.audio_device_name.currentData() or ""),
-            vad_aggressiveness=int(self.vad_aggressiveness.currentData() or 0),
-            speech_start_threshold=self.speech_start_threshold.value() / 100,
-            speech_end_threshold=self.speech_end_threshold.value() / 100,
-            min_speech_frames=self.min_speech_frames.value(),
-            agent_mode=str(self.agent_mode.currentData() or "chat"),
-            agent_engine=str(self.agent_engine.currentData() or "local_tools"),
-            agent_workspace_root=self.agent_workspace_root.text().strip()
-            or str(self._config.agent.workspace_root),
-            agent_allow_shell=self.agent_allow_shell.isChecked(),
-            agent_permission_mode=str(self.agent_permission_mode.currentData() or "default"),
-            agent_cli_command=self.agent_cli_command.text().strip(),
-            agent_cli_platform=self.agent_cli_platform.currentText(),
-            agent_cli_base_url=self.agent_cli_base_url.text().strip(),
-            agent_cli_api_key=self.agent_cli_api_key.text().strip(),
-            agent_cli_model=self.agent_cli_model.text().strip(),
-            agent_cli_heavy_model=self.agent_cli_heavy_model.text().strip(),
-            agent_cli_balanced_model=self.agent_cli_balanced_model.text().strip(),
-            agent_cli_light_model=self.agent_cli_light_model.text().strip(),
-            agent_cli_subagent_model=self.agent_cli_subagent_model.text().strip(),
-            agent_cli_effort_level=self.agent_cli_effort_level.text().strip(),
+        engine = str(self.agent_engine.currentData() or "local_tools")
+        cli_executable = (
+            "" if engine == "local_tools" else self.agent_cli_executable.text().strip()
         )
         self.settings_saved.emit(
             {
-                "background_image": self.background_image.text().strip(),
-                "language": str(self.language.currentData() or self._config.app.language),
-                "agent_mode": str(self.agent_mode.currentData() or "chat"),
-                "agent_engine": str(self.agent_engine.currentData() or "local_tools"),
-                "agent_workspace_root": self.agent_workspace_root.text().strip()
-                or str(self._config.agent.workspace_root),
-                "agent_allow_shell": self.agent_allow_shell.isChecked(),
-                "agent_permission_mode": str(self.agent_permission_mode.currentData() or "default"),
-                "agent_cli_command": self.agent_cli_command.text().strip(),
-                "agent_cli_platform": self.agent_cli_platform.currentText(),
-                "agent_cli_base_url": self.agent_cli_base_url.text().strip(),
-                "agent_cli_api_key": self.agent_cli_api_key.text().strip(),
-                "agent_cli_model": self.agent_cli_model.text().strip(),
-                "agent_cli_heavy_model": self.agent_cli_heavy_model.text().strip(),
-                "agent_cli_balanced_model": self.agent_cli_balanced_model.text().strip(),
-                "agent_cli_light_model": self.agent_cli_light_model.text().strip(),
-                "agent_cli_subagent_model": self.agent_cli_subagent_model.text().strip(),
-                "agent_cli_effort_level": self.agent_cli_effort_level.text().strip(),
-                "config_saved": True,
+                "app": {
+                    "language": str(self.language.currentData() or self._config.app.language),
+                },
+                "desktop": {
+                    "background_image": self.background_image.text().strip(),
+                },
+                "companion": {
+                    "character_id": str(
+                        self.character_id.currentData() or self._config.companion.character_id
+                    ),
+                    "user_name": self.user_name.text().strip() or self._config.companion.user_name,
+                    "system_prompt": self.system_prompt.toPlainText().strip()
+                    or self._config.companion.system_prompt,
+                },
+                "memory": {
+                    "path": self.memory_path.text().strip() or str(self._config.memory.path),
+                    "recent_turn_limit": self.memory_turn_limit.value(),
+                    "overflow_strategy": str(self.memory_overflow.currentData() or "slide"),
+                },
+                "providers": {
+                    "tts": self.tts.currentText(),
+                    "tts_voice": self.tts_voice.text().strip() or self._config.providers.tts_voice,
+                    "tts_rate": self.tts_rate.text().strip() or self._config.providers.tts_rate,
+                    "tts_pitch": self.tts_pitch.text().strip() or self._config.providers.tts_pitch,
+                    "stt": self.stt.currentText(),
+                },
+                "audio": {
+                    "device_name": str(self.audio_device_name.currentData() or ""),
+                    "vad_aggressiveness": int(self.vad_aggressiveness.currentData() or 0),
+                    "speech_start_threshold": self.speech_start_threshold.value() / 100,
+                    "speech_end_threshold": self.speech_end_threshold.value() / 100,
+                    "min_speech_frames": self.min_speech_frames.value(),
+                },
+                "agent": {
+                    "mode": str(self.agent_mode.currentData() or "chat"),
+                    "engine": engine,
+                    "workspace_root": self.agent_workspace_root.text().strip()
+                    or str(self._config.agent.workspace_root),
+                    "permission_mode": str(self.agent_permission_mode.currentData() or "plan"),
+                    "cli_executable": cli_executable,
+                },
             }
         )
         if self._config_recovery_card_widget is not None:
             self._config_recovery_card_widget.hide()
-        QMessageBox.information(
-            self,
-            self._i18n.t("settings.title"),
-            self._i18n.t("settings.saved", path=path),
-        )
 
 
 def _section(text: str) -> QLabel:
@@ -757,41 +748,52 @@ def _section(text: str) -> QLabel:
     return label
 
 
+def _settings_font() -> QFont:
+    font = QFont("Microsoft YaHei UI")
+    font.setPointSizeF(10.0)
+    font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
+    font.setStyleStrategy(
+        QFont.StyleStrategy.PreferQuality | QFont.StyleStrategy.PreferAntialias
+    )
+    return font
+
+
 def _wrap_label(text: str) -> QLabel:
     label = QLabel(text)
     label.setWordWrap(True)
     return label
 
 
-def _agent_cli_default_command(engine: str) -> str:
-    return default_agent_cli_command(engine)
+def _agent_cli_default_executable(engine: str) -> str:
+    command = default_agent_cli_argv(engine)
+    return command[0] if command else ""
 
 
-def _agent_cli_command_hint(engine: str, tr) -> str:
-    command = _agent_cli_default_command(engine)
-    if command:
-        return tr.t("settings.agent_cli_default.detail", command=command)
+def _agent_cli_executable_hint(engine: str, tr: Translator) -> str:
+    executable = _agent_cli_default_executable(engine)
+    if executable:
+        return tr.t("settings.agent_cli_default.detail", executable=executable)
     return tr.t("settings.agent_cli_default.local_tools")
 
 
-def _settings_config_recovery_text(config: AppConfig, tr) -> str:
+def _settings_config_recovery_text(config: AppConfig, tr: Translator) -> str:
     recovery = config.config_recovery
     reason_text = tr.t(
         {
             "damaged_toml": "main.config_recovery.reason.damaged_toml",
             "read_error": "main.config_recovery.reason.read_error",
             "invalid_root": "main.config_recovery.reason.invalid_root",
-            "invalid_section": "main.config_recovery.reason.invalid_section",
+            "invalid_fields": "main.config_recovery.reason.invalid_fields",
         }.get(recovery.reason, "main.config_recovery.reason.unknown")
     )
     lines = [tr.t("main.config_recovery.detail", reason=reason_text)]
     if recovery.source_path:
         lines.append(tr.t("main.config_recovery.path", path=recovery.source_path))
-    if recovery.invalid_sections:
+    if recovery.invalid_fields:
         lines.append(
             tr.t(
                 "main.config_recovery.sections",
-                sections=", ".join(recovery.invalid_sections),
+                sections=", ".join(recovery.invalid_fields),
             )
         )
     return "\n".join(lines)
@@ -812,24 +814,28 @@ def _config_recovery_location(config: AppConfig) -> Path | None:
 def _prepare_form(layout: QFormLayout, *, vertical_spacing: int = 12) -> None:
     layout.setVerticalSpacing(vertical_spacing)
     layout.setHorizontalSpacing(18)
-    layout.setLabelAlignment(Qt.AlignLeft | Qt.AlignTop)
-    layout.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+    layout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+    layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
 
 
-def _add_form_row(layout: QFormLayout, label_text: str, field: QWidget) -> None:
+def _add_form_row(layout: QFormLayout, label_text: str, field: QWidget) -> QLabel:
     label = QLabel(label_text)
     label.setFixedWidth(120)
     label.setWordWrap(True)
-    label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    label.setBuddy(field)
+    if not field.accessibleName():
+        field.setAccessibleName(label_text)
     layout.addRow(label, field)
+    return label
 
 
 def _scrollable(widget: QWidget) -> QScrollArea:
     area = QScrollArea()
     area.setWidget(widget)
     area.setWidgetResizable(True)
-    area.setFrameShape(QFrame.NoFrame)
-    area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     area.setStyleSheet(
         """
         QScrollArea { background: transparent; border: none; }
@@ -877,10 +883,11 @@ class SliderControl(QFrame):
         top = QHBoxLayout()
         top.addStretch(1)
         self.value_label = QLabel(_scaled_value_text(value, scale))
-        self.value_label.setStyleSheet("color:#6b7280; font-family:Consolas; font-size:12px;")
+        self.value_label.setObjectName("sliderValue")
+        self.value_label.setStyleSheet("color:#475569;")
         top.addWidget(self.value_label)
         layout.addLayout(top)
-        self.slider = QSlider(Qt.Horizontal)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(low, high)
         self.slider.setValue(value)
         self.slider.valueChanged.connect(
@@ -891,7 +898,8 @@ class SliderControl(QFrame):
         left = QLabel(low_label)
         right = QLabel(high_label)
         for label in (left, right):
-            label.setStyleSheet("color:#9ca3af; font-size:11px;")
+            label.setObjectName("sliderHint")
+            label.setStyleSheet("color:#64748b;")
         hints.addWidget(left)
         hints.addStretch(1)
         hints.addWidget(right)

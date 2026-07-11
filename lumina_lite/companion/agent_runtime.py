@@ -4,22 +4,31 @@ import json
 import os
 import queue
 import shutil
-import shlex
 import subprocess
 import threading
 import time
-from uuid import uuid4
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import IO, Any, Protocol
+from uuid import uuid4
 
-from lumina_lite.companion.action_executor import ActionResult, AgentAction, ActionExecutor
-from lumina_lite.companion.agent_task_service import AgentTaskResult, AgentTaskService, _summarize_task_result
-from lumina_lite.companion.events import EventBus
+from lumina_lite.companion.action_executor import (
+    ActionExecutor,
+    ActionResult,
+    AgentAction,
+    _terminate_process_tree,
+)
+from lumina_lite.companion.agent_task_service import (
+    AgentTaskResult,
+    AgentTaskService,
+    _summarize_task_result,
+    interrupted_task_result,
+)
+from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.tool_registry import ToolRegistry
+from lumina_lite.config.agent_policy import agent_cli_executable_matches_engine
 from lumina_lite.config.models import AgentCliConfig
 from lumina_lite.memory.memory_service import MemoryService
-
 
 LOCAL_TOOLS_ENGINE = "local_tools"
 CLAUDE_CODE_ENGINE = "claude_code"
@@ -29,13 +38,95 @@ CLI_OUTPUT_LIMIT = 30_000
 CLI_LINE_TIMEOUT_SECONDS = 0.1
 
 
-def default_agent_cli_command(engine: str) -> str:
+@dataclass(frozen=True)
+class _CliArgvPolicy:
+    """Product-owned argv shape; a custom setting may replace only argv[0]."""
+
+    default_executable: str
+    fixed_arguments: tuple[str, ...]
+    owned_options: frozenset[str]
+
+
+CLAUDE_CLI_ARGV_POLICY = _CliArgvPolicy(
+    default_executable="claude",
+    fixed_arguments=(
+        "--output-format",
+        "stream-json",
+        "--input-format",
+        "stream-json",
+        "--print",
+        "--safe-mode",
+        "--no-session-persistence",
+        "--disable-slash-commands",
+        "--no-chrome",
+    ),
+    owned_options=frozenset(
+        {
+            "--output-format",
+            "--input-format",
+            "--print",
+            "--safe-mode",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--permission-mode",
+            "--tools",
+            "--allowedTools",
+            "--model",
+            "--effort",
+            "--session-id",
+            "--settings",
+        }
+    ),
+)
+
+CODEX_CLI_ARGV_POLICY = _CliArgvPolicy(
+    default_executable="codex",
+    fixed_arguments=(
+        "exec",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--skip-git-repo-check",
+        "--json",
+        "--color",
+        "never",
+        "-",
+    ),
+    owned_options=frozenset(
+        {
+            "--ask-for-approval",
+            "--sandbox",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--skip-git-repo-check",
+            "--json",
+            "--color",
+            "--model",
+            "-c",
+        }
+    ),
+)
+
+
+def default_agent_cli_argv(engine: str) -> tuple[str, ...]:
     normalized = normalize_agent_engine(engine)
     if normalized == CLAUDE_CODE_ENGINE:
-        return "claude --output-format stream-json --input-format stream-json --print"
+        policy = CLAUDE_CLI_ARGV_POLICY
+        return (policy.default_executable, *policy.fixed_arguments)
     if normalized == CODEX_CLI_ENGINE:
-        return "codex exec -"
-    return ""
+        policy = CODEX_CLI_ARGV_POLICY
+        return (
+            policy.default_executable,
+            "--ask-for-approval",
+            "never",
+            "exec",
+            "--sandbox",
+            "read-only",
+            *policy.fixed_arguments[1:],
+        )
+    return ()
 
 
 @dataclass(frozen=True)
@@ -66,16 +157,43 @@ class CliRunState:
     permission_timeout: bool = False
     cancelled: bool = False
     permission_question: CliPermissionQuestion | None = None
+    output_chars: int = 0
+    error_chars: int = 0
+    output_omitted: int = 0
+    error_omitted: int = 0
+
+    def append_output(self, value: str) -> None:
+        kept, omitted = _bounded_cli_part(value, used=self.output_chars)
+        if kept:
+            self.output_parts.append(kept)
+            self.output_chars += len(kept)
+        self.output_omitted += omitted
+
+    def append_error(self, value: str) -> None:
+        kept, omitted = _bounded_cli_part(value, used=self.error_chars)
+        if kept:
+            self.error_parts.append(kept)
+            self.error_chars += len(kept)
+        self.error_omitted += omitted
+
+    def set_result(self, value: str) -> None:
+        self.result_text = _limit_cli_output(value)
 
     @property
     def output(self) -> str:
         parts = [part for part in (self.result_text.strip(), "\n".join(self.output_parts).strip()) if part]
-        return _limit_cli_output("\n".join(parts))
+        text = _limit_cli_output("\n".join(parts))
+        if self.output_omitted and "[cli output truncated" not in text:
+            text += f"\n...[cli output truncated {self.output_omitted} chars]"
+        return text
 
     @property
     def error(self) -> str:
         parts = [part for part in (self.cli_reported_error.strip(), "\n".join(self.error_parts).strip()) if part]
-        return _limit_cli_output("\n".join(parts))
+        text = _limit_cli_output("\n".join(parts))
+        if self.error_omitted and "[cli output truncated" not in text:
+            text += f"\n...[cli output truncated {self.error_omitted} chars]"
+        return text
 
 
 class AgentBackend(Protocol):
@@ -90,7 +208,18 @@ class AgentBackend(Protocol):
     def available_tools(self) -> list[str]:
         ...
 
-    def run(self, request: AgentExecutionRequest) -> AgentTaskResult:
+    def prepare_execution(self) -> int:
+        ...
+
+    def is_execution_cancelled(self, execution_token: int) -> bool:
+        ...
+
+    def run(
+        self,
+        request: AgentExecutionRequest,
+        *,
+        execution_token: int,
+    ) -> AgentTaskResult:
         ...
 
     def answer_permission(self, question_id: str, answer: str) -> bool:
@@ -113,9 +242,9 @@ class AgentRuntimeService:
         workspace_root: str | Path,
         allow_shell: bool,
         command_timeout_seconds: float,
-        cli_command: str = "",
+        cli_executable: str = "",
         cli_config: AgentCliConfig | None = None,
-        permission_mode: str = "default",
+        permission_mode: str = "plan",
     ) -> None:
         self._events = events
         self._memory = memory
@@ -126,7 +255,7 @@ class AgentRuntimeService:
             workspace_root=workspace_root,
             allow_shell=allow_shell,
             command_timeout_seconds=command_timeout_seconds,
-            cli_command=cli_command,
+            cli_executable=cli_executable,
             cli_config=cli_config,
             permission_mode=permission_mode,
         )
@@ -142,11 +271,32 @@ class AgentRuntimeService:
     def available_tools(self) -> list[str]:
         return self._backend.available_tools()
 
-    def run(self, request: AgentExecutionRequest) -> AgentTaskResult:
-        return self._backend.run(request)
+    def prepare_execution(self) -> int:
+        return self._backend.prepare_execution()
 
-    def run_actions(self, *, goal: str, actions: list[AgentAction]) -> AgentTaskResult:
-        return self.run(AgentExecutionRequest(goal=goal.strip(), actions=actions))
+    def is_execution_cancelled(self, execution_token: int) -> bool:
+        return self._backend.is_execution_cancelled(execution_token)
+
+    def run(
+        self,
+        request: AgentExecutionRequest,
+        *,
+        execution_token: int | None = None,
+    ) -> AgentTaskResult:
+        token = self.prepare_execution() if execution_token is None else execution_token
+        return self._backend.run(request, execution_token=token)
+
+    def run_actions(
+        self,
+        *,
+        goal: str,
+        actions: list[AgentAction],
+        execution_token: int | None = None,
+    ) -> AgentTaskResult:
+        return self.run(
+            AgentExecutionRequest(goal=goal.strip(), actions=actions),
+            execution_token=execution_token,
+        )
 
     def answer_permission(self, question_id: str, answer: str) -> bool:
         return self._backend.answer_permission(question_id, answer)
@@ -166,11 +316,13 @@ def build_agent_backend(
     workspace_root: str | Path,
     allow_shell: bool,
     command_timeout_seconds: float,
-    cli_command: str = "",
+    cli_executable: str = "",
     cli_config: AgentCliConfig | None = None,
-    permission_mode: str = "default",
+    permission_mode: str = "plan",
 ) -> AgentBackend:
     normalized = normalize_agent_engine(engine)
+    if not agent_cli_executable_matches_engine(normalized, cli_executable):
+        raise ValueError("Agent CLI executable does not match the selected engine")
     if normalized == LOCAL_TOOLS_ENGINE:
         return LocalToolsBackend(
             events=events,
@@ -185,7 +337,7 @@ def build_agent_backend(
             memory=memory,
             workspace_root=workspace_root,
             timeout_seconds=command_timeout_seconds,
-            cli_command=cli_command,
+            cli_executable=cli_executable,
             cli_config=cli_config,
             permission_mode=permission_mode,
         )
@@ -194,7 +346,7 @@ def build_agent_backend(
         memory=memory,
         workspace_root=workspace_root,
         timeout_seconds=command_timeout_seconds,
-        cli_command=cli_command,
+        cli_executable=cli_executable,
         cli_config=cli_config,
         permission_mode=permission_mode,
     )
@@ -245,14 +397,32 @@ class LocalToolsBackend:
     def available_tools(self) -> list[str]:
         return [tool.name for tool in self._tools.list_tools()]
 
-    def run(self, request: AgentExecutionRequest) -> AgentTaskResult:
-        return self._tasks.run_actions(goal=request.goal.strip(), actions=request.actions or [])
+    def prepare_execution(self) -> int:
+        return self._executor.prepare_execution()
+
+    def is_execution_cancelled(self, execution_token: int) -> bool:
+        return self._executor.is_execution_cancelled(execution_token)
+
+    def run(
+        self,
+        request: AgentExecutionRequest,
+        *,
+        execution_token: int,
+    ) -> AgentTaskResult:
+        try:
+            return self._tasks.run_actions(
+                goal=request.goal.strip(),
+                actions=request.actions or [],
+                execution_token=execution_token,
+            )
+        finally:
+            self._executor.finish_execution(execution_token)
 
     def answer_permission(self, question_id: str, answer: str) -> bool:
         return False
 
     def cancel(self) -> bool:
-        return False
+        return self._executor.cancel()
 
     def capability_status(self) -> dict[str, object]:
         return {
@@ -274,24 +444,25 @@ class ExternalCliBackendBase:
         memory: MemoryService,
         workspace_root: str | Path,
         timeout_seconds: float,
-        cli_command: str = "",
+        cli_executable: str = "",
         cli_config: AgentCliConfig | None = None,
-        permission_mode: str = "default",
+        permission_mode: str = "plan",
     ) -> None:
         self._engine = engine
         self._events = events
         self._memory = memory
         self._workspace_root = Path(workspace_root).resolve()
         self._timeout_seconds = timeout_seconds
-        self._cli_command = cli_command.strip()
+        self._cli_executable = cli_executable.strip()
         self._cli_config = cli_config or AgentCliConfig()
         self._permission_mode = _normalize_permission_mode(permission_mode)
-        self._cli_session_id = f"lumina_{uuid4().hex[:12]}"
+        self._cli_session_id = str(uuid4())
         self._permission_lock = threading.Lock()
         self._permission_answers: dict[str, queue.Queue[str]] = {}
-        self._process_lock = threading.Lock()
+        self._process_lock = threading.RLock()
         self._active_process: subprocess.Popen | None = None
-        self._cancel_requested = threading.Event()
+        self._execution_generation = 0
+        self._prepared_execution_token: int | None = None
 
     @property
     def engine(self) -> str:
@@ -316,13 +487,30 @@ class ExternalCliBackendBase:
         answer_queue.put(normalized_answer)
         return True
 
-    def cancel(self) -> bool:
-        self._cancel_requested.set()
+    def prepare_execution(self) -> int:
         with self._process_lock:
+            self._execution_generation += 1
+            self._prepared_execution_token = self._execution_generation
+            return self._execution_generation
+
+    def finish_execution(self, execution_token: int) -> None:
+        with self._process_lock:
+            if self._prepared_execution_token == execution_token:
+                self._prepared_execution_token = None
+
+    def is_execution_cancelled(self, execution_token: int) -> bool:
+        with self._process_lock:
+            return execution_token != self._execution_generation
+
+    def cancel(self) -> bool:
+        with self._process_lock:
+            had_prepared_execution = self._prepared_execution_token is not None
+            self._execution_generation += 1
+            self._prepared_execution_token = None
             proc = self._active_process
         if proc is None or proc.poll() is not None:
-            return False
-        _terminate_process(proc)
+            return had_prepared_execution
+        _terminate_process_tree(proc)
         return True
 
     def capability_status(self) -> dict[str, object]:
@@ -333,7 +521,7 @@ class ExternalCliBackendBase:
             "available": False,
             "reason": "",
             "command": command_text,
-            "command_source": "custom" if self._cli_command else "default",
+            "command_source": "custom_executable" if self._cli_executable else "default",
             "workspace_root": str(self._workspace_root),
         }
         if not command:
@@ -346,24 +534,45 @@ class ExternalCliBackendBase:
         if not resolved:
             status["reason"] = "not_found"
             return status
-        if self._cli_command:
+        if self._cli_executable:
             status["available"] = True
-            status["reason"] = "custom_command_not_probed"
+            status["reason"] = "custom_executable_not_probed"
             return status
         probe = self._probe_command(resolved)
         status.update(probe)
         return status
 
-    def run(self, request: AgentExecutionRequest) -> AgentTaskResult:
+    def run(
+        self,
+        request: AgentExecutionRequest,
+        *,
+        execution_token: int,
+    ) -> AgentTaskResult:
+        try:
+            return self._run_prepared_execution(
+                request,
+                execution_token=execution_token,
+            )
+        finally:
+            self.finish_execution(execution_token)
+
+    def _run_prepared_execution(
+        self,
+        request: AgentExecutionRequest,
+        *,
+        execution_token: int,
+    ) -> AgentTaskResult:
         summary = self._summary()
+        if self.is_execution_cancelled(execution_token):
+            return interrupted_task_result(request.goal, tool=self._engine, summary=summary)
         task_id = f"task_{uuid4().hex[:12]}"
         self._events.publish(
-            "agent_task_started",
+            EventType.AGENT_TASK_STARTED,
             {"task_id": task_id, "goal": request.goal, "step_count": 1, "status": "running"},
         )
-        self._events.publish("agent_task_plan_created", self._plan_payload(request, summary, task_id))
+        self._events.publish(EventType.AGENT_TASK_PLAN_CREATED, self._plan_payload(request, summary, task_id))
         self._events.publish(
-            "agent_step_started",
+            EventType.AGENT_STEP_STARTED,
             {
                 "task_id": task_id,
                 "goal": request.goal,
@@ -373,9 +582,9 @@ class ExternalCliBackendBase:
                 "summary": summary,
             },
         )
-        result = self._run_cli(request)
+        result = self._run_cli(request, execution_token=execution_token)
         self._events.publish(
-            "agent_step_finished",
+            EventType.AGENT_STEP_FINISHED,
             {
                 "task_id": task_id,
                 "goal": request.goal,
@@ -389,17 +598,25 @@ class ExternalCliBackendBase:
         )
         task_result = AgentTaskResult(goal=request.goal, results=[result])
         self._events.publish(
-            "agent_task_finished",
+            EventType.AGENT_TASK_FINISHED,
             {
                 "task_id": task_id,
                 "goal": request.goal,
                 "ok": task_result.ok,
-                "status": "completed" if task_result.ok else "failed",
+                "status": (
+                    "interrupted"
+                    if task_result.interrupted
+                    else "completed" if task_result.ok else "failed"
+                ),
                 "completed_steps": 1 if task_result.ok else 0,
                 "failed_steps": 0 if task_result.ok else 1,
             },
         )
-        self._memory.record_task_result(goal=request.goal, result=_summarize_task_result(task_result))
+        if not task_result.interrupted:
+            self._memory.record_task_result(
+                goal=request.goal,
+                result=_summarize_task_result(task_result),
+            )
         return task_result
 
     def _summary(self) -> str:
@@ -427,7 +644,12 @@ class ExternalCliBackendBase:
             ],
         }
 
-    def _run_cli(self, request: AgentExecutionRequest) -> ActionResult:
+    def _run_cli(
+        self,
+        request: AgentExecutionRequest,
+        *,
+        execution_token: int,
+    ) -> ActionResult:
         command = self._command()
         summary = self._summary()
         if not command:
@@ -438,13 +660,30 @@ class ExternalCliBackendBase:
                 error_type="config_missing",
                 summary=summary,
             )
-        self._workspace_root.mkdir(parents=True, exist_ok=True)
+        with self._process_lock:
+            if execution_token != self._execution_generation:
+                return ActionResult(
+                    tool=self._engine,
+                    ok=False,
+                    error="Agent task was interrupted.",
+                    error_type="interrupted",
+                    summary=summary,
+                )
+            self._workspace_root.mkdir(parents=True, exist_ok=True)
         prompt = _external_cli_prompt(request, workspace_root=self._workspace_root)
         try:
-            completed = self._run_process(command, prompt)
-            if completed.return_code != 0 and _looks_like_session_lock(completed.state.error):
-                self._cli_session_id = f"lumina_{uuid4().hex[:12]}"
-                completed = self._run_process(self._command(), prompt)
+            completed = self._run_process(command, prompt, execution_token=execution_token)
+            if (
+                not self.is_execution_cancelled(execution_token)
+                and completed.return_code != 0
+                and _looks_like_session_lock(completed.state.error)
+            ):
+                self._cli_session_id = str(uuid4())
+                completed = self._run_process(
+                    self._command(),
+                    prompt,
+                    execution_token=execution_token,
+                )
         except FileNotFoundError as exc:
             return ActionResult(
                 tool=self._engine,
@@ -509,47 +748,73 @@ class ExternalCliBackendBase:
             summary=summary,
         )
 
-    def _run_process(self, command: list[str], prompt: str) -> "CliProcessResult":
+    def _run_process(
+        self,
+        command: list[str],
+        prompt: str,
+        *,
+        execution_token: int,
+    ) -> "CliProcessResult":
         state = CliRunState()
-        self._cancel_requested.clear()
-        proc = subprocess.Popen(
-            command,
-            cwd=self._workspace_root,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=self._process_env(),
-        )
+        popen_options: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_options["start_new_session"] = True
+
+        # The token check, process creation and active-process registration share
+        # one lock with cancel(). Therefore cancel-before-start cannot spawn, while
+        # cancel-after-spawn always observes a registered process to terminate.
         with self._process_lock:
+            if execution_token != self._execution_generation:
+                self._mark_cli_cancelled(state)
+                return CliProcessResult(return_code=-1, state=state)
+            proc = subprocess.Popen(
+                command,
+                cwd=self._workspace_root,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=self._process_env(),
+                **popen_options,
+            )
             self._active_process = proc
         stdout_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
         stderr_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
-        stdout_thread = _start_stream_reader(proc.stdout, stdout_queue, "stdout")
-        stderr_thread = _start_stream_reader(proc.stderr, stderr_queue, "stderr")
+        stdout_thread: threading.Thread | None = None
+        stderr_thread: threading.Thread | None = None
         stdin_open = True
-        payload = self._input_payload(prompt, command)
-        if proc.stdin is not None:
-            try:
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-            except OSError as exc:
-                _terminate_process(proc)
-                raise exc
-            if not self._keep_stdin_open(command):
-                _safe_close_stdin(proc)
-                stdin_open = False
         deadline = time.monotonic() + self._timeout_seconds
         try:
-            while True:
+            stdout_thread = _start_stream_reader(proc.stdout, stdout_queue, "stdout")
+            stderr_thread = _start_stream_reader(proc.stderr, stderr_queue, "stderr")
+            if self.is_execution_cancelled(execution_token):
+                _terminate_process_tree(proc)
+                self._mark_cli_cancelled(state)
+
+            payload = self._input_payload(prompt, command)
+            if not state.cancelled and proc.stdin is not None:
+                try:
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                except OSError:
+                    if not self.is_execution_cancelled(execution_token):
+                        raise
+                    _terminate_process_tree(proc)
+                    self._mark_cli_cancelled(state)
+                if not state.cancelled and not self._keep_stdin_open(command):
+                    _safe_close_stdin(proc)
+                    stdin_open = False
+
+            while not state.cancelled:
                 self._drain_stream_queue(stdout_queue, state)
                 self._drain_stream_queue(stderr_queue, state)
-                if self._cancel_requested.is_set():
-                    _terminate_process(proc)
-                    state.cancelled = True
-                    state.cli_reported_error = f"{self._engine} was interrupted."
+                if self.is_execution_cancelled(execution_token):
+                    _terminate_process_tree(proc)
+                    self._mark_cli_cancelled(state)
                     break
                 if state.permission_question is not None:
                     question = state.permission_question
@@ -561,23 +826,32 @@ class ExternalCliBackendBase:
                         stderr_queue=stderr_queue,
                         state=state,
                         proc=proc,
+                        execution_token=execution_token,
                     )
-                    if self._cancel_requested.is_set():
-                        _terminate_process(proc)
-                        state.cancelled = True
-                        state.cli_reported_error = f"{self._engine} was interrupted."
+                    if self.is_execution_cancelled(execution_token):
+                        _terminate_process_tree(proc)
+                        self._mark_cli_cancelled(state)
                         break
                     if not answer:
-                        _terminate_process(proc)
+                        _terminate_process_tree(proc)
                         state.permission_timeout = True
                         state.cli_reported_error = f"Permission answer timed out: {question.text}"
                         break
                     if proc.stdin is None or proc.stdin.closed:
-                        _terminate_process(proc)
-                        state.cli_reported_error = f"CLI stdin closed before permission answer: {question.text}"
+                        _terminate_process_tree(proc)
+                        state.cli_reported_error = (
+                            f"CLI stdin closed before permission answer: {question.text}"
+                        )
                         break
-                    proc.stdin.write(self._permission_payload(answer, command))
-                    proc.stdin.flush()
+                    try:
+                        proc.stdin.write(self._permission_payload(answer, command))
+                        proc.stdin.flush()
+                    except OSError:
+                        if not self.is_execution_cancelled(execution_token):
+                            raise
+                        _terminate_process_tree(proc)
+                        self._mark_cli_cancelled(state)
+                        break
                     continue
                 if state.saw_result and stdin_open and proc.stdin is not None:
                     _safe_close_stdin(proc)
@@ -585,22 +859,33 @@ class ExternalCliBackendBase:
                 if proc.poll() is not None:
                     break
                 if time.monotonic() > deadline:
-                    _terminate_process(proc)
+                    _terminate_process_tree(proc)
                     raise subprocess.TimeoutExpired(command, self._timeout_seconds)
                 time.sleep(CLI_LINE_TIMEOUT_SECONDS)
-            stdout_thread.join(timeout=1)
-            stderr_thread.join(timeout=1)
-            self._drain_stream_queue(stdout_queue, state)
-            self._drain_stream_queue(stderr_queue, state)
-            return CliProcessResult(
-                return_code=proc.returncode if proc.returncode is not None else -1,
-                state=state,
-                permission_question=state.permission_question,
-            )
+        except Exception:
+            if proc.poll() is None:
+                _terminate_process_tree(proc)
+            raise
         finally:
+            if stdout_thread is not None:
+                stdout_thread.join(timeout=1)
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=1)
             with self._process_lock:
                 if self._active_process is proc:
                     self._active_process = None
+
+        self._drain_stream_queue(stdout_queue, state)
+        self._drain_stream_queue(stderr_queue, state)
+        return CliProcessResult(
+            return_code=proc.returncode if proc.returncode is not None else -1,
+            state=state,
+            permission_question=state.permission_question,
+        )
+
+    def _mark_cli_cancelled(self, state: CliRunState) -> None:
+        state.cancelled = True
+        state.cli_reported_error = f"{self._engine} was interrupted."
 
     def _wait_for_permission_answer(
         self,
@@ -611,12 +896,13 @@ class ExternalCliBackendBase:
         stderr_queue: "queue.Queue[tuple[str, str | None]]",
         state: CliRunState,
         proc: subprocess.Popen,
+        execution_token: int,
     ) -> str:
         answer_queue: queue.Queue[str] = queue.Queue(maxsize=1)
         with self._permission_lock:
             self._permission_answers[question.question_id] = answer_queue
         self._events.publish(
-            "agent_cli_permission_required",
+            EventType.AGENT_CLI_PERMISSION_REQUIRED,
             {
                 "engine": self._engine,
                 "question_id": question.question_id,
@@ -630,7 +916,7 @@ class ExternalCliBackendBase:
             while time.monotonic() <= deadline:
                 self._drain_stream_queue(stdout_queue, state)
                 self._drain_stream_queue(stderr_queue, state)
-                if self._cancel_requested.is_set() or proc.poll() is not None:
+                if self.is_execution_cancelled(execution_token) or proc.poll() is not None:
                     return ""
                 try:
                     return answer_queue.get(timeout=CLI_LINE_TIMEOUT_SECONDS)
@@ -650,8 +936,11 @@ class ExternalCliBackendBase:
             if line is None:
                 continue
             if stream == "stderr":
-                state.error_parts.append(line)
-                self._events.publish("agent_cli_error_delta", {"engine": self._engine, "delta": line})
+                state.append_error(line)
+                self._events.publish(
+                    EventType.AGENT_CLI_ERROR_DELTA,
+                    {"engine": self._engine, "delta": _limit_cli_output(line, limit=4000)},
+                )
                 continue
             self._handle_stdout_line(line, state)
 
@@ -662,15 +951,21 @@ class ExternalCliBackendBase:
         try:
             message = json.loads(trimmed)
         except json.JSONDecodeError:
-            state.output_parts.append(trimmed)
-            self._events.publish("agent_cli_output_delta", {"engine": self._engine, "delta": trimmed})
+            state.append_output(trimmed)
+            self._events.publish(
+                EventType.AGENT_CLI_OUTPUT_DELTA,
+                {"engine": self._engine, "delta": _limit_cli_output(trimmed, limit=4000)},
+            )
             return
         if not isinstance(message, dict):
-            state.output_parts.append(trimmed)
-            self._events.publish("agent_cli_output_delta", {"engine": self._engine, "delta": trimmed})
+            state.append_output(trimmed)
+            self._events.publish(
+                EventType.AGENT_CLI_OUTPUT_DELTA,
+                {"engine": self._engine, "delta": _limit_cli_output(trimmed, limit=4000)},
+            )
             return
         state.saw_json = True
-        self._events.publish("agent_cli_json", {"engine": self._engine, "message": message})
+        self._events.publish(EventType.AGENT_CLI_JSON, {"engine": self._engine, "message": message})
         self._handle_json_message(message, state)
 
     def _handle_json_message(self, message: dict[str, Any], state: CliRunState) -> None:
@@ -682,16 +977,11 @@ class ExternalCliBackendBase:
             state.cli_reported_error = _message_error_text(message)
             return
         for text in _generic_json_text(message):
-            state.output_parts.append(text)
-            self._events.publish("agent_cli_output_delta", {"engine": self._engine, "delta": text})
+            state.append_output(text)
+            self._events.publish(EventType.AGENT_CLI_OUTPUT_DELTA, {"engine": self._engine, "delta": text})
 
     def _command(self) -> list[str]:
-        if self._cli_command:
-            try:
-                return shlex.split(self._cli_command)
-            except ValueError:
-                return []
-        return []
+        return [self._cli_executable] if self._cli_executable else []
 
     def _process_env(self) -> dict[str, str]:
         return {**os.environ, "LUMINA_AGENT_WORKSPACE": str(self._workspace_root)}
@@ -743,9 +1033,9 @@ class ClaudeCodeBackend(ExternalCliBackendBase):
         memory: MemoryService,
         workspace_root: str | Path,
         timeout_seconds: float,
-        cli_command: str = "",
+        cli_executable: str = "",
         cli_config: AgentCliConfig | None = None,
-        permission_mode: str = "default",
+        permission_mode: str = "plan",
     ) -> None:
         super().__init__(
             engine=CLAUDE_CODE_ENGINE,
@@ -753,19 +1043,13 @@ class ClaudeCodeBackend(ExternalCliBackendBase):
             memory=memory,
             workspace_root=workspace_root,
             timeout_seconds=timeout_seconds,
-            cli_command=cli_command,
+            cli_executable=cli_executable,
             cli_config=cli_config,
             permission_mode=permission_mode,
         )
 
     def _command(self) -> list[str]:
-        if self._cli_command:
-            try:
-                command = shlex.split(self._cli_command)
-            except ValueError:
-                return []
-        else:
-            command = shlex.split(default_agent_cli_command(CLAUDE_CODE_ENGINE))
+        command = [self._cli_executable or CLAUDE_CLI_ARGV_POLICY.default_executable]
         return _augment_claude_command(
             command,
             self._cli_config,
@@ -826,8 +1110,8 @@ class ClaudeCodeBackend(ExternalCliBackendBase):
                 state.permission_question = question
                 return
             for text in _assistant_text_blocks(message):
-                state.output_parts.append(text)
-                self._events.publish("agent_cli_output_delta", {"engine": self._engine, "delta": text})
+                state.append_output(text)
+                self._events.publish(EventType.AGENT_CLI_OUTPUT_DELTA, {"engine": self._engine, "delta": text})
             return
         if message_type == "system":
             question = _detect_cli_permission_question(message)
@@ -841,7 +1125,7 @@ class ClaudeCodeBackend(ExternalCliBackendBase):
             else:
                 result_text = _first_json_text(message, keys=("result", "summary", "message", "output", "text"))
                 if result_text:
-                    state.result_text = result_text
+                    state.set_result(result_text)
             return
         if message_type in {"error", "failure"}:
             state.cli_reported_error = _message_error_text(message)
@@ -857,9 +1141,9 @@ class CodexCliBackend(ExternalCliBackendBase):
         memory: MemoryService,
         workspace_root: str | Path,
         timeout_seconds: float,
-        cli_command: str = "",
+        cli_executable: str = "",
         cli_config: AgentCliConfig | None = None,
-        permission_mode: str = "default",
+        permission_mode: str = "plan",
     ) -> None:
         super().__init__(
             engine=CODEX_CLI_ENGINE,
@@ -867,19 +1151,13 @@ class CodexCliBackend(ExternalCliBackendBase):
             memory=memory,
             workspace_root=workspace_root,
             timeout_seconds=timeout_seconds,
-            cli_command=cli_command,
+            cli_executable=cli_executable,
             cli_config=cli_config,
             permission_mode=permission_mode,
         )
 
     def _command(self) -> list[str]:
-        if self._cli_command:
-            try:
-                command = shlex.split(self._cli_command)
-            except ValueError:
-                return []
-        else:
-            command = shlex.split(default_agent_cli_command(CODEX_CLI_ENGINE))
+        command = [self._cli_executable or CODEX_CLI_ARGV_POLICY.default_executable]
         return _augment_codex_command(command, self._cli_config, permission_mode=self._permission_mode)
 
     def _process_env(self) -> dict[str, str]:
@@ -897,14 +1175,14 @@ class CodexCliBackend(ExternalCliBackendBase):
             return
         if message_type in {"agent_message", "assistant_message", "message", "delta", "output"}:
             for text in _generic_json_text(message):
-                state.output_parts.append(text)
-                self._events.publish("agent_cli_output_delta", {"engine": self._engine, "delta": text})
+                state.append_output(text)
+                self._events.publish(EventType.AGENT_CLI_OUTPUT_DELTA, {"engine": self._engine, "delta": text})
             return
         if message_type in {"task_complete", "completed", "result", "done"}:
             state.saw_result = True
             result_text = _first_json_text(message, keys=("result", "summary", "message", "output", "text"))
             if result_text:
-                state.result_text = result_text
+                state.set_result(result_text)
             return
         super()._handle_json_message(message, state)
 
@@ -917,7 +1195,7 @@ class CliProcessResult:
 
 
 def _start_stream_reader(
-    stream,
+    stream: IO[Any] | None,
     line_queue: "queue.Queue[tuple[str, str | None]]",
     name: str,
 ) -> threading.Thread:
@@ -936,17 +1214,6 @@ def _start_stream_reader(
     return thread
 
 
-def _terminate_process(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=2)
-
-
 def _augment_claude_command(
     command: list[str],
     config: AgentCliConfig,
@@ -955,73 +1222,101 @@ def _augment_claude_command(
     permission_mode: str,
     session_id: str,
 ) -> list[str]:
-    augmented = list(command)
-    if session_id and not _has_cli_option(augmented, "--session-id"):
-        augmented.extend(["--session-id", session_id])
-    if config.model and not _has_cli_option(augmented, "--model"):
-        augmented.extend(["--model", config.model])
-    if config.effort_level and not _has_cli_option(augmented, "--effort"):
-        augmented.extend(["--effort", config.effort_level])
+    policy = CLAUDE_CLI_ARGV_POLICY
+    augmented = _fixed_cli_argv(command, policy)
+    if not augmented:
+        return []
+    if session_id:
+        _append_owned_option(augmented, policy, "--session-id", session_id)
+    if config.model:
+        _append_owned_option(augmented, policy, "--model", config.model)
+    if config.effort_level:
+        _append_owned_option(augmented, policy, "--effort", config.effort_level)
     claude_permission = _claude_permission_mode(permission_mode)
-    if claude_permission and not _has_cli_option(augmented, "--permission-mode"):
-        augmented.extend(["--permission-mode", claude_permission])
+    if claude_permission:
+        _append_owned_option(augmented, policy, "--permission-mode", claude_permission)
     allowed_tools = _claude_allowed_tools(permission_mode)
-    if allowed_tools and not _has_cli_option(augmented, "--allowedTools", "--allowed-tools"):
-        augmented.extend(["--allowedTools", ",".join(allowed_tools)])
-    if env_overrides and not _has_cli_option(augmented, "--settings"):
-        augmented.extend(["--settings", json.dumps({"env": env_overrides}, ensure_ascii=False)])
+    if allowed_tools:
+        tool_list = ",".join(allowed_tools)
+        _append_owned_option(augmented, policy, "--tools", tool_list)
+        _append_owned_option(augmented, policy, "--allowedTools", tool_list)
+    if env_overrides:
+        _append_owned_option(
+            augmented,
+            policy,
+            "--settings",
+            json.dumps({"env": env_overrides}, ensure_ascii=False),
+        )
     return augmented
 
 
-def _augment_codex_command(command: list[str], config: AgentCliConfig, *, permission_mode: str = "default") -> list[str]:
-    augmented = list(command)
-    additions: list[str] = []
-    if config.model and not _has_cli_option(augmented, "--model", "-m"):
-        additions.extend(["--model", config.model])
+def _augment_codex_command(command: list[str], config: AgentCliConfig, *, permission_mode: str = "plan") -> list[str]:
+    policy = CODEX_CLI_ARGV_POLICY
+    executable = _fixed_cli_executable(command, policy)
+    if not executable:
+        return []
     sandbox, approval = _codex_permission_options(permission_mode)
-    if sandbox and not _has_cli_option(augmented, "--sandbox", "-s"):
-        additions.extend(["--sandbox", sandbox])
-    if approval and not _has_cli_option(augmented, "--ask-for-approval", "-a"):
-        additions.extend(["--ask-for-approval", approval])
-    if config.base_url and not _has_codex_provider_override(augmented):
+    augmented = [executable]
+    if approval:
+        _append_owned_option(augmented, policy, "--ask-for-approval", approval)
+    augmented.append("exec")
+    if sandbox:
+        _append_owned_option(augmented, policy, "--sandbox", sandbox)
+    if config.model:
+        _append_owned_option(augmented, policy, "--model", config.model)
+    if config.base_url:
         provider_id = "lumina_agent"
-        additions.extend(
-            [
-                "-c",
-                f'model_provider="{provider_id}"',
-                "-c",
-                f'model_providers.{provider_id}.name="Lumina Agent"',
-                "-c",
-                f'model_providers.{provider_id}.base_url="{_toml_inline_string_value(config.base_url)}"',
-                "-c",
-                f'model_providers.{provider_id}.env_key="OPENAI_API_KEY"',
-            ]
-        )
-    insert_at = _codex_option_insert_index(augmented)
-    return augmented[:insert_at] + additions + augmented[insert_at:]
+        for value in (
+            f'model_provider="{provider_id}"',
+            f'model_providers.{provider_id}.name="Lumina Agent"',
+            f'model_providers.{provider_id}.base_url="{_toml_inline_string_value(config.base_url)}"',
+            f'model_providers.{provider_id}.env_key="OPENAI_API_KEY"',
+        ):
+            _append_owned_option(augmented, policy, "-c", value)
+    augmented.extend(policy.fixed_arguments[1:])
+    return augmented
+
+
+def _fixed_cli_argv(command: list[str], policy: _CliArgvPolicy) -> list[str]:
+    executable = _fixed_cli_executable(command, policy)
+    if not executable:
+        return []
+    return [executable, *policy.fixed_arguments]
+
+
+def _fixed_cli_executable(command: list[str], policy: _CliArgvPolicy) -> str:
+    if not command:
+        return ""
+    # The executable is the only user-selectable part. Discarding every later
+    # token also rejects future CLI flags that could add roots, load hooks/MCP,
+    # override tool permissions, or write output outside the authorized root.
+    return str(command[0]).strip()
+
+
+def _append_owned_option(
+    command: list[str],
+    policy: _CliArgvPolicy,
+    option: str,
+    value: str,
+) -> None:
+    if option not in policy.owned_options:
+        raise ValueError(f"CLI option is not product-owned for this engine: {option}")
+    command.extend((option, value))
 
 
 def _normalize_permission_mode(value: str) -> str:
     normalized = str(value or "").strip().lower().replace("-", "_")
-    if normalized in {"plan", "readonly", "read_only"}:
-        return "plan"
     if normalized in {"edit", "edits", "accept_edits", "acceptedits"}:
         return "accept_edits"
-    if normalized in {"auto", "bypass", "autonomous"}:
-        return "bypass"
-    return "default"
+    return "plan"
 
 
 def _claude_permission_mode(permission_mode: str) -> str:
-    return {"plan": "plan", "accept_edits": "acceptEdits", "bypass": "bypassPermissions"}.get(permission_mode, "")
+    return "plan"
 
 
 def _claude_allowed_tools(permission_mode: str) -> list[str]:
-    if permission_mode == "plan":
-        return ["Read", "Grep", "Glob", "LS"]
-    if permission_mode == "accept_edits":
-        return ["Read", "Grep", "Glob", "LS", "Write", "Edit", "MultiEdit"]
-    return []
+    return ["Read", "Grep", "Glob", "LS"]
 
 
 def _codex_permission_options(permission_mode: str) -> tuple[str, str]:
@@ -1029,26 +1324,7 @@ def _codex_permission_options(permission_mode: str) -> tuple[str, str]:
         return "read-only", "never"
     if permission_mode == "accept_edits":
         return "workspace-write", "on-request"
-    if permission_mode == "bypass":
-        return "danger-full-access", "never"
-    return "", ""
-
-
-def _codex_option_insert_index(command: list[str]) -> int:
-    if len(command) >= 3 and command[0].lower().endswith("codex") and command[1] == "exec":
-        last = command[-1]
-        if last == "-" or not last.startswith("-"):
-            return len(command) - 1
-    return len(command)
-
-
-def _has_cli_option(command: list[str], *names: str) -> bool:
-    prefixes = tuple(f"{name}=" for name in names)
-    return any(part in names or part.startswith(prefixes) for part in command)
-
-
-def _has_codex_provider_override(command: list[str]) -> bool:
-    return any("model_provider" in part or "model_providers." in part for part in command)
+    return "read-only", "never"
 
 
 def _toml_inline_string_value(value: str) -> str:
@@ -1275,6 +1551,12 @@ def _limit_cli_output(value: str, limit: int = CLI_OUTPUT_LIMIT) -> str:
         return text
     omitted = len(text) - limit
     return text[:limit].rstrip() + f"\n...[cli output truncated {omitted} chars]"
+
+
+def _bounded_cli_part(value: str, *, used: int) -> tuple[str, int]:
+    remaining = max(0, CLI_OUTPUT_LIMIT - used)
+    kept = value[:remaining]
+    return kept, len(value) - len(kept)
 
 
 def _external_cli_prompt(request: AgentExecutionRequest, *, workspace_root: Path) -> str:

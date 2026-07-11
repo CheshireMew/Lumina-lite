@@ -82,26 +82,26 @@ Lumina Lite 的记忆首先服务关系连续性，而不是追求“什么都�
 记忆分层应围绕虚拟伴侣体验组织：
 
 ```text
-profile.md
+items/profile/
   用户稳定画像：名字、身份、长期目标、明确事实。
 
-relationship.md
+items/relationship/
   用户与角色之间的关系状态：称呼、相处方式、共同经历、长期约定。
 
-preferences.md
+items/preference/
   用户偏好：回答风格、语言、节奏、禁忌、工具偏好。
 
-instructions.md
+items/instruction/
   用户明确要求长期遵守的规则。
 
-episodes/
-  已提炼的重要事件和阶段性经历。
+items/episode/ 与 items/task/
+  已提炼的重要事件、阶段性经历和任务结果。
 
-raw_turns/
-  原始对话流水，只追加，不直接代表长期记忆。
+history/*.jsonl
+  原始对话流水，按日期只追加，不直接代表长期记忆。
 ```
 
-其中 `relationship.md` 是虚拟伴侣感的关键文件。它记录的不是冷事实，而是“我们怎么相处”。例如：
+其中 `items/relationship/` 是虚拟伴侣感的关键文件。它记录的不是冷事实，而是“我们怎么相处”。例如：
 
 - 用户希望夜希默认用中文、直接但温柔地讨论项目。
 - 用户不希望夜希变成只会执行命令的工具。
@@ -144,16 +144,16 @@ CompanionTurnAssessment
   你是夜希，一个本地优先、长期陪伴用户的 AI 虚拟伴侣。
 
 关系状态：
-  来自 relationship.md。
+  来自 items/relationship/。
 
 用户画像与偏好：
-  来自 profile.md / preferences.md。
+  来自 items/profile/ / items/preference/。
 
 当前回合判断：
   intent、emotion、intimacy、response_style。
 
 相关事件：
-  来自 episodes 和最近 raw_turns。
+  来自 episodes 和最近 history/*.jsonl。
 
 能力边界：
   默认普通聊天；只有明确 Agent 模式和授权文件夹时才能执行本地操作。
@@ -206,7 +206,7 @@ Agent 能力不能做这些事：
 3. 调整 prompt assembly，注入关系状态、当前回合判断和相关记忆。
 4. 让 `CompanionResponse` 带上 `emotion`、`avatar_motion`、`tts_style`。
 5. 将普通聊天和 Agent 模式路由统一放在 `CompanionRuntime` 内。
-6. 为 `relationship.md` 和 `episodes/` 补齐读写与测试。
+6. 为 `items/relationship/` 和 `items/episode/` 补齐读写与测试。
 
 验收标准不是“工具能跑”，而是：
 

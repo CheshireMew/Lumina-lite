@@ -93,7 +93,7 @@ lumina_lite/assets/characters/*/avatar.json
 config/lumina-lite.toml
 ```
 
-当前切换保存后重启生效。原因是聊天 runtime 的 `character_id` 也会进入记忆上下文，热切换要同时迁移角色显示和对话上下文，后续单独做。
+当前切换保存后立即生效。配置服务会更新同一个聊天 runtime 的 `character_id`，重新加载并校验 manifest，然后通过现有事件总线把默认动作同步到两个窗口。
 
 ## 新增人物通过标准
 
@@ -103,5 +103,5 @@ config/lumina-lite.toml
 2. 至少提供 `idle` motion。
 3. `idle` 使用稳定 source-layout 帧，锚点为 `{"x": 0.5, "y": 1.0, "space": "frame"}`。
 4. 设置页能列出这个人物。
-5. 保存配置后重启，透明角色窗口显示该人物默认 idle。
+5. 保存配置后，透明角色窗口立即显示该人物默认 idle。
 6. 文本聊天不受影响。

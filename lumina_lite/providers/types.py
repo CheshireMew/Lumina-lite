@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import Any, Protocol
+from typing import Protocol
 
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextPack
@@ -10,27 +10,48 @@ from lumina_lite.companion.context_pack import ContextPack
 class LLMProvider(Protocol):
     provider_id: str
 
+    def start(self) -> None:
+        ...
+
     def generate_reply(self, context: CompanionContext, pack: ContextPack) -> str:
         ...
 
     def stream_reply(self, context: CompanionContext, pack: ContextPack) -> Iterator[str]:
         ...
 
+    def stop(self) -> None:
+        ...
+
 
 class STTProvider(Protocol):
     provider_id: str
-    available: bool
+
+    @property
+    def available(self) -> bool:
+        ...
 
     def transcribe(self, audio_path: str) -> str:
         ...
 
-    def transcribe_audio(self, audio_data: Any) -> str:
+    def transcribe_audio(self, audio_data: object) -> str:
+        ...
+
+    def start(self) -> None:
+        ...
+
+    def stop(self) -> None:
         ...
 
 
 class TTSProvider(Protocol):
     provider_id: str
-    available: bool
+
+    @property
+    def available(self) -> bool:
+        ...
+
+    def start(self) -> None:
+        ...
 
     def speak(self, text: str, *, style: str = "natural") -> None:
         ...

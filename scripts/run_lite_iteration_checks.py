@@ -18,6 +18,7 @@ from lumina_lite.companion.project_iteration import (
 )
 from lumina_lite.companion.runtime import CompanionRuntime
 from lumina_lite.config.loader import load_config
+from lumina_lite.config.service import ConfigService
 from lumina_lite.memory.markdown_store import MarkdownMemoryStore
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.providers.registry import ProviderRegistry
@@ -32,7 +33,7 @@ def main() -> int:
     config = load_config(args.config if Path(args.config).exists() else None)
     config = replace(
         config,
-        agent=replace(config.agent, workspace_root=ROOT, allow_shell=True),
+        agent=replace(config.agent, workspace_root=ROOT),
     )
     events = EventBus()
     memory = MemoryService(
@@ -42,7 +43,7 @@ def main() -> int:
         overflow_strategy=config.memory.overflow_strategy,
     )
     runtime = CompanionRuntime(
-        config=config,
+        config_service=ConfigService.in_memory(config),
         event_bus=events,
         memory=memory,
         providers=ProviderRegistry(config),

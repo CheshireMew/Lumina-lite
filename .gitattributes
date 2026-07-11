@@ -1,0 +1,8 @@
+* text=auto eol=lf
+
+*.png binary
+*.webp binary
+*.ico binary
+*.wav binary
+*.mp3 binary
+*.onnx binary

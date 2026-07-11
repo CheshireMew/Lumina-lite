@@ -1,3 +1,1 @@
-from lumina_lite.providers.registry import ProviderRegistry
-
-__all__ = ["ProviderRegistry"]
+"""LLM, speech-to-text, and text-to-speech providers."""

@@ -8,7 +8,6 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-
 DEFAULT_CHARACTER_ROOT = Path("lumina_lite/assets/characters/yexi")
 DEFAULT_QA_ROOT = Path("work/yexi-animation/qa")
 DEFAULT_KEY = "#00FF00"
@@ -236,9 +235,6 @@ def matte_slot(
     out[:, :, 3] = np.clip(alpha * 255, 0, 255).astype(np.uint8)
     out[out[:, :, 3] == 0, :3] = 0
 
-    out_red = out[:, :, 0].astype(np.int16)
-    out_green = out[:, :, 1].astype(np.int16)
-    out_blue = out[:, :, 2].astype(np.int16)
     out_alpha = out[:, :, 3]
     out_rgb_i16 = out[:, :, :3].astype(np.int16)
     out_key_mean = out_rgb_i16[:, :, key_high_channels].mean(axis=2)

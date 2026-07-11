@@ -4,6 +4,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 
+from lumina_lite.memory.markdown_store import MEMORY_ENTRY_SEPARATOR
+
 
 @dataclass(frozen=True)
 class ConversationTurn:
@@ -120,8 +122,7 @@ def _join_prompt_memory_blocks(*values: str) -> str:
     seen: set[str] = set()
     blocks: list[str] = []
     for value in values:
-        for block in _iter_memory_blocks(value):
-            content = _prompt_memory_block_content(block)
+        for content in _iter_memory_entries(value):
             if not content or content in seen:
                 continue
             seen.add(content)
@@ -131,8 +132,8 @@ def _join_prompt_memory_blocks(*values: str) -> str:
 
 def _resume_hint_from_memory_blocks(value: str, limit: int = 220) -> str:
     blocks = [
-        _prompt_memory_block_content(block)
-        for block in _iter_memory_blocks(value)
+        block
+        for block in _iter_memory_entries(value)
     ]
     for block in reversed([item for item in blocks if item.strip()]):
         hint = _resume_hint_from_content(block)
@@ -186,39 +187,10 @@ def _truncate_hint(text: str, limit: int) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
-def _iter_memory_blocks(value: str) -> Iterator[str]:
+def _iter_memory_entries(value: str) -> Iterator[str]:
     text = value.strip()
     if not text:
         return
-    if not any(line.startswith("## ") for line in text.splitlines()):
-        yield text
-        return
-
-    current: list[str] = []
-    for line in text.splitlines():
-        if line.startswith("## "):
-            if current:
-                yield "\n".join(current)
-            current = [line]
-            continue
-        if current:
-            current.append(line)
-    if current:
-        yield "\n".join(current)
-
-
-def _prompt_memory_block_content(block: str) -> str:
-    lines: list[str] = []
-    metadata_done = False
-    for raw_line in block.splitlines():
-        line = raw_line.strip()
-        if line.startswith("## "):
-            continue
-        if not metadata_done:
-            if not line:
-                continue
-            if line.startswith(("- id:", "- source:", "- status:", "- confidence:", "- episode_type:")):
-                continue
-            metadata_done = True
-        lines.append(raw_line.rstrip())
-    return "\n".join(lines).strip()
+    for entry in text.split(MEMORY_ENTRY_SEPARATOR):
+        if entry.strip():
+            yield entry.strip()

@@ -14,27 +14,14 @@ class ConnectionTestResult:
     status_code: int = 0
 
 
-def chat_completions_endpoint(base_url: str) -> str:
-    normalized = str(base_url or "").strip().rstrip("/")
-    if normalized.endswith("/anthropic"):
-        normalized = normalized[: -len("/anthropic")]
-    if normalized.endswith("/api"):
-        return f"{normalized}/v1/chat/completions"
-    if normalized.endswith("/v1"):
-        return f"{normalized}/chat/completions"
-    if normalized.endswith("/openai"):
-        return normalized
-    return f"{normalized}/v1/chat/completions"
-
-
-def test_chat_completion_connection(
+def test_openai_chat_connection(
     *,
-    base_url: str,
+    endpoint: str,
     api_key: str,
     model: str,
     timeout_seconds: float = 12.0,
 ) -> ConnectionTestResult:
-    endpoint = chat_completions_endpoint(base_url)
+    endpoint = str(endpoint or "").strip()
     if not endpoint.startswith(("http://", "https://")):
         return ConnectionTestResult(False, endpoint=endpoint, reason="invalid_endpoint")
     if not model.strip():
@@ -62,4 +49,3 @@ def test_chat_completion_connection(
         return ConnectionTestResult(False, endpoint=endpoint, reason="timeout")
     except OSError as exc:
         return ConnectionTestResult(False, endpoint=endpoint, reason=str(exc))
-

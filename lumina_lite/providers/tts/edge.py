@@ -4,6 +4,7 @@ import asyncio
 import os
 import tempfile
 import threading
+from contextlib import suppress
 from pathlib import Path
 
 from PySide6.QtCore import QEventLoop, QTimer, QUrl
@@ -42,17 +43,28 @@ class EdgeTTSProvider:
             return "Edge TTS playback is currently wired for Windows."
         return ""
 
+    def start(self) -> None:
+        self._stop_event.clear()
+
     def speak(self, text: str, *, style: str = "natural") -> None:
         message = text.strip()
         if not message:
             return
         if not self.available:
             raise RuntimeError(self.unavailable_reason)
+        if self._stop_event.is_set():
+            return
 
-        self._stop_event.clear()
         with tempfile.TemporaryDirectory(prefix="lumina_edge_tts_") as tmp_dir:
             audio_path = Path(tmp_dir) / "speech.mp3"
-            asyncio.run(self._write_audio(message, audio_path, style=style))
+            asyncio.run(
+                self._write_audio(
+                    message,
+                    audio_path,
+                    style=style,
+                    timeout_seconds=_synthesis_timeout_seconds(message),
+                )
+            )
             if self._stop_event.is_set():
                 return
             self._play_audio(audio_path, max_seconds=_playback_timeout_seconds(message))
@@ -60,7 +72,14 @@ class EdgeTTSProvider:
     def stop(self) -> None:
         self._stop_event.set()
 
-    async def _write_audio(self, text: str, audio_path: Path, *, style: str = "natural") -> None:
+    async def _write_audio(
+        self,
+        text: str,
+        audio_path: Path,
+        *,
+        style: str = "natural",
+        timeout_seconds: int,
+    ) -> None:
         rate, pitch = _voice_tuning_for_style(style, default_rate=self.rate, default_pitch=self.pitch)
         communicate = edge_tts.Communicate(
             text,
@@ -68,7 +87,22 @@ class EdgeTTSProvider:
             rate=rate,
             pitch=pitch,
         )
-        await communicate.save(str(audio_path))
+        task = asyncio.create_task(communicate.save(str(audio_path)))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        while not task.done():
+            if self._stop_event.is_set():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+                return
+            if loop.time() >= deadline:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+                raise TimeoutError(f"Edge TTS synthesis timed out after {timeout_seconds} seconds.")
+            await asyncio.sleep(0.1)
+        await task
 
     def _play_audio(self, audio_path: Path, *, max_seconds: int) -> None:
         loop = QEventLoop()
@@ -85,7 +119,11 @@ class EdgeTTSProvider:
         stop_timer.timeout.connect(lambda: loop.quit() if self._stop_event.is_set() else None)
         player.mediaStatusChanged.connect(
             lambda status: loop.quit()
-            if status in {QMediaPlayer.EndOfMedia, QMediaPlayer.InvalidMedia}
+            if status
+            in {
+                QMediaPlayer.MediaStatus.EndOfMedia,
+                QMediaPlayer.MediaStatus.InvalidMedia,
+            }
             else None
         )
         player.errorOccurred.connect(lambda *_args: loop.quit())
@@ -100,6 +138,10 @@ class EdgeTTSProvider:
 
 def _playback_timeout_seconds(text: str) -> int:
     return max(10, min(180, round(len(text.strip()) / 3) + 10))
+
+
+def _synthesis_timeout_seconds(text: str) -> int:
+    return max(30, min(180, round(len(text.strip()) / 2) + 20))
 
 
 def _voice_tuning_for_style(

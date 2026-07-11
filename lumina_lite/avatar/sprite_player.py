@@ -4,13 +4,13 @@ from pathlib import Path
 
 from lumina_lite.avatar.manifest import AvatarManifest, MotionAnchor, MotionSpec
 
-
 FRAME_EXTENSIONS = (".png", ".webp")
 
 
 class SpritePlayer:
     def __init__(self, manifest: AvatarManifest | None = None) -> None:
         self._manifest = manifest
+        self._has_frame_assets = bool(manifest and _manifest_has_frames(manifest))
         self.current_motion = manifest.default_motion if manifest else "idle"
 
     def set_motion(self, motion: str) -> str:
@@ -29,19 +29,17 @@ class SpritePlayer:
     def has_motion(self, motion: str) -> bool:
         if not self._manifest:
             return True
-        return motion in self._manifest.motions
+        if not self._has_frame_assets and self._manifest.fallback_image is None:
+            return motion in self._manifest.motions
+        return motion in self._manifest.motions and self._resolve_motion(motion) == motion
 
     def current_frame_paths(self) -> list[Path]:
         if not self._manifest:
             return []
         spec = self.current_motion_spec()
-        if not spec or not spec.path.exists():
+        if not spec:
             return [self._manifest.fallback_image] if self._manifest.fallback_image else []
-        frames = sorted(
-            path
-            for path in spec.path.iterdir()
-            if path.is_file() and path.suffix.lower() in FRAME_EXTENSIONS
-        )
+        frames = _motion_frames(spec)
         if frames:
             return frames
         return [self._manifest.fallback_image] if self._manifest.fallback_image else []
@@ -75,9 +73,30 @@ class SpritePlayer:
 
     def _resolve_motion(self, motion: str) -> str:
         assert self._manifest is not None
-        if motion in self._manifest.motions:
-            return motion
-        fallback = self._manifest.motions.get(self._manifest.default_motion)
-        if fallback:
-            return fallback.name
+        candidate = motion if motion in self._manifest.motions else self._manifest.default_motion
+        if not self._has_frame_assets and self._manifest.fallback_image is None:
+            return candidate
+        visited: set[str] = set()
+        while candidate and candidate not in visited:
+            visited.add(candidate)
+            spec = self._manifest.motions.get(candidate)
+            if spec is None:
+                break
+            if _motion_frames(spec):
+                return candidate
+            candidate = spec.fallback if spec.fallback in self._manifest.motions else self._manifest.default_motion
         return self._manifest.default_motion
+
+
+def _motion_frames(spec: MotionSpec) -> list[Path]:
+    if not spec.path.is_dir():
+        return []
+    return sorted(
+        path
+        for path in spec.path.iterdir()
+        if path.is_file() and path.suffix.lower() in FRAME_EXTENSIONS
+    )
+
+
+def _manifest_has_frames(manifest: AvatarManifest) -> bool:
+    return any(_motion_frames(spec) for spec in manifest.motions.values())

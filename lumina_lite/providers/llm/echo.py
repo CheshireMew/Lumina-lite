@@ -9,6 +9,9 @@ from lumina_lite.companion.context_pack import ContextPack
 class EchoLLMProvider:
     provider_id = "echo"
 
+    def start(self) -> None:
+        return None
+
     def generate_reply(self, context: CompanionContext, pack: ContextPack) -> str:
         prefix = f"{context.user_name}，"
         context_hints = _context_hints(pack)
@@ -18,6 +21,9 @@ class EchoLLMProvider:
 
     def stream_reply(self, context: CompanionContext, pack: ContextPack) -> Iterator[str]:
         yield self.generate_reply(context, pack)
+
+    def stop(self) -> None:
+        return None
 
 
 def _context_hints(pack: ContextPack) -> str:

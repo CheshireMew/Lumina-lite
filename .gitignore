@@ -81,6 +81,8 @@ Thumbs.db
 /docs/MakoCode-master/
 /docs/hermes-agent-main/
 
-# Archives
-/archive/
+# Archives (legacy source replacements remain reviewable; generated archives stay local)
+/archive/*
+!/archive/legacy-source-20260710/
+!/archive/legacy-source-20260710/**
 openspec/

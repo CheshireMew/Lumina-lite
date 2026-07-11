@@ -11,6 +11,6 @@
     "continue": "powershell -ExecutionPolicy Bypass -File scripts/continue_lite_iteration.ps1",
     "status": "powershell -ExecutionPolicy Bypass -File scripts/iteration_status.ps1",
     "test": "python -m pytest tests/test_lumina_lite_runtime.py -q",
-    "lint": "python -m compileall -q lumina_lite"
+    "lint": "powershell -ExecutionPolicy Bypass -File scripts/lint_lite.ps1"
   }
 }

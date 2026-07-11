@@ -318,7 +318,7 @@ lumina_lite/
     tray.py
     widgets/
       avatar_frame_view.py
-      llm_config_dialog.py
+      ai_connections_dialog.py
       memory_dialog.py
       settings_dialog.py
 
@@ -350,7 +350,7 @@ lumina_lite/
     registry.py
     types.py
     llm/
-      pollinations.py
+      openai_compatible.py
       echo.py
     tts/
       edge.py
@@ -989,43 +989,43 @@ data/characters/default/
 
 ```text
 data/memory/
-  profile.md
-  relationship.md
-  preferences.md
-  instructions.md
-  episodes/
-    2026-07.md
-  raw_turns/
-    2026-07-02.md
+  items/<category>/
+    <memory_id>.md
+  history/
+    2026-07-02.jsonl
   index/
     memory_index.json
+  archive/
 ```
 
 ### 9.2 文件职责
 
 ```text
-profile.md
+items/profile/
   用户稳定画像。
   例如名字、身份、长期目标、明确事实。
 
-relationship.md
+items/relationship/
   用户和 Lumina 的关系状态。
   例如称呼、相处方式、长期约定。
 
-preferences.md
+items/preference/
   用户偏好。
   例如回答风格、语言、禁忌、工具偏好。
 
-instructions.md
+items/instruction/
   用户明确要求长期遵守的规则。
 
-episodes/
+items/episode/
   已提炼的重要事件。
-  按月份或主题分文件。
+  每条记忆一个原子 Markdown 文件。
 
-raw_turns/
+items/task/
+  Agent 任务结果和阶段任务摘要。
+
+history/
   原始对话流水。
-  只追加，不直接代表长期记忆。
+  按日期追加 JSONL，不直接代表长期记忆。
 
 index/
   可删除重建的轻量检索缓存。
@@ -1036,32 +1036,15 @@ index/
 长期记忆条目使用稳定格式：
 
 ```markdown
-## 2026-07-02 14:30 | preference | confidence: 0.90
-
-- id: mem_20260702_143000_001
-- source: raw_turns/2026-07-02.md#turn_143000
-- status: active
-- tags: [writing, style]
+<!-- lumina-memory: {"id":"mem_20260702_143000_001","category":"preference","status":"active","source":"turn_20260702_143000","confidence":0.9,"episode_type":"","created_at":"2026-07-02T14:30:00+08:00"} -->
 
 用户希望默认用中文解释项目计划，除非明确要求英文。
 ```
 
 原始对话流水格式：
 
-```markdown
-## turn_20260702_143000
-
-- time: 2026-07-02T14:30:00+08:00
-- user_id: default_user
-- character_id: default
-
-### User
-
-我想继续砍这个项目。
-
-### Assistant
-
-可以。先把目标边界收窄。
+```json
+{"id":"turn_20260702_143000","time":"2026-07-02T14:30:00+08:00","user_id":"default_user","character_id":"default","session_id":"session_x","user_message":"我想继续砍这个项目。","assistant_message":"可以。先把目标边界收窄。"}
 ```
 
 ### 9.4 读取规则
@@ -1074,7 +1057,7 @@ index/
 
 1. MemoryService 读取 profile、relationship、preferences、instructions。
 2. 根据用户输入和当前任务检索 episodes。
-3. 读取最近 raw_turns 中的短期上下文。
+3. 读取最近 `history/*.jsonl` 中的短期上下文。
 4. 读取相关任务记录和明确工具结果。
 5. 合成 `MemoryContextPack`。
 6. TurnService 只消费 `MemoryContextPack`，不直接读文件。
@@ -1088,9 +1071,9 @@ index/
 
 失败处理：
 
-- profile 缺失：创建空文件。
-- 某个 episodes 文件格式坏：跳过该文件并记录错误。
-- index 损坏：删除并重建。
+- 没有稳定记忆：返回空分区，不创建占位文件。
+- 单条记忆文件格式坏：跳过该条，不能影响其它记忆。
+- index 损坏：从 `items/**/*.md` 原子重建。
 - Markdown 写入失败：当前回复可继续，但 UI 显示记忆写入失败。
 
 ### 9.5 写入规则
@@ -1101,7 +1084,7 @@ index/
 
 执行顺序：
 
-1. 先追加 raw_turns。
+1. 先追加 `history/*.jsonl`。
 2. 再把本轮加入待提炼队列。
 3. consolidation 判断是否值得沉淀。
 4. 值得沉淀时写入 profile、preferences、relationship 或 episodes。
@@ -1116,8 +1099,8 @@ index/
 
 失败处理：
 
-- raw_turns 写入失败：提示用户，因为这代表真实记录丢失。
-- 长期提炼失败：保留 raw_turns，稍后重试。
+- history/*.jsonl 写入失败：提示用户，因为这代表真实记录丢失。
+- 长期提炼失败：保留 history/*.jsonl，稍后重试。
 - 同一事实冲突：创建新条目并标记 supersedes，不直接覆盖旧条目。
 
 ## 10. 配置系统
@@ -1140,17 +1123,17 @@ background_image = ""
 character_id = "yexi"
 user_id = "default_user"
 user_name = "User"
-system_prompt = """你是夜希，一个本地优先、长期陪伴用户的 AI 虚拟伴侣。你有记忆，也有温度；默认用自然、简洁、直接但温柔的中文回应。普通聊天时不要把用户当成工单，不要声称已经执行本地操作；只有用户明确开启 Agent 模式并授权工作区后，才汇报实际执行结果。"""
+system_prompt = """你是当前启用的角色，一个本地优先、长期陪伴用户的 AI 虚拟伴侣。你有记忆，也有温度；默认用自然、简洁、直接但温柔的中文回应。普通聊天时不要把用户当成工单，不要声称已经执行本地操作；只有用户明确开启 Agent 模式并授权工作区后，才汇报实际执行结果。"""
 
 [agent]
 mode = "chat"
-workspace_root = "./data/agent-workspace"
-allow_shell = false
+engine = "local_tools"
+permission_mode = "plan"
+workspace_root = "agent-workspace"
 command_timeout_seconds = 120
 
 [memory]
-store = "markdown"
-path = "./data/memory"
+path = "memory"
 recent_turn_limit = 20
 overflow_strategy = "slide"
 
@@ -1163,25 +1146,22 @@ speech_start_threshold = 0.8
 speech_end_threshold = 0.15
 min_speech_frames = 15
 
+[ai]
+chat_connection_id = "builtin:pollinations"
+agent_connection_id = ""
+
 [providers]
-llm = "pollinations"
-llm_mode = "free_tier"
-llm_platform = "pollinations"
-llm_model = "openai-fast"
-llm_base_url = "https://gen.pollinations.ai/v1"
-llm_api_key = ""
-llm_thinking_enabled = false
 tts = "edge"
 tts_voice = "zh-CN-XiaoxiaoNeural"
 tts_rate = "+0%"
 tts_pitch = "+0Hz"
 stt = "sensevoice"
 stt_device = "auto"
-stt_model_dir = "./data/models/sense-voice"
+stt_model_dir = "models/sense-voice"
 
-[packaging]
-portable_mode = true
 ```
+
+路径解析只有一套规则：相对 `app.data_dir` 以应用根目录为基准；相对的 `agent.workspace_root`、`memory.path` 和 `providers.stt_model_dir` 以解析后的 `data_dir` 为基准。绝对路径才表示显式覆盖，不能再让这些目录随进程当前工作目录变化。
 
 配置规则：
 
@@ -1193,9 +1173,9 @@ portable_mode = true
 
 1. 读取默认配置。
 2. 读取用户配置。
-3. 环境变量只覆盖密钥和路径。
-4. 校验路径和 provider。
-5. 生成不可变 RuntimeConfig。
+3. 拒绝未知字段、错误类型和非法枚举值。
+4. 只在 provider 创建时读取密钥环境变量，绝不把环境密钥回写配置文件。
+5. 生成不可变 `AppConfig`，所有界面通过同一个 `ConfigService` patch 更新。
 
 通过标准：
 
@@ -1205,8 +1185,9 @@ portable_mode = true
 - 默认 `agent.mode` 是 `chat`，不会自动执行本地操作。
 - `agent.mode = "agent"` 时，`CompanionRuntime` 必须先让 LLM 输出结构化决策：直接回复走同一轮对话，操作任务进入 `AgentTaskService`。
 - `agent.workspace_root` 是 Agent 授权文件夹；Agent 模式下所有修改都必须限制在这里。
-- 文件类工具必须统一解析授权文件夹边界；命令执行必须固定工作目录，并拒绝参数中明显指向授权文件夹外的绝对路径或 `..` 路径。
-- 设置页保存 Agent 模式、授权文件夹和 shell 开关后，必须立即更新当前 `CompanionRuntime` 的 Agent 工具边界。
+- 面向用户的 `local_tools` runtime 只注册授权文件夹内的文件工具，不注册 `run_command`；项目迭代检查固定使用另一套内部 runtime 执行预定义命令，二者不能由配置互相切换。
+- `agent.permission_mode` 只允许 `plan` 和 `accept_edits`，不保留第三种模式或绕过审批/沙箱的分支。
+- 设置页保存 Agent 模式、引擎、权限和授权文件夹后，必须立即更新当前 `CompanionRuntime` 的 Agent 工具边界。
 - Pollinations 默认走免 key 匿名接口；配置 key 后才切到带 Authorization 的兼容接口。
 
 失败处理：
@@ -1400,7 +1381,7 @@ config 中 memory.postgres
 
 触发条件：
 
-- MarkdownMemoryStore 已覆盖 raw_turns、长期记忆、检索上下文。
+- MarkdownMemoryStore 已覆盖 history/*.jsonl、长期记忆、检索上下文。
 
 执行顺序：
 
@@ -1573,7 +1554,7 @@ Live2D 配置项
 
 - 新建 MarkdownMemoryStore。
 - 新建 MemoryService。
-- 实现 raw_turns 追加。
+- 实现 history/*.jsonl 追加。
 - 实现 profile/preferences/relationship 读取。
 - 实现 episodes 简单关键词检索。
 - 实现 index 可删除重建。
@@ -1581,8 +1562,8 @@ Live2D 配置项
 验收：
 
 - 无数据库时可启动。
-- 对话结束会写 raw_turns。
-- 手写 preferences.md 后，下一轮 prompt 能读到。
+- 对话结束会写 history/*.jsonl。
+- 手写 items/preference/ 后，下一轮 prompt 能读到。
 - 删除 index 后能重建。
 
 删除：
@@ -1753,7 +1734,7 @@ Live2D 配置项
 - 打开聊天窗口。
 - 发送文本。
 - 收到回复。
-- 写入 raw_turns。
+- 写入 history/*.jsonl。
 - 打开或隐藏角色窗口。
 - 退出应用无残留进程。
 

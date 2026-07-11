@@ -23,10 +23,10 @@ ControlWindow / AvatarWindow / tray / voice
 - Agent 模式真源：`AppConfig.agent.mode`。
 - 授权文件夹真源：`AppConfig.agent.workspace_root`。
 - Agent 执行引擎真源：`AppConfig.agent.engine`。
-- 第三方 CLI 命令真源：`AppConfig.agent.cli_command`，只在用户明确配置时覆盖默认命令。
-- 第三方 CLI 内置默认命令真源：`default_agent_cli_command(engine)`。
-- 普通聊天 API 真源：`AppConfig.providers.llm_*`，只服务伴侣聊天和 Agent planner。
-- 任务 Agent API 真源：`AppConfig.agent.cli_*`，只注入第三方 CLI backend。
+- 第三方 CLI 可执行文件真源：`AppConfig.agent.cli_executable`；只允许覆盖经引擎校验的可执行文件路径。
+- 第三方 CLI 参数真源：`CLAUDE_CLI_ARGV_POLICY`、`CODEX_CLI_ARGV_POLICY` 与类型化 `AgentCliConfig`；配置文件不接受任意 argv。
+- AI 连接真源：`AppConfig.ai.profiles`；内置模板只提供创建默认值，不保存用户数据。
+- 用途绑定真源：`AppConfig.ai.chat_connection_id` 与 `AppConfig.ai.agent_connection_id`。
 
 禁止新增第二套聊天入口、第二套任务入口、第二套 Agent 状态文件或 UI 直连 CLI 的快捷路径。
 
@@ -36,7 +36,7 @@ ControlWindow / AvatarWindow / tray / voice
 
 1. `claude_code`：通过 Claude Code CLI 执行 Agent turn。
 2. `codex_cli`：通过 Codex CLI 执行 Agent turn。
-3. `local_tools`：Lumina 内置本地工具 backend，只作为当前项目自动化和测试可控 backend。它不是新的自研 CLI，也不能扩展成另一套用户面对的 CLI 产品。
+3. `local_tools`：Lumina 内置本地文件工具 backend。普通 Agent turn 只提供授权文件夹内的读写、列目录、移动和删除，不注册 shell 工具；项目自动化另用内部固定 runtime 执行预定义检查。它不是新的自研 CLI，也不能扩展成另一套用户面对的 CLI 产品。
 
 未来如果恢复自研 CLI，必须作为新的 backend 接入 `AgentRuntimeService`，不能绕回 `CompanionRuntime` 或 UI。
 
@@ -60,7 +60,7 @@ Agent backend 必须接收同一种 request，输出同一种 result：
 
 Planner 解析也按 backend 边界分流：`local_tools` 仍必须输出结构化 `actions`，否则不执行；`claude_code` / `codex_cli` 可以只输出 `goal`，`actions` 省略时视为空列表，并把原始 `user_message` 交给 CLI 自行规划。这个分流只能发生在 `CompanionRuntime` 到 `AgentRuntimeService` 的边界，不能让 UI 或 provider 自己判断。
 
-项目迭代检查是内部确定性检查，不是用户选择的交互式 Agent backend。`CompanionRuntime.run_project_iteration_checks()` 仍是唯一入口，但它必须固定使用内部 `local_tools` runtime 执行 `IterationCheck.action`，不受 `AppConfig.agent.engine = "claude_code"` 或 `"codex_cli"` 影响。用户选择第三方 CLI 只影响普通 Agent turn；不能让项目检查退化成给第三方 CLI 的提示文本。
+项目迭代检查是内部确定性检查，不是用户选择的交互式 Agent backend。`CompanionRuntime.run_project_iteration_checks()` 仍是唯一入口，但它必须固定使用内部 `local_tools` runtime 执行 `IterationCheck.action`，不受 `AppConfig.agent.engine = "claude_code"` 或 `"codex_cli"` 影响。只有这个内部 runtime 固定注册 `run_command`；普通用户 runtime 始终关闭 shell 能力，而且配置模型不再包含 shell 开关。用户选择第三方 CLI 只影响普通 Agent turn；不能让项目检查退化成给第三方 CLI 的提示文本。
 
 ## Event Contract
 
@@ -118,58 +118,82 @@ Agent 失败后的用户回复和 Markdown 任务记忆必须共用同一套失�
 配置示例：
 
 ```toml
+[app]
+data_dir = "./data"
+
 [agent]
 mode = "chat"
 engine = "claude_code"
-permission_mode = "default"
-workspace_root = "./data/agent-workspace"
-allow_shell = false
+permission_mode = "plan"
+workspace_root = "agent-workspace"
 command_timeout_seconds = 120.0
-cli_command = ""
-cli_platform = "custom"
-cli_base_url = ""
-cli_api_key = ""
-cli_model = ""
-cli_heavy_model = ""
-cli_balanced_model = ""
-cli_light_model = ""
-cli_subagent_model = ""
-cli_effort_level = ""
+cli_executable = ""
+
+[memory]
+path = "memory"
+
+[providers]
+stt_model_dir = "models/sense-voice"
+
+[ai]
+chat_connection_id = "builtin:pollinations"
+agent_connection_id = "my-agent"
+
+[[ai.profiles]]
+profile_id = "my-agent"
+name = "My Agent"
+template_id = "custom"
+api_key = ""
+chat_endpoint = ""
+chat_model = ""
+claude_base_url = "https://agent.example/anthropic"
+claude_model = "agent-main"
+claude_heavy_model = "agent-heavy"
+claude_balanced_model = "agent-balanced"
+claude_light_model = "agent-light"
+claude_subagent_model = "agent-sub"
+claude_effort_level = "high"
+codex_base_url = "https://agent.example/v1"
+codex_model = "agent-main"
 ```
 
 `mode = "chat"` 是默认值；在这个模式下不会执行任何本地操作。用户明确切到 `agent` 后，才允许进入 `AgentRuntimeService`。
 
-`cli_command` 为空时，backend 使用内置默认命令。若用户填写，必须用 shell-like 字符串表达完整命令，例如：
+相对 `app.data_dir` 以应用根目录解析，不能依赖进程当前工作目录；相对的 `agent.workspace_root`、`memory.path` 和 `providers.stt_model_dir` 则统一以解析后的 `data_dir` 为基准。上述配置因此分别落到 `./data/agent-workspace`、`./data/memory` 和 `./data/models/sense-voice`。绝对路径保持为显式覆盖。
+
+`permission_mode` 只有 `plan` 与 `accept_edits` 两个合法持久化值。未知值必须判为无效，不能恢复第三种模式或绕过分支。Codex 的 `accept_edits` 固定映射到 `workspace-write`；Claude Code 在缺少可证明的进程级目录沙箱时强制降为只读 `plan`。自定义 `cli_executable` 的 basename 必须与所选 Claude/Codex 引擎匹配。配置模型不再承载 argv，所以 `--cd`、`--add-dir`、任意 `-c`、外部 settings/MCP/plugin、任意输出路径和权限跳过参数都没有进入 backend 的持久化通道。
+
+`cli_executable` 留空时使用 PATH 中的 `claude` 或 `codex`；需要指定安装位置时只填写可执行文件路径，例如：
 
 ```toml
-cli_command = "claude --output-format stream-json --input-format stream-json --print"
+cli_executable = "D:/Tools/Claude/claude.exe"
 ```
 
-设置页保存 Agent 字段时必须按 key presence 更新 runtime，不能用 truthy fallback。`cli_command = ""` 是有效配置，表示清空自定义命令并回到 `default_agent_cli_command(engine)`；保存后必须立即影响当前 `CompanionRuntime`，不能等重启。
+设置页保存 Agent 字段时通过统一配置 patch 更新 runtime。`cli_executable = ""` 表示回到引擎默认可执行文件；保存后立即影响当前 `CompanionRuntime`。Claude 固定使用安全模式、无会话持久化、只读工具白名单和 plan 权限。Codex 固定使用授权 workspace 作为 cwd，并注入 `--ignore-user-config`、`--ephemeral`、沙箱与审批策略；`--ask-for-approval` 位于 `exec` 子命令之前，符合 CLI 的实际参数层级。
 
-`[providers]` 是普通聊天 API，`[agent].cli_*` 是任务执行 API。二者必须分开保存、分开热更新、分开注入：普通聊天模型可以便宜、轻量、温柔；任务 Agent 模型可以更强、更贵、更偏代码，不允许把聊天 API 隐式复用为 CLI API。但平台预设不能分裂成两套目录：`providers.llm_platform` 和 `agent.cli_platform` 都必须从 `lumina_lite.config.llm_presets` 读取同一套一键预设，用户只是在聊天配置和任务配置里分别选择预设。
+连接管理只有一套真源：`AiConnectionTemplate` 是只读内置模板，`AiConnectionProfile` 是用户保存的可编辑连接，两个用途绑定只引用 profile ID。同一连接内部必须分别声明 `chat_endpoint`、`claude_base_url` 和 `codex_base_url`，不能再用单个 base URL 猜测协议。聊天和 Agent 可以绑定同一个 profile，也可以使用不同 profile。
 
-设置页必须提供连接测试。测试只验证当前输入的 base URL、API key 和 model 能否完成一次 OpenAI-compatible chat completion；对 Anthropic-compatible `/anthropic` 地址，测试端点按 MakoCode 的思路剥离 `/anthropic` 后转到 `/v1/chat/completions`，避免把 Claude Code 的代理地址误判为不可测。
+神经链接负责模板复制、用户连接的新建/修改/另存为/删除和用途绑定。聊天连接测试必须直接请求 profile 保存的完整 `chat_endpoint`，禁止再根据 Claude/Codex 地址推导聊天地址。Agent 设置页只管理执行引擎、权限、命令和授权文件夹，不保存连接字段。
 
-Claude Code backend 必须把任务 API 转成 Claude Code 能识别的环境和参数：
+Claude Code backend 必须把 `AiConnectionProfile` 解析出的 `AgentCliConfig` 转成 Claude Code 能识别的环境和参数：
 
-- `cli_base_url` -> `ANTHROPIC_BASE_URL`
-- `cli_api_key` -> `ANTHROPIC_AUTH_TOKEN` 和 `ANTHROPIC_API_KEY`
-- `cli_model` -> `ANTHROPIC_MODEL` 和 `--model`
-- `cli_heavy_model` -> `ANTHROPIC_DEFAULT_OPUS_MODEL`
-- `cli_balanced_model` -> `ANTHROPIC_DEFAULT_SONNET_MODEL`
-- `cli_light_model` -> `ANTHROPIC_DEFAULT_HAIKU_MODEL`
-- `cli_subagent_model` -> `CLAUDE_CODE_SUBAGENT_MODEL`
-- `cli_effort_level` -> `CLAUDE_CODE_EFFORT_LEVEL` 和 `--effort`
+- `base_url` -> `ANTHROPIC_BASE_URL`
+- `api_key` -> `ANTHROPIC_AUTH_TOKEN` 和 `ANTHROPIC_API_KEY`
+- `model` -> `ANTHROPIC_MODEL` 和 `--model`
+- `heavy_model` -> `ANTHROPIC_DEFAULT_OPUS_MODEL`
+- `balanced_model` -> `ANTHROPIC_DEFAULT_SONNET_MODEL`
+- `light_model` -> `ANTHROPIC_DEFAULT_HAIKU_MODEL`
+- `subagent_model` -> `CLAUDE_CODE_SUBAGENT_MODEL`
+- `effort_level` -> `CLAUDE_CODE_EFFORT_LEVEL` 和 `--effort`
 - `permission_mode` -> `--permission-mode` 和必要的 `--allowedTools`
 
-同时必须把这些 env 打进 `--settings {"env": ...}`，避免用户全局 `~/.claude/settings.json` 覆盖 Lumina 产品壳内的任务 API 配置。
+同时必须把这些 env 打进 `--settings {"env": ...}`，避免用户全局 `~/.claude/settings.json` 覆盖 Lumina 产品壳内的连接配置。
 
-Codex CLI backend 使用 `cli_model -> --model`，`cli_api_key -> OPENAI_API_KEY`，`cli_base_url -> OPENAI_BASE_URL`，通过 `-c model_provider/model_providers.*` 覆盖本次执行的 provider，并把 `permission_mode` 转成 `--sandbox` 和 `--ask-for-approval`。Codex 的桥接只能在 `CodexCliBackend` 内维护，不允许把 Codex config schema 泄漏到 UI。
+Codex CLI backend 使用解析后的 `model -> --model`、`api_key -> OPENAI_API_KEY`、`base_url -> OPENAI_BASE_URL`，通过 `-c model_provider/model_providers.*` 覆盖本次执行的 provider，并把 `permission_mode` 转成 `--sandbox` 和 `--ask-for-approval`。Codex 的桥接只能在 `CodexCliBackend` 内维护，不允许把 Codex config schema 泄漏到 UI。
 
 每次第三方 CLI 执行都必须带上 Lumina 上下文：系统提示、Markdown 记忆、最近对话、用户偏好、关系状态、指令和 capability boundary。这个上下文由 `CompanionRuntime` 在交给 `AgentExecutionRequest` 前统一构造，backend 只负责注入到 prompt，不允许自己去读记忆或 UI 状态。
 
-聊天输入里的控制命令属于 runtime 控制面，不是第二套入口：`/chat`、`/agent`、`/permission default|plan|edit|auto`、`/help` 必须走同一个 turn 记录和直接回复流程；`/read`、`/write`、`/list`、`/delete`、`/move`、`/run` 仍然转成 `AgentOperationRequest`。桌面附件按钮只负责把文件复制到授权文件夹 `uploads/` 并把相对路径写入输入框，不能让 UI 直接调用 backend。
+聊天输入里的控制命令属于 runtime 控制面，不是第二套入口：`/chat`、`/agent`、`/permission plan|edit`、`/help` 必须走同一个 turn 记录和直接回复流程；`/read`、`/write`、`/list`、`/delete`、`/move` 仍然转成 `AgentOperationRequest`。面向用户的控制面不提供命令执行快捷入口，也不能用文本命令重新打开 shell。桌面附件按钮只负责把文件复制到授权文件夹 `uploads/` 并把相对路径写入输入框，不能让 UI 直接调用 backend。
 
 ## Capability Status
 
@@ -184,7 +208,7 @@ Agent CLI 可用性也必须从 `CompanionRuntime.capability_snapshot()` 暴露�
 - `executable`
 - `resolved_path`
 
-`local_tools` 永远报告为内部可用；第三方 CLI 先解析当前 backend 的命令，再解析 executable。默认命令可以用 `--version` 做轻量探测；用户覆盖的 `cli_command` 只检查 executable 是否能解析，不自动执行整条自定义命令。UI 只负责展示状态和修复方向，不把探测逻辑复制到界面层。
+`local_tools` 永远报告为内部可用；第三方 CLI 解析最终固定命令中的 executable。默认 executable 可以用 `--version` 做轻量探测；用户覆盖的 `cli_executable` 只检查路径是否能解析，不执行 Agent 任务。UI 只负责展示状态和修复方向，不把探测逻辑复制到界面层。
 
 ## Migration Rule
 

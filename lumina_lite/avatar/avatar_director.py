@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from lumina_lite.avatar.sprite_player import SpritePlayer
-from lumina_lite.companion.events import EventBus
+from lumina_lite.companion.events import EventBus, EventType
 
 
 class AvatarDirector:
@@ -9,6 +9,14 @@ class AvatarDirector:
         self._events = event_bus
         self._player = sprite_player or SpritePlayer()
         self.state = "idle"
+
+    @property
+    def display_name(self) -> str:
+        return self._player.display_name
+
+    def set_sprite_player(self, sprite_player: SpritePlayer) -> None:
+        self._player = sprite_player
+        self.state = sprite_player.current_motion
 
     def set_state(
         self,
@@ -32,7 +40,7 @@ class AvatarDirector:
             frame_steps = len(frame_paths) if resolved_loop else len(frame_paths) - 1
             frame_duration_ms = max(16, round(duration_ms / max(1, frame_steps)))
         self._events.publish(
-            "avatar_motion_requested",
+            EventType.AVATAR_MOTION_REQUESTED,
             {
                 "motion": selected,
                 "requested_motion": requested,

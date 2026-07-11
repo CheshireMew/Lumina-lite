@@ -1,3 +1,1 @@
-from lumina_lite.avatar.avatar_director import AvatarDirector
-
-__all__ = ["AvatarDirector"]
+"""Avatar manifests, playback state, and direction services."""

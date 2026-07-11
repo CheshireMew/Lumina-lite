@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from lumina_lite.config.models import AppConfig
+
+
+def application_root() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class AppPaths:
+    application_root: Path
+    config_path: Path | None
+
+    @classmethod
+    def discover(
+        cls,
+        config_path: str | Path = "config/lumina-lite.toml",
+        *,
+        root: str | Path | None = None,
+    ) -> AppPaths:
+        app_root = Path(root).expanduser().resolve() if root is not None else application_root()
+        raw_config = Path(config_path).expanduser()
+        resolved_config = raw_config.resolve() if raw_config.is_absolute() else (app_root / raw_config).resolve()
+        return cls(application_root=app_root, config_path=resolved_config)
+
+    @classmethod
+    def in_memory(cls, *, root: str | Path | None = None) -> AppPaths:
+        app_root = Path(root).expanduser().resolve() if root is not None else application_root()
+        return cls(application_root=app_root, config_path=None)
+
+    def normalize_config(self, config: AppConfig) -> AppConfig:
+        data_dir = self._resolve(config.app.data_dir, base=self.application_root)
+        background_image = config.desktop.background_image.strip()
+        return replace(
+            config,
+            app=replace(config.app, data_dir=data_dir),
+            desktop=replace(
+                config.desktop,
+                background_image=(
+                    str(self._resolve(background_image, base=self.application_root)) if background_image else ""
+                ),
+            ),
+            agent=replace(
+                config.agent,
+                workspace_root=self._resolve(config.agent.workspace_root, base=data_dir),
+            ),
+            memory=replace(
+                config.memory,
+                path=self._resolve(config.memory.path, base=data_dir),
+            ),
+            providers=replace(
+                config.providers,
+                stt_model_dir=str(self._resolve(config.providers.stt_model_dir, base=data_dir)),
+            ),
+        )
+
+    def normalize_update(
+        self,
+        config: AppConfig,
+        *,
+        previous: AppConfig,
+        patch: dict[str, object],
+    ) -> AppConfig:
+        normalized = self.normalize_config(config)
+        old_data_dir = previous.app.data_dir
+        new_data_dir = normalized.app.data_dir
+        if old_data_dir == new_data_dir:
+            return normalized
+        agent = normalized.agent
+        memory = normalized.memory
+        providers = normalized.providers
+        if not _field_is_patched(patch, "agent", "workspace_root"):
+            agent = replace(
+                agent,
+                workspace_root=_rebase_derived_path(agent.workspace_root, old_data_dir, new_data_dir),
+            )
+        if not _field_is_patched(patch, "memory", "path"):
+            memory = replace(
+                memory,
+                path=_rebase_derived_path(memory.path, old_data_dir, new_data_dir),
+            )
+        if not _field_is_patched(patch, "providers", "stt_model_dir"):
+            providers = replace(
+                providers,
+                stt_model_dir=str(
+                    _rebase_derived_path(providers.stt_model_dir, old_data_dir, new_data_dir)
+                ),
+            )
+        return replace(normalized, agent=agent, memory=memory, providers=providers)
+
+    @staticmethod
+    def _resolve(value: str | Path, *, base: Path) -> Path:
+        path = Path(value).expanduser()
+        return path.resolve() if path.is_absolute() else (base / path).resolve()
+
+
+def _field_is_patched(patch: dict[str, object], section: str, field: str) -> bool:
+    raw_section = patch.get(section)
+    return isinstance(raw_section, dict) and field in raw_section
+
+
+def _rebase_derived_path(value: str | Path, old_root: Path, new_root: Path) -> Path:
+    path = Path(value)
+    try:
+        relative = path.relative_to(old_root)
+    except ValueError:
+        return path
+    return (new_root / relative).resolve()

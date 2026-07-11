@@ -514,7 +514,6 @@ def _looks_like_agent_request(lower: str) -> bool:
             "/list",
             "/delete",
             "/move",
-            "/run",
         )
     )
 

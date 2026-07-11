@@ -5,18 +5,52 @@ import re
 import shutil
 import subprocess
 import tarfile
+import threading
 import urllib.request
 from pathlib import Path
+from typing import TYPE_CHECKING, Protocol, cast
 
 try:
     import numpy as np
+    _NUMPY_AVAILABLE = True
 except ModuleNotFoundError:  # pragma: no cover - optional runtime dependency.
-    np = None  # type: ignore[assignment]
+    _NUMPY_AVAILABLE = False
 
 try:
     import sherpa_onnx
+    _SHERPA_ONNX_AVAILABLE = True
 except ModuleNotFoundError:  # pragma: no cover - optional runtime dependency.
-    sherpa_onnx = None  # type: ignore[assignment]
+    _SHERPA_ONNX_AVAILABLE = False
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
+
+
+class _SenseVoiceResult(Protocol):
+    text: str
+
+
+class _SenseVoiceStream(Protocol):
+    result: _SenseVoiceResult
+
+    def accept_waveform(self, sample_rate: int, samples: NDArray[np.float32]) -> None:
+        ...
+
+
+class _OfflineRecognizer(Protocol):
+    def create_stream(self) -> _SenseVoiceStream:
+        ...
+
+    def decode_stream(self, stream: _SenseVoiceStream) -> None:
+        ...
+
+
+class _DownloadResponse(Protocol):
+    def read(self, amount: int = -1) -> bytes:
+        ...
+
+    def close(self) -> None:
+        ...
 
 
 MODEL_URL = (
@@ -32,19 +66,22 @@ class SenseVoiceSTTProvider:
     def __init__(self, *, model_dir: str | Path, device: str = "auto") -> None:
         self.model_dir = Path(model_dir)
         self.device = device
-        self.recognizer = None
+        self.recognizer: _OfflineRecognizer | None = None
         self.active_provider = "none"
+        self._stop_event = threading.Event()
+        self._download_lock = threading.Lock()
+        self._download_response: _DownloadResponse | None = None
 
     @property
     def available(self) -> bool:
-        return sherpa_onnx is not None and np is not None
+        return _SHERPA_ONNX_AVAILABLE and _NUMPY_AVAILABLE
 
     @property
     def unavailable_reason(self) -> str:
         missing: list[str] = []
-        if np is None:
+        if not _NUMPY_AVAILABLE:
             missing.append("numpy")
-        if sherpa_onnx is None:
+        if not _SHERPA_ONNX_AVAILABLE:
             missing.append("sherpa-onnx")
         if missing:
             return "缺少 STT 依赖：" + ", ".join(missing)
@@ -55,7 +92,7 @@ class SenseVoiceSTTProvider:
         return self._find_model_file() is not None and (self.model_dir / "tokens.txt").exists()
 
     def transcribe(self, audio_path: str) -> str:
-        if np is None:
+        if not _NUMPY_AVAILABLE:
             raise RuntimeError(self.unavailable_reason)
         try:
             import soundfile as sf
@@ -68,17 +105,34 @@ class SenseVoiceSTTProvider:
             audio = audio[:, 0]
         return self.transcribe_audio(audio)
 
-    def transcribe_audio(self, audio_data) -> str:
+    def transcribe_audio(self, audio_data: object) -> str:
         if not self.available:
             raise RuntimeError(self.unavailable_reason)
+        self._raise_if_stopped()
         self._ensure_initialized()
+        self._raise_if_stopped()
         audio_data = _prepare_audio_for_sensevoice(audio_data)
         if audio_data.size == 0:
             return ""
-        stream = self.recognizer.create_stream()
+        recognizer = self.recognizer
+        if recognizer is None:
+            raise RuntimeError("SenseVoice recognizer initialization failed.")
+        stream = recognizer.create_stream()
         stream.accept_waveform(16000, audio_data)
-        self.recognizer.decode_stream(stream)
+        recognizer.decode_stream(stream)
+        self._raise_if_stopped()
         return _clean_sensevoice_text(stream.result.text.strip())
+
+    def start(self) -> None:
+        self._stop_event.clear()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._download_lock:
+            response = self._download_response
+            self._download_response = None
+        if response is not None:
+            response.close()
 
     def _ensure_initialized(self) -> None:
         if self.recognizer is not None:
@@ -99,14 +153,24 @@ class SenseVoiceSTTProvider:
             else:
                 raise
 
-    def _create_recognizer(self, model_path: Path, tokens_path: Path, provider: str):
-        return sherpa_onnx.OfflineRecognizer.from_sense_voice(
-            model=str(model_path),
-            tokens=str(tokens_path),
-            num_threads=2,
-            use_itn=True,
-            debug=False,
-            provider=provider,
+    def _create_recognizer(
+        self,
+        model_path: Path,
+        tokens_path: Path,
+        provider: str,
+    ) -> _OfflineRecognizer:
+        if not _SHERPA_ONNX_AVAILABLE:
+            raise RuntimeError(self.unavailable_reason)
+        return cast(
+            _OfflineRecognizer,
+            sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=str(model_path),
+                tokens=str(tokens_path),
+                num_threads=2,
+                use_itn=True,
+                debug=False,
+                provider=provider,
+            ),
         )
 
     def _ensure_model_exists(self) -> None:
@@ -114,12 +178,29 @@ class SenseVoiceSTTProvider:
             return
         self.model_dir.mkdir(parents=True, exist_ok=True)
         archive_path = self.model_dir / "model.tar.bz2"
-        urllib.request.urlretrieve(MODEL_URL, archive_path)
+        partial_path = archive_path.with_suffix(archive_path.suffix + ".part")
         try:
+            with urllib.request.urlopen(MODEL_URL, timeout=30) as response:
+                with self._download_lock:
+                    self._download_response = response
+                with partial_path.open("wb") as handle:
+                    while chunk := response.read(1024 * 1024):
+                        self._raise_if_stopped()
+                        handle.write(chunk)
+            partial_path.replace(archive_path)
+            self._raise_if_stopped()
             self._extract_archive(archive_path)
         finally:
+            with self._download_lock:
+                self._download_response = None
+            if partial_path.exists():
+                partial_path.unlink()
             if archive_path.exists():
                 archive_path.unlink()
+
+    def _raise_if_stopped(self) -> None:
+        if self._stop_event.is_set():
+            raise InterruptedError("SenseVoice operation was cancelled.")
 
     def _extract_archive(self, archive_path: Path) -> None:
         with tarfile.open(archive_path, "r:bz2") as archive:
@@ -156,7 +237,7 @@ class SenseVoiceSTTProvider:
         return "cuda" if self._cuda_runtime_available() else "cpu"
 
     def _cuda_runtime_available(self) -> bool:
-        if sherpa_onnx is None:
+        if not _SHERPA_ONNX_AVAILABLE:
             return False
         version = str(getattr(sherpa_onnx, "__version__", ""))
         package_dir = Path(getattr(sherpa_onnx, "__file__", "")).parent
@@ -179,10 +260,10 @@ def _clean_sensevoice_text(text: str) -> str:
     return re.sub(r"<\|?[^|<>]+\|?>", "", text).strip()
 
 
-def _prepare_audio_for_sensevoice(audio_data):
-    if np is None:
+def _prepare_audio_for_sensevoice(audio_data: object) -> NDArray[np.float32]:
+    if not _NUMPY_AVAILABLE:
         raise RuntimeError("numpy is required for SenseVoice audio preprocessing.")
-    audio = np.asarray(audio_data, dtype=np.float32)
+    audio = cast("NDArray[np.float32]", np.asarray(audio_data, dtype=np.float32))
     if audio.ndim > 1:
         audio = audio[:, 0]
     audio = audio.reshape(-1)

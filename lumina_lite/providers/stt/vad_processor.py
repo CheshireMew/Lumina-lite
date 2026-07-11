@@ -2,22 +2,33 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol, cast
 
 try:
     import numpy as np
+    _NUMPY_AVAILABLE = True
 except ModuleNotFoundError:  # pragma: no cover - optional runtime dependency.
-    np = None  # type: ignore[assignment]
+    _NUMPY_AVAILABLE = False
 
 try:
     import webrtcvad
+    _WEBRTCVAD_AVAILABLE = True
 except ModuleNotFoundError:  # pragma: no cover - optional runtime dependency.
-    webrtcvad = None  # type: ignore[assignment]
+    _WEBRTCVAD_AVAILABLE = False
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
+
+
+class _VoiceActivityDetector(Protocol):
+    def is_speech(self, buffer: bytes, sample_rate: int) -> bool:
+        ...
 
 
 @dataclass(frozen=True)
 class VADResult:
     status: str
-    audio_data: object | None = None
+    audio_data: NDArray[np.float32] | None = None
 
 
 class VADProcessor:
@@ -32,7 +43,7 @@ class VADProcessor:
         min_speech_frames: int = 15,
         window_size: int = 15,
     ) -> None:
-        if np is None:
+        if not _NUMPY_AVAILABLE:
             raise RuntimeError("numpy is required for VAD.")
         self.sample_rate = sample_rate
         self.frame_duration_ms = frame_duration_ms
@@ -42,27 +53,37 @@ class VADProcessor:
         self.speech_end_threshold = self._normalize_end_threshold(speech_end_threshold)
         self.min_speech_frames = max(5, min_speech_frames)
         self.max_speech_frames = int(20 * 1000 / frame_duration_ms)
-        self.vad = webrtcvad.Vad(max(0, min(3, aggressiveness))) if webrtcvad else None
-        self.speech_buffer = deque(maxlen=window_size)
-        self.pre_buffer = deque(maxlen=int(0.5 * 1000 / frame_duration_ms))
-        self.audio_frames: list[object] = []
+        self.vad: _VoiceActivityDetector | None = (
+            cast(_VoiceActivityDetector, webrtcvad.Vad(max(0, min(3, aggressiveness))))
+            if _WEBRTCVAD_AVAILABLE
+            else None
+        )
+        self.speech_buffer: deque[bool] = deque(maxlen=window_size)
+        self.pre_buffer: deque[NDArray[np.float32]] = deque(
+            maxlen=int(0.5 * 1000 / frame_duration_ms)
+        )
+        self.audio_frames: list[NDArray[np.float32]] = []
         self.is_speaking = False
         self.noise_rms = 0.0025
         self.silence_frames = 0
         self.end_silence_frames = max(6, int(360 / frame_duration_ms))
 
-    def process_frame(self, frame) -> VADResult:
-        rms = float(np.sqrt(np.mean(frame**2)))
-        peak = float(np.max(np.abs(frame))) if len(frame) else 0.0
+    def process_frame(self, frame: object) -> VADResult:
+        array = cast(
+            "NDArray[np.float32]",
+            np.asarray(frame, dtype=np.float32).reshape(-1).copy(),
+        )
+        rms = float(np.sqrt(np.mean(array**2)))
+        peak = float(np.max(np.abs(array))) if len(array) else 0.0
         if self.vad is None:
-            is_speech = self._looks_like_voice(frame, rms, peak)
+            is_speech = self._looks_like_voice(array, rms, peak)
         else:
-            pcm = (frame.clip(-1, 1) * 32767).astype(np.int16).tobytes()
+            pcm = (array.clip(-1, 1) * 32767).astype(np.int16).tobytes()
             try:
                 raw_speech = self.vad.is_speech(pcm, self.sample_rate)
             except Exception:
                 raw_speech = False
-            is_speech = raw_speech and self._looks_like_voice(frame, rms, peak)
+            is_speech = raw_speech and self._looks_like_voice(array, rms, peak)
 
         if rms < 0.001:
             is_speech = False
@@ -81,7 +102,7 @@ class VADProcessor:
             self.is_speaking = True
             self.silence_frames = 0
             self.audio_frames.extend(list(self.pre_buffer))
-            self.audio_frames.append(frame)
+            self.audio_frames.append(array)
             return VADResult("speech_start")
 
         if self.is_speaking:
@@ -102,12 +123,12 @@ class VADProcessor:
             return self._finish_speech()
 
         if self.is_speaking:
-            self.audio_frames.append(frame)
+            self.audio_frames.append(array)
             if len(self.audio_frames) >= self.max_speech_frames:
                 return self._finish_speech()
             return VADResult("speech_continue")
 
-        self.pre_buffer.append(frame)
+        self.pre_buffer.append(array)
         return VADResult("silence")
 
     def reset(self) -> None:
@@ -129,7 +150,12 @@ class VADProcessor:
         min_threshold = (1 / self.window_size) + 0.001
         return max(min_threshold, min(1.0, value))
 
-    def _looks_like_voice(self, frame, rms: float, peak: float) -> bool:
+    def _looks_like_voice(
+        self,
+        frame: NDArray[np.float32],
+        rms: float,
+        peak: float,
+    ) -> bool:
         rms_threshold = max(0.0025, min(0.025, self.noise_rms * 2.4 + 0.0015))
         peak_threshold = max(0.008, min(0.08, self.noise_rms * 5.0 + 0.006))
         if rms < rms_threshold or peak < peak_threshold:

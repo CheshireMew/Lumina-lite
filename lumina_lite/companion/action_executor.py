@@ -4,10 +4,11 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-
 
 DEFAULT_OUTPUT_LIMIT = 20_000
 
@@ -40,30 +41,80 @@ class ActionExecutor:
         self._workspace_root = Path(workspace_root).resolve()
         self._allow_shell = allow_shell
         self._default_timeout_seconds = default_timeout_seconds
+        self._process_lock = threading.RLock()
+        self._active_process: subprocess.Popen[str] | None = None
+        self._execution_generation = 0
+        self._prepared_execution_token: int | None = None
 
     @property
     def workspace_root(self) -> Path:
         return self._workspace_root
 
-    def execute(self, action: AgentAction) -> ActionResult:
-        if action.tool == "read_text":
-            return self._read_text(action.arguments)
-        if action.tool == "write_text":
-            return self._write_text(action.arguments)
-        if action.tool == "delete_path":
-            return self._delete_path(action.arguments)
-        if action.tool == "move_path":
-            return self._move_path(action.arguments)
-        if action.tool == "list_dir":
-            return self._list_dir(action.arguments)
-        if action.tool == "run_command":
-            return self._run_command(action.arguments)
-        return ActionResult(
-            tool=action.tool,
-            ok=False,
-            error=f"Unknown agent tool: {action.tool}",
-            error_type="unknown_tool",
-        )
+    def prepare_execution(self) -> int:
+        """Start a fresh execution lifecycle and invalidate any older token."""
+        with self._process_lock:
+            self._execution_generation += 1
+            self._prepared_execution_token = self._execution_generation
+            return self._execution_generation
+
+    def finish_execution(self, execution_token: int) -> None:
+        with self._process_lock:
+            if self._prepared_execution_token == execution_token:
+                self._prepared_execution_token = None
+
+    def is_execution_cancelled(self, execution_token: int) -> bool:
+        with self._process_lock:
+            return execution_token != self._execution_generation
+
+    def execute(
+        self,
+        action: AgentAction,
+        *,
+        execution_token: int | None = None,
+    ) -> ActionResult:
+        owns_lifecycle = execution_token is None
+        token = self.prepare_execution() if owns_lifecycle else execution_token
+        assert token is not None
+        try:
+            if action.tool == "run_command":
+                return self._run_command(action.arguments, execution_token=token)
+
+            # Filesystem actions are short synchronous operations. Holding the lifecycle
+            # lock makes their start linearizable with cancel(): either cancellation wins
+            # and no mutation starts, or the action completes before cancellation returns.
+            with self._process_lock:
+                if token != self._execution_generation:
+                    return _interrupted_action(action.tool)
+                if action.tool == "read_text":
+                    return self._read_text(action.arguments)
+                if action.tool == "write_text":
+                    return self._write_text(action.arguments)
+                if action.tool == "delete_path":
+                    return self._delete_path(action.arguments)
+                if action.tool == "move_path":
+                    return self._move_path(action.arguments)
+                if action.tool == "list_dir":
+                    return self._list_dir(action.arguments)
+                return ActionResult(
+                    tool=action.tool,
+                    ok=False,
+                    error=f"Unknown agent tool: {action.tool}",
+                    error_type="unknown_tool",
+                )
+        finally:
+            if owns_lifecycle:
+                self.finish_execution(token)
+
+    def cancel(self) -> bool:
+        with self._process_lock:
+            had_prepared_execution = self._prepared_execution_token is not None
+            self._execution_generation += 1
+            self._prepared_execution_token = None
+            process = self._active_process
+        if process is None or process.poll() is not None:
+            return had_prepared_execution
+        _terminate_process_tree(process)
+        return True
 
     def _read_text(self, arguments: dict[str, Any]) -> ActionResult:
         output_limit = _parse_output_limit(arguments.get("output_limit", DEFAULT_OUTPUT_LIMIT))
@@ -156,7 +207,12 @@ class ActionExecutor:
         except Exception as exc:
             return _failure("list_dir", exc)
 
-    def _run_command(self, arguments: dict[str, Any]) -> ActionResult:
+    def _run_command(
+        self,
+        arguments: dict[str, Any],
+        *,
+        execution_token: int,
+    ) -> ActionResult:
         if not self._allow_shell:
             return ActionResult(
                 tool="run_command",
@@ -184,34 +240,107 @@ class ActionExecutor:
         environment = _parse_environment(arguments.get("env"))
         if isinstance(environment, str):
             return ActionResult(tool="run_command", ok=False, error=environment, error_type="invalid_arguments")
+        timeout_value = arguments.get("timeout_seconds", self._default_timeout_seconds)
+        try:
+            timeout = float(timeout_value)
+        except (TypeError, ValueError):
+            return ActionResult(
+                tool="run_command",
+                ok=False,
+                error="timeout_seconds must be a positive number",
+                error_type="invalid_arguments",
+            )
+        if timeout <= 0:
+            return ActionResult(
+                tool="run_command",
+                ok=False,
+                error="timeout_seconds must be a positive number",
+                error_type="invalid_arguments",
+            )
+        buffer = _BoundedOutput(output_limit)
+        process: subprocess.Popen[str] | None = None
+        reader: threading.Thread | None = None
         try:
             cwd = self._resolve_workspace_path(str(arguments.get("cwd") or "."))
-            timeout = float(arguments.get("timeout_seconds") or self._default_timeout_seconds)
             env = None
             if environment:
                 env = {**os.environ, **environment}
-            completed = subprocess.run(
-                command,
-                cwd=cwd,
-                env=env,
-                text=True,
-                capture_output=True,
-                timeout=timeout,
-                check=False,
-            )
+            popen_options: dict[str, Any] = {}
+            if os.name == "nt":
+                popen_options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                popen_options["start_new_session"] = True
+            with self._process_lock:
+                if execution_token != self._execution_generation:
+                    return _interrupted_action("run_command")
+                process = subprocess.Popen(
+                    command,
+                    cwd=cwd,
+                    env=env,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    encoding="utf-8",
+                    errors="replace",
+                    **popen_options,
+                )
+                self._active_process = process
+            reader = threading.Thread(target=_read_process_output, args=(process, buffer), daemon=True)
+            reader.start()
+            deadline = time.monotonic() + timeout
+            while process.poll() is None:
+                if self.is_execution_cancelled(execution_token):
+                    _terminate_process_tree(process)
+                    break
+                if time.monotonic() >= deadline:
+                    _terminate_process_tree(process)
+                    if reader is not None:
+                        reader.join(timeout=1)
+                    output = buffer.text()
+                    return ActionResult(
+                        tool="run_command",
+                        ok=False,
+                        output=output,
+                        error=output or f"Command timed out after {timeout:g} seconds.",
+                        error_type="timeout",
+                    )
+                time.sleep(0.05)
+            if reader is not None:
+                reader.join(timeout=1)
         except Exception as exc:
+            if process is not None:
+                _terminate_process_tree(process)
+            if reader is not None:
+                reader.join(timeout=1)
             return _failure("run_command", exc)
-        output = _limit_output(
-            "\n".join(part for part in (completed.stdout.strip(), completed.stderr.strip()) if part),
-            output_limit,
-        )
+        finally:
+            with self._process_lock:
+                if self._active_process is process:
+                    self._active_process = None
+        if process is None:
+            return ActionResult(
+                tool="run_command",
+                ok=False,
+                error="Command process was not created.",
+                error_type="execution_error",
+            )
+        output = buffer.text()
+        if self.is_execution_cancelled(execution_token):
+            return ActionResult(
+                tool="run_command",
+                ok=False,
+                output=output,
+                error=output or "Command was interrupted.",
+                exit_code=process.returncode,
+                error_type="interrupted",
+            )
         return ActionResult(
             tool="run_command",
-            ok=completed.returncode in success_codes,
+            ok=process.returncode in success_codes,
             output=output,
-            exit_code=completed.returncode,
-            error="" if completed.returncode in success_codes else output,
-            error_type="" if completed.returncode in success_codes else _classify_command_failure(command, output),
+            exit_code=process.returncode,
+            error="" if process.returncode in success_codes else output,
+            error_type="" if process.returncode in success_codes else _classify_command_failure(command, output),
         )
 
     def _resolve_workspace_path(self, value: str) -> Path:
@@ -250,6 +379,15 @@ def _parse_success_exit_codes(value: Any) -> set[int] | str:
 
 def _failure(tool: str, exc: Exception) -> ActionResult:
     return ActionResult(tool=tool, ok=False, error=str(exc), error_type=_classify_exception(exc))
+
+
+def _interrupted_action(tool: str) -> ActionResult:
+    return ActionResult(
+        tool=tool,
+        ok=False,
+        error="Action was interrupted.",
+        error_type="interrupted",
+    )
 
 
 def _classify_exception(exc: Exception) -> str:
@@ -393,6 +531,68 @@ def _limit_output(value: str, limit: int) -> str:
         return value
     omitted = len(value) - limit
     return value[:limit].rstrip() + f"\n...[truncated {omitted} chars]"
+
+
+class _BoundedOutput:
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._chunks: list[str] = []
+        self._kept = 0
+        self._omitted = 0
+        self._lock = threading.Lock()
+
+    def append(self, value: str) -> None:
+        if not value:
+            return
+        with self._lock:
+            remaining = max(0, self._limit - self._kept)
+            kept = value[:remaining]
+            if kept:
+                self._chunks.append(kept)
+                self._kept += len(kept)
+            self._omitted += len(value) - len(kept)
+
+    def text(self) -> str:
+        with self._lock:
+            text = "".join(self._chunks).strip()
+            omitted = self._omitted
+        if omitted:
+            return text + f"\n...[truncated {omitted} chars]"
+        return text
+
+
+def _read_process_output(process: subprocess.Popen[str], buffer: _BoundedOutput) -> None:
+    stream = process.stdout
+    if stream is None:
+        return
+    for chunk in iter(lambda: stream.read(4096), ""):
+        buffer.append(chunk)
+
+
+def _terminate_process_tree(process: subprocess.Popen[Any]) -> None:
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        kill_process_group = getattr(os, "killpg", None)
+        if not callable(kill_process_group):
+            process.terminate()
+            return
+        try:
+            kill_process_group(process.pid, 15)
+        except ProcessLookupError:
+            return
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=2)
 
 
 def _contains_parent_path_segment(value: str) -> bool:

@@ -184,7 +184,7 @@ Lumina 的取舍：
   MarkdownMemoryStore
   MemoryService
   MemoryContextPack
-  raw_turns 和长期记忆分层
+  history/*.jsonl 和长期记忆分层
   turn_id source
   关系记忆和偏好记忆
 
@@ -195,7 +195,7 @@ Lumina 的取舍：
   memory tool schema 暴露给普通聊天
 ```
 
-Lumina 的记忆重点不是“召回所有事实”，而是“维持关系连续性”。因此 `relationship.md` 的优先级应高于通用知识检索。
+Lumina 的记忆重点不是“召回所有事实”，而是“维持关系连续性”。因此 `items/relationship/` 的优先级应高于通用知识检索。
 
 ## 5. 工具执行系统
 
@@ -526,7 +526,7 @@ Lumina 的功能不应按“Agent 能力强弱”排序，而应按“是否增�
 验收：
 
 - 用户说出长期偏好后，后续回复会稳定遵守。
-- 用户表达产品方向后，系统写入 relationship，而不是只写 raw_turns。
+- 用户表达产品方向后，系统写入 relationship，而不是只写 history/*.jsonl。
 - UI 能看到记忆更新。
 
 ### 阶段 C：Agent 任务最小闭环
@@ -549,7 +549,7 @@ Lumina 的功能不应按“Agent 能力强弱”排序，而应按“是否增�
 
 目标：
 
-- relationship.md 成为角色陪伴的核心记忆。
+- items/relationship/ 成为角色陪伴的核心记忆。
 - episodes 记录重要阶段。
 - recent_turns 只做短期上下文，不冒充长期记忆。
 

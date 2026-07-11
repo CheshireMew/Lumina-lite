@@ -5,6 +5,9 @@ class NoneTTSProvider:
     provider_id = "none"
     available = False
 
+    def start(self) -> None:
+        return None
+
     def speak(self, text: str, *, style: str = "natural") -> None:
         return None
 

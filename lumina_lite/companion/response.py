@@ -13,7 +13,7 @@ class CompanionResponse:
     memory_update_categories: list[str] = field(default_factory=list)
     memory_update_details: list[dict[str, str]] = field(default_factory=list)
     task_state: str = "chat_completed"
-    assessment: dict[str, str] = field(default_factory=dict)
+    assessment: dict[str, object] = field(default_factory=dict)
 
     def to_event_payload(self) -> dict[str, object]:
         return {
@@ -31,7 +31,7 @@ class CompanionResponse:
         }
 
 
-def _relationship_state(assessment: dict[str, str]) -> dict[str, str]:
+def _relationship_state(assessment: dict[str, object]) -> dict[str, str]:
     return {
         "role": str(assessment.get("relationship_role") or "companion"),
         "stage": str(assessment.get("relationship_stage") or "new"),

@@ -129,24 +129,22 @@ CompanionTurnAssessment
 
 ```text
 memory/
-  profile.md
-  relationship.md
-  preferences.md
-  instructions.md
-  episodes/
-  raw_turns/
+  items/<category>/<memory_id>.md
+  history/YYYY-MM-DD.jsonl
+  index/memory_index.json
+  archive/
 ```
 
 各层职责：
 
 | 层级 | 记录什么 | 不记录什么 |
 | --- | --- | --- |
-| `profile.md` | 用户稳定身份、长期事实、长期目标 | 临时情绪、一次性任务日志 |
-| `relationship.md` | 用户和夜希怎么相处、共同目标、关系约定 | 泛化知识、工具输出 |
-| `preferences.md` | 回复风格、语言、节奏、禁忌、工具偏好 | 未确认的重大关系变更 |
-| `instructions.md` | 用户明确说“以后都要遵守”的规则 | 普通建议和临时要求 |
-| `episodes/` | 共同经历、阶段成果、重要任务摘要 | 大段命令输出、完整聊天流水 |
-| `raw_turns/` | 原始回合流水，便于追溯 | 不直接当长期事实注入 prompt |
+| `items/profile/` | 用户稳定身份、长期事实、长期目标 | 临时情绪、一次性任务日志 |
+| `items/relationship/` | 用户和夜希怎么相处、共同目标、关系约定 | 泛化知识、工具输出 |
+| `items/preference/` | 回复风格、语言、节奏、禁忌、工具偏好 | 未确认的重大关系变更 |
+| `items/instruction/` | 用户明确说“以后都要遵守”的规则 | 普通建议和临时要求 |
+| `items/episode/`、`items/task/` | 共同经历、阶段成果、重要任务摘要 | 大段命令输出、完整聊天流水 |
+| `history/*.jsonl` | 原始回合流水，便于追溯 | 不直接当长期事实注入 prompt |
 
 每条长期记忆必须带元数据：
 
@@ -231,7 +229,7 @@ Prompt 使用三层上下文：
   recent_turns
 ```
 
-`relationship.md` 是完整真源，`relationship_summary` 是可重建缓存，`relationship_card` 是当前关系状态的稳定卡片。prompt 里的关系上下文先放 `relationship_card`，再放压缩后的 `relationship_summary` 作为细节，避免直接把完整 Markdown 和 metadata 塞给模型。摘要要分区：
+`items/relationship/` 是完整真源，`relationship_summary` 是可重建缓存，`relationship_card` 是当前关系状态的稳定卡片。prompt 里的关系上下文先放 `relationship_card`，再放压缩后的 `relationship_summary` 作为细节，避免直接把完整 Markdown 和 metadata 塞给模型。摘要要分区：
 
 ```text
 关系事实
@@ -449,7 +447,7 @@ Lumina 必须拒绝：
 用户：以后我们讨论 Lumina 时，记住它不是通用 Agent，是有记忆、有温度的虚拟伴侣。
 
 期望：
-  relationship.md 写入共同目标。
+  items/relationship/ 写入共同目标。
   后续问“项目方向是什么”时能回答。
   不需要原始聊天还在短期窗口里。
 ```
@@ -460,8 +458,8 @@ Lumina 必须拒绝：
 用户：以后回答我直接一点，但别像冷冰冰的工具。
 
 期望：
-  preferences.md 记录“直接一点”。
-  relationship.md 记录“不要变成冷冰冰的工具”。
+  items/preference/ 记录“直接一点”。
+  items/relationship/ 记录“不要变成冷冰冰的工具”。
   后续回复更直接，但仍保留夜希口吻。
 ```
 

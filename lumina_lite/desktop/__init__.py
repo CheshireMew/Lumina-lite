@@ -1,3 +1,5 @@
-from lumina_lite.desktop.app_shell import DesktopShell
+"""Native desktop package.
 
-__all__ = ["DesktopShell"]
+Import concrete windows from their owning modules so widget-level imports do
+not initialize the full application shell.
+"""

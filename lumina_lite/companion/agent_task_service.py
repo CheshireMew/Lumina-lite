@@ -3,11 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from uuid import uuid4
 
-from lumina_lite.companion.action_executor import ActionResult, AgentAction, ActionExecutor
-from lumina_lite.companion.events import EventBus
+from lumina_lite.companion.action_executor import ActionExecutor, ActionResult, AgentAction
+from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.tool_registry import ToolRegistry
 from lumina_lite.memory.memory_service import MemoryService
-
 
 TASK_DETAIL_LIMIT = 400
 
@@ -20,6 +19,25 @@ class AgentTaskResult:
     @property
     def ok(self) -> bool:
         return bool(self.results) and all(result.ok for result in self.results)
+
+    @property
+    def interrupted(self) -> bool:
+        return any(result.error_type == "interrupted" for result in self.results)
+
+
+def interrupted_task_result(goal: str, *, tool: str = "agent_task", summary: str = "") -> AgentTaskResult:
+    return AgentTaskResult(
+        goal=goal,
+        results=[
+            ActionResult(
+                tool=tool,
+                ok=False,
+                error="Agent task was interrupted.",
+                error_type="interrupted",
+                summary=summary,
+            )
+        ],
+    )
 
 
 class AgentTaskService:
@@ -36,13 +54,24 @@ class AgentTaskService:
         self._tools = tools
         self._executor = executor
 
-    def run_actions(self, *, goal: str, actions: list[AgentAction]) -> AgentTaskResult:
+    def run_actions(
+        self,
+        *,
+        goal: str,
+        actions: list[AgentAction],
+        execution_token: int,
+    ) -> AgentTaskResult:
+        if self._executor.is_execution_cancelled(execution_token):
+            return interrupted_task_result(goal)
         task_id = f"task_{uuid4().hex[:12]}"
         self._events.publish(
-            "agent_task_started",
+            EventType.AGENT_TASK_STARTED,
             {"task_id": task_id, "goal": goal, "step_count": len(actions), "status": "running"},
         )
-        self._events.publish("agent_task_plan_created", _agent_task_plan_payload(goal, actions, self._tools, task_id))
+        self._events.publish(
+            EventType.AGENT_TASK_PLAN_CREATED,
+            _agent_task_plan_payload(goal, actions, self._tools, task_id),
+        )
         results: list[ActionResult] = []
         if not actions:
             results.append(
@@ -56,6 +85,9 @@ class AgentTaskService:
             )
         for index, action in enumerate(actions, start=1):
             summary = _agent_action_user_summary(action)
+            if self._executor.is_execution_cancelled(execution_token):
+                results.append(interrupted_task_result(goal, tool=action.tool, summary=summary).results[0])
+                break
             try:
                 spec = self._tools.get(action.tool)
             except ValueError as exc:
@@ -68,7 +100,7 @@ class AgentTaskService:
                 )
                 results.append(result)
                 self._events.publish(
-                    "agent_step_finished",
+                    EventType.AGENT_STEP_FINISHED,
                     {
                         "goal": goal,
                         "task_id": task_id,
@@ -82,7 +114,7 @@ class AgentTaskService:
                 )
                 break
             self._events.publish(
-                "agent_step_started",
+                EventType.AGENT_STEP_STARTED,
                 {
                     "goal": goal,
                     "task_id": task_id,
@@ -92,10 +124,13 @@ class AgentTaskService:
                     "summary": summary,
                 },
             )
-            result = replace(self._executor.execute(action), summary=summary)
+            result = replace(
+                self._executor.execute(action, execution_token=execution_token),
+                summary=summary,
+            )
             results.append(result)
             self._events.publish(
-                "agent_step_finished",
+                EventType.AGENT_STEP_FINISHED,
                 {
                     "goal": goal,
                     "task_id": task_id,
@@ -109,19 +144,28 @@ class AgentTaskService:
             )
             if not result.ok:
                 break
+        if self._executor.is_execution_cancelled(execution_token) and not any(
+            result.error_type == "interrupted" for result in results
+        ):
+            results.append(interrupted_task_result(goal).results[0])
         task_result = AgentTaskResult(goal=goal, results=results)
         self._events.publish(
-            "agent_task_finished",
+            EventType.AGENT_TASK_FINISHED,
             {
                 "task_id": task_id,
                 "goal": goal,
                 "ok": task_result.ok,
-                "status": "completed" if task_result.ok else "failed",
+                "status": (
+                    "interrupted"
+                    if task_result.interrupted
+                    else "completed" if task_result.ok else "failed"
+                ),
                 "completed_steps": sum(1 for result in task_result.results if result.ok),
                 "failed_steps": sum(1 for result in task_result.results if not result.ok),
             },
         )
-        self._memory.record_task_result(goal=goal, result=_summarize_task_result(task_result))
+        if not task_result.interrupted:
+            self._memory.record_task_result(goal=goal, result=_summarize_task_result(task_result))
         return task_result
 
 

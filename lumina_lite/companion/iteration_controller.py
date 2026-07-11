@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-
 STABILIZATION_GROUP_ORDER = [
     "deleted_legacy",
     "companion_agent",

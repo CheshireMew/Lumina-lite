@@ -1,0 +1,27 @@
+{
+  "module_files": [
+    "Qt6Core.dll",
+    "Qt6Gui.dll",
+    "Qt6Multimedia.dll",
+    "Qt6Network.dll",
+    "Qt6Widgets.dll",
+    "QtCore.pyd",
+    "QtGui.pyd",
+    "QtMultimedia.pyd",
+    "QtNetwork.pyd",
+    "QtWidgets.pyd"
+  ],
+  "plugin_files": [
+    "imageformats/qjpeg.dll",
+    "imageformats/qwebp.dll",
+    "multimedia/ffmpegmediaplugin.dll",
+    "multimedia/windowsmediaplugin.dll",
+    "networkinformation/qnetworklistmanager.dll",
+    "platforms/qoffscreen.dll",
+    "platforms/qwindows.dll",
+    "styles/qmodernwindowsstyle.dll",
+    "tls/qcertonlybackend.dll",
+    "tls/qopensslbackend.dll",
+    "tls/qschannelbackend.dll"
+  ]
+}

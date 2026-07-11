@@ -4,16 +4,29 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Protocol, cast
 
 from lumina_lite.config.models import AudioSection
 from lumina_lite.providers.stt.vad_processor import VADProcessor
 
 try:
     import sounddevice as sd
+    _SOUNDDEVICE_AVAILABLE = True
 except ModuleNotFoundError:  # pragma: no cover - optional runtime dependency.
-    sd = None  # type: ignore[assignment]
+    _SOUNDDEVICE_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+
+
+class _InputStream(Protocol):
+    def start(self) -> None:
+        ...
+
+    def stop(self) -> None:
+        ...
+
+    def close(self) -> None:
+        ...
 
 
 @dataclass(frozen=True)
@@ -26,7 +39,7 @@ class AudioInputDevice:
 
 
 def list_input_devices() -> list[AudioInputDevice]:
-    if sd is None:
+    if not _SOUNDDEVICE_AVAILABLE:
         return []
     devices: list[AudioInputDevice] = []
     for index, device in enumerate(sd.query_devices()):
@@ -54,7 +67,7 @@ class MicrophoneCapture:
         on_speech_end: Callable[[object], None],
         on_status: Callable[[str], None],
     ) -> None:
-        if sd is None:
+        if not _SOUNDDEVICE_AVAILABLE:
             raise RuntimeError("sounddevice is required for microphone capture.")
         self.config = config
         self.on_speech_start = on_speech_start
@@ -69,7 +82,7 @@ class MicrophoneCapture:
             min_speech_frames=config.min_speech_frames,
         )
         self.frame_size = int(config.sample_rate * config.frame_duration_ms / 1000)
-        self.stream = None
+        self.stream: _InputStream | None = None
         self.device_index = self._resolve_device_index(config.device_name)
         self._suspended = threading.Event()
         self._vad_lock = threading.Lock()
@@ -81,13 +94,16 @@ class MicrophoneCapture:
     def start(self) -> None:
         if self.stream is not None:
             return
-        self.stream = sd.InputStream(
-            device=self.device_index,
-            samplerate=self.config.sample_rate,
-            channels=1,
-            dtype="float32",
-            blocksize=self.frame_size,
-            callback=self._audio_callback,
+        self.stream = cast(
+            _InputStream,
+            sd.InputStream(
+                device=self.device_index,
+                samplerate=self.config.sample_rate,
+                channels=1,
+                dtype="float32",
+                blocksize=self.frame_size,
+                callback=self._audio_callback,
+            ),
         )
         self.stream.start()
         self.on_status("idle")
@@ -112,16 +128,21 @@ class MicrophoneCapture:
         else:
             self._suspended.clear()
 
-    def _audio_callback(self, indata, frames: int, time_info, status) -> None:
+    def _audio_callback(
+        self,
+        indata: object,
+        frames: int,
+        time_info: object,
+        status: object,
+    ) -> None:
         if status:
             logger.debug("Audio input status: %s", status)
         if self._suspended.is_set():
             return
-        audio_frame = indata[:, 0].copy() if getattr(indata, "ndim", 1) > 1 else indata.copy()
         with self._vad_lock:
             if self._suspended.is_set():
                 return
-            result = self.vad.process_frame(audio_frame)
+            result = self.vad.process_frame(indata)
         if result.status == "speech_start":
             self.on_speech_start()
             self.on_status("listening")

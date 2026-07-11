@@ -12,6 +12,11 @@ class SapiTTSProvider:
     def __init__(self) -> None:
         self._process: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+
+    def start(self) -> None:
+        with self._lock:
+            self._stop_event.clear()
 
     def speak(self, text: str, *, style: str = "natural") -> None:
         if not self.available:
@@ -29,6 +34,8 @@ class SapiTTSProvider:
             "$voice.Speak($inputText) | Out-Null"
         )
         with self._lock:
+            if self._stop_event.is_set():
+                return
             self._process = subprocess.Popen(
                 ["powershell", "-NoProfile", "-Command", script],
                 stdin=subprocess.PIPE,
@@ -39,7 +46,7 @@ class SapiTTSProvider:
             process = self._process
         try:
             process.communicate(input=message)
-            if process.returncode:
+            if process.returncode and not self._stop_event.is_set():
                 raise RuntimeError("Windows SAPI TTS failed.")
         finally:
             with self._lock:
@@ -48,6 +55,7 @@ class SapiTTSProvider:
 
     def stop(self) -> None:
         with self._lock:
+            self._stop_event.set()
             process = self._process
         if process is not None and process.poll() is None:
             process.terminate()

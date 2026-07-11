@@ -14,7 +14,7 @@ background_image = ""
 character_id = "yexi"
 user_id = "default_user"
 user_name = "User"
-system_prompt = """你是夜希，一个本地优先、长期陪伴用户的 AI 虚拟伴侣。你有记忆，也有温度；默认用自然、简洁、直接但温柔的中文回应。普通聊天时不要把用户当成工单，不要声称已经执行本地操作；只有用户明确开启 Agent 模式并授权工作区后，才汇报实际执行结果。"""
+system_prompt = """你是当前启用的角色，一个本地优先、长期陪伴用户的 AI 虚拟伴侣。你有记忆，也有温度；默认用自然、简洁、直接但温柔的中文回应。普通聊天时不要把用户当成工单，不要声称已经执行本地操作；只有用户明确开启 Agent 模式并授权工作区后，才汇报实际执行结果。"""
 
 [agent]
 # 默认普通聊天。改成 "agent" 后，才会把明确的本地操作请求交给 Agent 执行。
@@ -22,36 +22,25 @@ mode = "chat"
 # Agent 执行引擎：local_tools / claude_code / codex_cli。
 # 当前项目自动化默认使用 local_tools；需要第三方 CLI 时改成 claude_code 或 codex_cli。
 engine = "local_tools"
-# 第三方 CLI 权限模式：default / plan / accept_edits / bypass。
+# 第三方 CLI 权限模式：plan / accept_edits。默认只读，允许编辑时仍限制在授权工作区。
 # 会桥接到 Claude Code 的 --permission-mode / --allowedTools，
 # 以及 Codex CLI 的 --sandbox / --ask-for-approval。
-permission_mode = "default"
+permission_mode = "plan"
 # Agent 授权文件夹。Agent 只能修改这里面的内容，不能修改文件夹外路径。
-workspace_root = "./data/agent-workspace"
-# 默认不开放 shell；需要跑本地脚本时再显式开启。
-allow_shell = false
+workspace_root = "agent-workspace"
 command_timeout_seconds = 120
-# 可选：覆盖第三方 CLI 命令。为空时使用内置默认命令：
-# claude_code -> claude --output-format stream-json --input-format stream-json --print
-# codex_cli -> codex exec -
-cli_command = ""
-# 任务 API 只用于 Claude Code / Codex CLI，不影响普通聊天的 [providers] 配置。
-# cli_platform 和 providers.llm_platform 使用同一套一键预设目录，但保存为各自配置。
-cli_platform = "custom"
-# Claude Code 会注入 ANTHROPIC_*，并用 --model / --settings 覆盖全局 Claude 配置。
-# Codex CLI 会注入 OPENAI_*，并用 --model / -c model_providers.* 覆盖本次执行配置。
-cli_base_url = ""
-cli_api_key = ""
-cli_model = ""
-cli_heavy_model = ""
-cli_balanced_model = ""
-cli_light_model = ""
-cli_subagent_model = ""
-cli_effort_level = ""
+# 可选：仅覆盖第三方 CLI 可执行文件路径，例如 D:/Tools/codex.cmd。
+# 留空时按 engine 使用 claude 或 codex；所有后续参数由 Lumina 固定管理。
+cli_executable = ""
+
+[ai]
+# 内置模板和用户保存的连接由“神经链接”统一管理。聊天与 Agent 只保存连接引用。
+chat_connection_id = "builtin:pollinations"
+agent_connection_id = ""
+# 用户连接保存为 [[ai.profiles]]；内置模板不会复制进配置文件。
 
 [memory]
-store = "markdown"
-path = "./data/memory"
+path = "memory"
 recent_turn_limit = 20
 overflow_strategy = "slide"
 
@@ -65,16 +54,6 @@ speech_end_threshold = 0.15
 min_speech_frames = 15
 
 [providers]
-# 普通聊天 API，只服务伴侣聊天和意图判断，不直接传给任务 CLI。
-llm = "pollinations"
-llm_mode = "free_tier"
-llm_platform = "pollinations"
-llm_model = "openai-fast"
-llm_base_url = "https://gen.pollinations.ai/v1"
-# 默认走 https://text.pollinations.ai/openai 免 key 接口。
-# 如果要用带 key 的兼容接口，推荐用环境变量 LUMINA_LITE_LLM_API_KEY 注入。
-llm_api_key = ""
-llm_thinking_enabled = false
 # Edge TTS 质量高于 Windows SAPI，但需要网络。
 tts = "edge"
 tts_voice = "zh-CN-XiaoxiaoNeural"
@@ -83,7 +62,4 @@ tts_pitch = "+0Hz"
 # SenseVoice 使用麦克风采集 + VAD，模型下载到项目 data/models 下。
 stt = "sensevoice"
 stt_device = "auto"
-stt_model_dir = "./data/models/sense-voice"
-
-[packaging]
-portable_mode = true
+stt_model_dir = "models/sense-voice"

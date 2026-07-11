@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import os
+
+from lumina_lite.config.ai_connections import resolve_chat_connection
 from lumina_lite.config.models import AppConfig
 from lumina_lite.providers.llm.echo import EchoLLMProvider
-from lumina_lite.providers.llm.pollinations import PollinationsLLMProvider
+from lumina_lite.providers.llm.openai_compatible import OpenAICompatibleLLMProvider
 from lumina_lite.providers.stt.none import NoneSTTProvider
 from lumina_lite.providers.stt.sensevoice import SenseVoiceSTTProvider
 from lumina_lite.providers.tts.edge import EdgeTTSProvider
@@ -15,21 +18,22 @@ class ProviderRegistry:
     def __init__(self, config: AppConfig) -> None:
         self._config = config
         self._provider_errors: dict[str, str] = {}
-        self.llm = self._create_llm(config.providers.llm)
+        self.llm = self._create_llm()
         self.stt = self._create_stt(config.providers.stt)
         self.tts = self._create_tts(config.providers.tts)
 
-    def _create_llm(self, provider_id: str) -> LLMProvider:
-        if provider_id == "echo":
+    def _create_llm(self) -> LLMProvider:
+        connection = resolve_chat_connection(self._config.ai)
+        if connection is not None and connection.template_id == "echo":
             return EchoLLMProvider()
-        if provider_id == "pollinations":
-            providers = self._config.providers
-            return PollinationsLLMProvider(
-                model=providers.llm_model,
-                base_url=providers.llm_base_url,
-                api_key=providers.llm_api_key,
+        if connection is not None:
+            return OpenAICompatibleLLMProvider(
+                connection_id=connection.profile_id,
+                endpoint=connection.chat_endpoint,
+                model=connection.chat_model,
+                api_key=os.environ.get("LUMINA_LITE_LLM_API_KEY") or connection.api_key,
             )
-        self._provider_errors["llm"] = f"Unsupported LLM provider: {provider_id}"
+        self._provider_errors["llm"] = "The selected chat connection is missing or incompatible."
         return EchoLLMProvider()
 
     def _create_stt(self, provider_id: str) -> STTProvider:
@@ -62,8 +66,8 @@ class ProviderRegistry:
     def capability_status(self) -> dict[str, dict[str, object]]:
         return {
             "llm": {
-                "provider": getattr(self.llm, "provider_id", self._config.providers.llm),
-                "configured_provider": self._config.providers.llm,
+                "provider": getattr(self.llm, "provider_id", self._config.ai.chat_connection_id),
+                "configured_provider": self._config.ai.chat_connection_id,
                 "available": "llm" not in self._provider_errors,
                 "reason": self._provider_errors.get("llm", ""),
             },

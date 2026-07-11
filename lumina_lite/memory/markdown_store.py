@@ -1,86 +1,105 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+import os
+import re
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from lumina_lite.companion.context import CompanionContext
+from lumina_lite.memory.indexer import (
+    MarkdownMemoryIndex,
+    MemoryFileStamp,
+    MemoryIndexEntry,
+)
+
+MEMORY_HEADER_PREFIX = "<!-- lumina-memory: "
+MEMORY_HEADER_SUFFIX = " -->"
+MEMORY_ENTRY_SEPARATOR = "\n\n---\n\n"
+MEMORY_CATEGORIES = {"profile", "relationship", "preference", "instruction", "episode", "task"}
+MEMORY_STATUSES = {"active", "pending", "archived"}
+EPISODE_TYPES = {"task_result", "common_experience", "phase_milestone"}
+
+
+@dataclass(frozen=True)
+class MarkdownMemorySnapshot:
+    """Immutable parsed view backed by a fingerprint of the Markdown sources."""
+
+    source_files: tuple[MemoryFileStamp, ...]
+    items: tuple[MemoryIndexEntry, ...]
 
 
 class MarkdownMemoryStore:
+    """Thread-safe Markdown memory store with one atomic file per memory item."""
+
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
-        self.episodes_dir = self.root / "episodes"
+        self.items_dir = self.root / "items"
         self.history_dir = self.root / "history"
         self.index_dir = self.root / "index"
+        self._lock = threading.RLock()
+        self._index = MarkdownMemoryIndex(self.root)
+        self._snapshot: MarkdownMemorySnapshot | None = None
 
     def ensure_initialized(self) -> None:
-        self.episodes_dir.mkdir(parents=True, exist_ok=True)
-        self.history_dir.mkdir(parents=True, exist_ok=True)
-        self.index_dir.mkdir(parents=True, exist_ok=True)
-        for name, heading in {
-            "profile.md": "# Profile\n",
-            "relationship.md": "# Relationship\n",
-            "preferences.md": "# Preferences\n",
-            "instructions.md": "# Instructions\n",
-        }.items():
-            path = self.root / name
-            if not path.exists():
-                path.write_text(heading + "\n", encoding="utf-8")
+        with self._lock:
+            self.items_dir.mkdir(parents=True, exist_ok=True)
+            self.history_dir.mkdir(parents=True, exist_ok=True)
+            self.index_dir.mkdir(parents=True, exist_ok=True)
 
-    def read_stable_sections(self) -> dict[str, str]:
-        sections: dict[str, str] = {}
-        for key, name in (
-            ("profile", "profile.md"),
-            ("relationship", "relationship.md"),
-            ("preferences", "preferences.md"),
-            ("instructions", "instructions.md"),
-        ):
-            sections[key] = _active_memory_text(_strip_stable_heading(name, self.read_text_file(name)))
-        return sections
+    def read_snapshot(self) -> MarkdownMemorySnapshot:
+        """Return one reusable item view, refreshing only when Markdown sources changed."""
 
-    def read_text_file(self, name: str) -> str:
-        path = self.root / name
-        if not path.exists():
-            return ""
-        return path.read_text(encoding="utf-8").strip()
+        with self._lock:
+            return self._read_snapshot_locked()
 
-    def list_memory_items(self, *, include_archived: bool = False) -> list[dict[str, str]]:
-        items: list[dict[str, str]] = []
-        for path in self._memory_files():
-            for block in _memory_blocks(path.read_text(encoding="utf-8")):
-                status = _memory_status(block)
-                if status != "active" and not include_archived:
-                    continue
-                memory_id = _memory_field(block, "- id:")
-                if not memory_id:
-                    continue
-                item = {
-                    "id": memory_id,
-                    "category": _memory_category(block),
-                    "status": status,
-                    "source": _memory_field(block, "- source:"),
-                    "content": _memory_content(block),
-                }
-                episode_type = _memory_episode_type(block)
-                if episode_type:
-                    item["episode_type"] = episode_type
-                items.append(item)
-        return items
+    def read_stable_sections(
+        self,
+        *,
+        snapshot: MarkdownMemorySnapshot | None = None,
+    ) -> dict[str, str]:
+        grouped: dict[str, list[str]] = {
+            "profile": [],
+            "relationship": [],
+            "preferences": [],
+            "instructions": [],
+        }
+        key_for_category = {
+            "profile": "profile",
+            "relationship": "relationship",
+            "preference": "preferences",
+            "instruction": "instructions",
+        }
+        current = snapshot or self.read_snapshot()
+        for item in current.items:
+            if item.status != "active":
+                continue
+            target = key_for_category.get(item.category)
+            if target:
+                grouped[target].append(item.content)
+        return {key: MEMORY_ENTRY_SEPARATOR.join(values) for key, values in grouped.items()}
+
+    def list_memory_items(
+        self,
+        *,
+        include_archived: bool = False,
+        snapshot: MarkdownMemorySnapshot | None = None,
+    ) -> list[dict[str, str]]:
+        items = (snapshot or self.read_snapshot()).items
+        if not include_archived:
+            items = tuple(item for item in items if item.status == "active")
+        return [_public_memory_item(item) for item in items]
 
     def read_recent_turns(self, limit: int, *, since: datetime | None = None) -> str:
         turns = self.list_history_turns(limit, since=since)
-        chunks: list[str] = []
-        for item in turns:
-            time_text = str(item.get("time") or "")
-            user_message = str(item.get("user_message") or "")
-            assistant_message = str(item.get("assistant_message") or "")
-            chunks.append(
-                f"## {time_text}\n\n### User\n\n{user_message}\n\n"
-                f"### Assistant\n\n{assistant_message}"
-            )
-        return "\n\n".join(chunks)
+        return "\n\n".join(
+            f"## {item.get('time', '')}\n\n### User\n\n{item.get('user_message', '')}\n\n"
+            f"### Assistant\n\n{item.get('assistant_message', '')}"
+            for item in turns
+        )
 
     def list_history_turns(
         self,
@@ -90,56 +109,61 @@ class MarkdownMemoryStore:
     ) -> list[dict[str, Any]]:
         if limit <= 0:
             return []
-        turns: list[dict[str, Any]] = []
-        files = sorted(self.history_dir.glob("*.jsonl"), reverse=True)
-        for path in files:
-            if len(turns) >= limit:
-                break
-            day_turns: list[dict[str, Any]] = []
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(item, dict):
-                    if since is not None and not _is_after(item.get("time"), since):
+        with self._lock:
+            turns: list[dict[str, Any]] = []
+            for path in sorted(self.history_dir.glob("*.jsonl"), reverse=True):
+                if len(turns) >= limit:
+                    break
+                day_turns: list[dict[str, Any]] = []
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
                         continue
-                    day_turns.append(item)
-            turns.extend(reversed(day_turns[-(limit - len(turns)) :]))
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(item, dict) and (since is None or _is_after(item.get("time"), since)):
+                        day_turns.append(item)
+                turns.extend(reversed(day_turns[-(limit - len(turns)) :]))
         return list(reversed(turns[:limit]))
 
-    def search_episodes(self, query: str, limit: int = 5) -> str:
-        terms = [term.lower() for term in query.split() if len(term) >= 2]
-        if not terms:
+    def search_episodes(
+        self,
+        query: str,
+        limit: int = 5,
+        *,
+        snapshot: MarkdownMemorySnapshot | None = None,
+    ) -> str:
+        terms = _search_terms(query)
+        if not terms or limit <= 0:
             return ""
+        matches: list[tuple[int, str, str]] = []
+        for item in (snapshot or self.read_snapshot()).items:
+            if item.status != "active":
+                continue
+            if item.category not in {"episode", "task"}:
+                continue
+            searchable = item.content.casefold()
+            score = sum(1 for term in terms if term in searchable)
+            if score:
+                matches.append((score, item.created_at, item.content))
+        matches.sort(key=lambda match: (match[0], match[1]), reverse=True)
+        return MEMORY_ENTRY_SEPARATOR.join(content for _, _, content in matches[:limit])
 
-        matches: list[str] = []
-        for path in sorted(self.episodes_dir.glob("*.md"), reverse=True):
-            text = _active_memory_text(path.read_text(encoding="utf-8"))
-            lower = text.lower()
-            if any(term in lower for term in terms):
-                matches.append(text.strip())
-            if len(matches) >= limit:
-                break
-        return "\n\n".join(matches)
-
-    def read_recent_episodes(self, limit: int = 3) -> str:
+    def read_recent_episodes(
+        self,
+        limit: int = 3,
+        *,
+        snapshot: MarkdownMemorySnapshot | None = None,
+    ) -> str:
         if limit <= 0:
             return ""
-        matches: list[str] = []
-        for path in sorted(self.episodes_dir.glob("*.md"), reverse=True):
-            blocks = [
-                block.strip()
-                for block in _memory_blocks(path.read_text(encoding="utf-8"))
-                if _memory_status(block) == "active"
-            ]
-            for block in reversed(blocks):
-                matches.append(block)
-                if len(matches) >= limit:
-                    return "\n\n".join(matches)
-        return "\n\n".join(matches)
+        episodes = [
+            item.content
+            for item in (snapshot or self.read_snapshot()).items
+            if item.status == "active" and item.category in {"episode", "task"}
+        ]
+        return MEMORY_ENTRY_SEPARATOR.join(episodes[-limit:])
 
     def append_history_turn(
         self,
@@ -161,8 +185,12 @@ class MarkdownMemoryStore:
             "user_message": user_message,
             "assistant_message": assistant_message,
         }
-        with path.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with self._lock:
+            self.history_dir.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
         return turn_id
 
     def append_memory_item(
@@ -176,31 +204,37 @@ class MarkdownMemoryStore:
         episode_type: str = "",
         created_at: datetime,
     ) -> str:
-        safe_category = self._safe_category(category)
-        safe_status = _safe_memory_status(status)
-        safe_episode_type = _safe_episode_type(
-            episode_type
-            or _infer_episode_type(
-                category=safe_category,
-                source=source,
-                content=content,
+        safe_category = _safe_category(category)
+        with self._lock:
+            snapshot = self._read_snapshot_locked()
+            unique_created_at = created_at
+            while True:
+                memory_id = f"mem_{unique_created_at.strftime('%Y%m%d_%H%M%S_%f')}"
+                path = self._item_path(safe_category, memory_id)
+                if not path.exists():
+                    break
+                unique_created_at += timedelta(microseconds=1)
+            metadata: dict[str, object] = {
+                "id": memory_id,
+                "category": safe_category,
+                "status": _safe_memory_status(status),
+                "source": source.strip() or "manual",
+                "confidence": min(1.0, max(0.0, float(confidence))),
+                "episode_type": _safe_episode_type(
+                    episode_type
+                    or _infer_episode_type(category=safe_category, source=source, content=content)
+                ),
+                "created_at": unique_created_at.isoformat(),
+            }
+            self._write_memory_file(path, metadata, content)
+            item = self._read_memory_file(path)
+            if item is None:
+                self._snapshot = None
+                raise OSError(f"Could not read written memory item: {path}")
+            self._update_snapshot_after_write_locked(
+                previous=snapshot,
+                entry=MemoryIndexEntry.from_dict(path=self._relative_item_path(path), item=item),
             )
-        )
-        target = self._category_path(safe_category, created_at)
-        memory_id = f"mem_{created_at.strftime('%Y%m%d_%H%M%S_%f')}"
-        episode_type_line = f"- episode_type: {safe_episode_type}\n" if safe_episode_type else ""
-        entry = (
-            f"\n## {created_at.strftime('%Y-%m-%d %H:%M')} | {safe_category} | "
-            f"confidence: {confidence:.2f}\n\n"
-            f"- id: {memory_id}\n"
-            f"- source: {source}\n"
-            f"- status: {safe_status}\n"
-            f"{episode_type_line}"
-            "\n"
-            f"{content.strip()}\n"
-        )
-        with target.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(entry)
         return memory_id
 
     def archive_memory_item(self, memory_id: str) -> bool:
@@ -210,239 +244,242 @@ class MarkdownMemoryStore:
         return self.update_memory_item_status(memory_id, "active")
 
     def update_memory_item_status(self, memory_id: str, status: str) -> bool:
-        target_id = memory_id.strip()
-        target_status = _safe_memory_status(status)
-        if not target_id:
-            return False
-        for path in self._memory_files():
-            text = path.read_text(encoding="utf-8")
-            updated, changed = _replace_memory_status(text, target_id, target_status)
-            if not changed:
-                continue
-            path.write_text(updated, encoding="utf-8", newline="\n")
-            return True
-        return False
+        return self._update_memory_item(memory_id, status=_safe_memory_status(status))
 
     def update_memory_item_content(self, memory_id: str, content: str) -> bool:
-        target_id = memory_id.strip()
         next_content = content.strip()
-        if not target_id or not next_content:
+        if not next_content:
             return False
+        return self._update_memory_item(memory_id, content=next_content)
+
+    def _update_memory_item(
+        self,
+        memory_id: str,
+        *,
+        status: str | None = None,
+        content: str | None = None,
+    ) -> bool:
+        target_id = memory_id.strip()
+        if not _valid_memory_id(target_id):
+            return False
+        with self._lock:
+            snapshot = self._read_snapshot_locked()
+            matches = [item for item in snapshot.items if item.id == target_id]
+            if len(matches) != 1:
+                return False
+            current = matches[0]
+            path = self.root / current.path
+            metadata: dict[str, object] = {
+                "id": current.id,
+                "category": current.category,
+                "status": current.status,
+                "source": current.source,
+                "confidence": current.confidence,
+                "episode_type": current.episode_type,
+                "created_at": current.created_at,
+            }
+            if status is not None:
+                metadata["status"] = status
+            self._write_memory_file(path, metadata, content if content is not None else current.content)
+            item = self._read_memory_file(path)
+            if item is None:
+                self._snapshot = None
+                return False
+            self._update_snapshot_after_write_locked(
+                previous=snapshot,
+                entry=MemoryIndexEntry.from_dict(path=current.path, item=item),
+            )
+        return True
+
+    def rebuild_index(self) -> int:
+        """Force a source parse and atomically replace the disposable index."""
+
+        with self._lock:
+            source_files = self._memory_file_stamps()
+            snapshot = self._snapshot_from_markdown_locked(source_files)
+            self._index.write(snapshot.source_files, snapshot.items)
+            self._snapshot = snapshot
+            return len(snapshot.items)
+
+    def _item_path(self, category: str, memory_id: str) -> Path:
+        return self.items_dir / category / f"{memory_id}.md"
+
+    def _read_snapshot_locked(self) -> MarkdownMemorySnapshot:
+        source_files = self._memory_file_stamps()
+        if self._snapshot is not None and self._snapshot.source_files == source_files:
+            return self._snapshot
+        indexed_items = self._index.load(source_files)
+        if indexed_items is not None and all(_valid_index_entry(item) for item in indexed_items):
+            snapshot = MarkdownMemorySnapshot(source_files=source_files, items=indexed_items)
+            self._snapshot = snapshot
+            return snapshot
+        snapshot = self._snapshot_from_markdown_locked(source_files)
+        self._snapshot = snapshot
+        self._persist_snapshot_locked(snapshot)
+        return snapshot
+
+    def _snapshot_from_markdown_locked(
+        self,
+        source_files: tuple[MemoryFileStamp, ...],
+    ) -> MarkdownMemorySnapshot:
+        entries: list[MemoryIndexEntry] = []
+        for stamp in source_files:
+            path = self.root / stamp.path
+            item = self._read_memory_file(path)
+            if item is not None:
+                entries.append(MemoryIndexEntry.from_dict(path=stamp.path, item=item))
+        entries.sort(key=lambda item: (item.created_at, item.id))
+        return MarkdownMemorySnapshot(source_files=source_files, items=tuple(entries))
+
+    def _update_snapshot_after_write_locked(
+        self,
+        *,
+        previous: MarkdownMemorySnapshot,
+        entry: MemoryIndexEntry,
+    ) -> None:
+        source_files = self._memory_file_stamps()
+        previous_other = {
+            stamp.path: stamp
+            for stamp in previous.source_files
+            if stamp.path != entry.path
+        }
+        current_other = {
+            stamp.path: stamp
+            for stamp in source_files
+            if stamp.path != entry.path
+        }
+        if previous_other != current_other:
+            snapshot = self._snapshot_from_markdown_locked(source_files)
+        else:
+            items = [item for item in previous.items if item.path != entry.path]
+            items.append(entry)
+            items.sort(key=lambda item: (item.created_at, item.id))
+            snapshot = MarkdownMemorySnapshot(source_files=source_files, items=tuple(items))
+        self._snapshot = snapshot
+        self._persist_snapshot_locked(snapshot)
+
+    def _persist_snapshot_locked(self, snapshot: MarkdownMemorySnapshot) -> None:
+        try:
+            self._index.write(snapshot.source_files, snapshot.items)
+        except OSError:
+            # The Markdown write already succeeded; a disposable cache must not
+            # turn that durable source write into a reported failure.
+            pass
+
+    def _relative_item_path(self, path: Path) -> str:
+        return path.relative_to(self.root).as_posix()
+
+    def _memory_file_stamps(self) -> tuple[MemoryFileStamp, ...]:
+        stamps: list[MemoryFileStamp] = []
         for path in self._memory_files():
-            text = path.read_text(encoding="utf-8")
-            updated, changed = _replace_memory_content(text, target_id, next_content)
-            if not changed:
+            try:
+                stat = path.stat()
+            except OSError:
                 continue
-            path.write_text(updated, encoding="utf-8", newline="\n")
-            return True
-        return False
-
-    def _category_path(self, category: str, created_at: datetime) -> Path:
-        if category == "profile":
-            return self.root / "profile.md"
-        if category == "relationship":
-            return self.root / "relationship.md"
-        if category == "preference":
-            return self.root / "preferences.md"
-        if category == "instruction":
-            return self.root / "instructions.md"
-        return self.episodes_dir / f"{created_at.strftime('%Y-%m')}.md"
-
-    def _safe_category(self, category: str) -> str:
-        value = category.strip().lower()
-        allowed = {"profile", "relationship", "preference", "instruction", "episode", "task"}
-        return value if value in allowed else "episode"
+            stamps.append(
+                MemoryFileStamp(
+                    path=self._relative_item_path(path),
+                    size=stat.st_size,
+                    modified_ns=stat.st_mtime_ns,
+                )
+            )
+        return tuple(stamps)
 
     def _memory_files(self) -> list[Path]:
-        stable = [
-            self.root / "profile.md",
-            self.root / "relationship.md",
-            self.root / "preferences.md",
-            self.root / "instructions.md",
-        ]
-        return [path for path in stable if path.exists()] + sorted(self.episodes_dir.glob("*.md"), reverse=True)
+        if not self.items_dir.exists():
+            return []
+        return sorted(self.items_dir.glob("*/*.md"))
+
+    def _read_memory_file(self, path: Path) -> dict[str, str] | None:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        first_line, separator, content = text.partition("\n")
+        if not separator or not first_line.startswith(MEMORY_HEADER_PREFIX) or not first_line.endswith(MEMORY_HEADER_SUFFIX):
+            return None
+        try:
+            raw = json.loads(first_line[len(MEMORY_HEADER_PREFIX) : -len(MEMORY_HEADER_SUFFIX)])
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        memory_id = str(raw.get("id") or "").strip()
+        category = _safe_category(str(raw.get("category") or ""))
+        if not _valid_memory_id(memory_id) or path.stem != memory_id or path.parent.name != category:
+            return None
+        return {
+            "id": memory_id,
+            "category": category,
+            "status": _safe_memory_status(str(raw.get("status") or "")),
+            "source": str(raw.get("source") or "manual"),
+            "confidence": str(raw.get("confidence") if raw.get("confidence") is not None else 1.0),
+            "episode_type": _safe_episode_type(str(raw.get("episode_type") or "")),
+            "created_at": str(raw.get("created_at") or ""),
+            "content": content.strip(),
+        }
+
+    def _write_memory_file(self, path: Path, metadata: dict[str, object], content: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        header = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
+        payload = f"{MEMORY_HEADER_PREFIX}{header}{MEMORY_HEADER_SUFFIX}\n\n{content.strip()}\n"
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(payload, encoding="utf-8", newline="\n")
+        os.replace(temporary, path)
 
 
-def _strip_stable_heading(name: str, text: str) -> str:
-    heading = {
-        "profile.md": "# Profile",
-        "relationship.md": "# Relationship",
-        "preferences.md": "# Preferences",
-        "instructions.md": "# Instructions",
-    }.get(name)
-    if heading is None:
-        return text.strip()
-    lines = text.strip().splitlines()
-    if lines and lines[0].strip() == heading:
-        return "\n".join(lines[1:]).strip()
-    return text.strip()
+def _search_terms(query: str) -> set[str]:
+    normalized = query.casefold()
+    terms = {token for token in re.findall(r"[a-z0-9_][a-z0-9_.-]+", normalized) if len(token) >= 2}
+    for run in re.findall(r"[\u3400-\u9fff]+", normalized):
+        if len(run) <= 2:
+            terms.add(run)
+        else:
+            terms.add(run)
+            terms.update(run[index : index + 2] for index in range(len(run) - 1))
+    return terms
 
 
-def _active_memory_text(text: str) -> str:
-    blocks = _memory_blocks(text)
-    if not blocks:
-        return text.strip()
-    active_blocks = [block for block in blocks if _memory_status(block) == "active"]
-    return "\n\n".join(block.strip() for block in active_blocks).strip()
+def _public_memory_item(item: MemoryIndexEntry) -> dict[str, str]:
+    result = {
+        "id": item.id,
+        "category": item.category,
+        "status": item.status,
+        "source": item.source,
+        "content": item.content,
+    }
+    if item.episode_type:
+        result["episode_type"] = item.episode_type
+    return result
 
 
-def _replace_memory_status(text: str, memory_id: str, status: str) -> tuple[str, bool]:
-    blocks = _memory_blocks(text)
-    if not blocks:
-        return text, False
-
-    prefix = text[: text.find("## ")] if "## " in text else ""
-    changed = False
-    updated_blocks: list[str] = []
-    for block in blocks:
-        if not _block_has_memory_id(block, memory_id):
-            updated_blocks.append(block.strip())
-            continue
-        lines = block.splitlines()
-        replaced_lines: list[str] = []
-        replaced = False
-        for line in lines:
-            if line.strip().startswith("- status:"):
-                replaced_lines.append(f"- status: {status}")
-                replaced = True
-            else:
-                replaced_lines.append(line)
-        if replaced:
-            block = "\n".join(replaced_lines)
-            changed = True
-        updated_blocks.append(block.strip())
-
-    if not changed:
-        return text, False
-    updated_text = prefix.rstrip()
-    if updated_text:
-        updated_text += "\n\n"
-    updated_text += "\n\n".join(updated_blocks).strip()
-    return updated_text.rstrip() + "\n", True
+def _valid_index_entry(item: MemoryIndexEntry) -> bool:
+    return (
+        _valid_memory_id(item.id)
+        and item.category in MEMORY_CATEGORIES
+        and item.status in MEMORY_STATUSES
+        and item.episode_type in EPISODE_TYPES | {""}
+        and item.path == f"items/{item.category}/{item.id}.md"
+    )
 
 
-def _replace_memory_content(text: str, memory_id: str, content: str) -> tuple[str, bool]:
-    blocks = _memory_blocks(text)
-    if not blocks:
-        return text, False
-
-    prefix = text[: text.find("## ")] if "## " in text else ""
-    changed = False
-    updated_blocks: list[str] = []
-    for block in blocks:
-        if not _block_has_memory_id(block, memory_id):
-            updated_blocks.append(block.strip())
-            continue
-        updated_blocks.append(_block_with_content(block, content).strip())
-        changed = True
-
-    if not changed:
-        return text, False
-    updated_text = prefix.rstrip()
-    if updated_text:
-        updated_text += "\n\n"
-    updated_text += "\n\n".join(updated_blocks).strip()
-    return updated_text.rstrip() + "\n", True
+def _valid_memory_id(value: str) -> bool:
+    return re.fullmatch(r"mem_[A-Za-z0-9_-]+", value) is not None
 
 
-def _block_with_content(block: str, content: str) -> str:
-    lines = block.splitlines()
-    content_start = _memory_content_start_index(lines)
-    if content_start >= len(lines):
-        return block.rstrip() + "\n\n" + content.strip()
-    return "\n".join(lines[:content_start]).rstrip() + "\n\n" + content.strip()
-
-
-def _memory_content_start_index(lines: list[str]) -> int:
-    for index, raw_line in enumerate(lines[1:], start=1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith(("- id:", "- source:", "- status:", "- episode_type:")):
-            continue
-        return index
-    return len(lines)
-
-
-def _memory_blocks(text: str) -> list[str]:
-    blocks: list[str] = []
-    current: list[str] = []
-    for line in text.splitlines():
-        if line.startswith("## "):
-            if current:
-                blocks.append("\n".join(current))
-            current = [line]
-            continue
-        if current:
-            current.append(line)
-    if current:
-        blocks.append("\n".join(current))
-    return blocks
-
-
-def _memory_status(block: str) -> str:
-    for line in block.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("- status:"):
-            return stripped.split(":", 1)[1].strip().lower() or "active"
-    return "active"
+def _safe_category(category: str) -> str:
+    value = category.strip().lower()
+    return value if value in MEMORY_CATEGORIES else "episode"
 
 
 def _safe_memory_status(status: str) -> str:
     value = status.strip().lower()
-    return value if value in {"active", "pending", "archived"} else "active"
-
-
-def _memory_field(block: str, prefix: str) -> str:
-    for line in block.splitlines():
-        stripped = line.strip()
-        if stripped.startswith(prefix):
-            return stripped.split(":", 1)[1].strip()
-    return ""
-
-
-def _block_has_memory_id(block: str, memory_id: str) -> bool:
-    return _memory_field(block, "- id:") == memory_id
-
-
-def _memory_category(block: str) -> str:
-    first_line = block.splitlines()[0].strip() if block.splitlines() else ""
-    parts = [part.strip() for part in first_line.removeprefix("## ").split("|")]
-    if len(parts) >= 2:
-        return parts[1]
-    return "episode"
-
-
-def _memory_content(block: str) -> str:
-    lines: list[str] = []
-    metadata_done = False
-    for raw_line in block.splitlines()[1:]:
-        line = raw_line.strip()
-        if not metadata_done:
-            if not line:
-                continue
-            if line.startswith(("- id:", "- source:", "- status:", "- episode_type:")):
-                continue
-            metadata_done = True
-        lines.append(raw_line.rstrip())
-    return "\n".join(lines).strip()
-
-
-def _memory_episode_type(block: str) -> str:
-    explicit = _safe_episode_type(_memory_field(block, "- episode_type:"))
-    if explicit:
-        return explicit
-    return _infer_episode_type(
-        category=_memory_category(block),
-        source=_memory_field(block, "- source:"),
-        content=_memory_content(block),
-    )
+    return value if value in MEMORY_STATUSES else "active"
 
 
 def _safe_episode_type(value: str) -> str:
     normalized = value.strip().lower()
-    allowed = {"task_result", "common_experience", "phase_milestone"}
-    return normalized if normalized in allowed else ""
+    return normalized if normalized in EPISODE_TYPES else ""
 
 
 def _infer_episode_type(*, category: str, source: str, content: str) -> str:

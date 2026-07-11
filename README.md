@@ -49,7 +49,7 @@ Lite 主线不做 Vision 和 embedding。视觉、多模态理解、向量库和
 - `avatar registry`：扫描 `assets/characters/*/avatar.json`，支持用户切换人物形象。
 - `ControlWindow`：聊天控制台基座。
 - `MarkdownMemoryStore`：Markdown 记忆真源。
-- `PollinationsLLMProvider`：OpenAI-compatible 远程 LLM provider。
+- `OpenAICompatibleLLMProvider`：由已绑定聊天连接驱动的远程 LLM provider。
 - `none` STT/TTS provider：语音能力关闭时的正式降级边界。
 - `edge` TTS provider：在线 Edge TTS，默认语音输出。
 - `sapi` TTS provider：Windows 自带语音能力，作为备用方案。
@@ -154,19 +154,19 @@ Planner 对 `local_tools` 和第三方 CLI 的要求不同：`local_tools` 必�
 
 Agent 模式需要一个明确的授权文件夹。Agent 只能修改这个文件夹里面的内容；写入、删除、移动、生成文件、运行会产生文件变化的命令，都必须限制在这个授权文件夹内。授权文件夹外的内容不能被 Agent 修改。授权文件夹内部则视为用户给 Agent 的工作区，允许 Agent 自由创建、改写、删除和重组文件。
 
-`local_tools` backend 会统一解析授权文件夹边界；命令执行会固定工作目录，并拒绝参数中明显指向授权文件夹外的绝对路径或 `..` 路径。第三方 CLI backend 也必须以授权文件夹作为工作目录，并通过 Lumina 的统一事件和结果格式回到同一轮对话。当前第三方入口已经拆成 `ClaudeCodeBackend` 和 `CodexCliBackend`，前者默认使用 `claude --output-format stream-json --input-format stream-json --print`，后者默认使用 `codex exec -`。stdout JSON、stderr、文本增量和工具权限问题会先归一成 Lumina 事件；桌面 UI 收到权限请求后，会通过 `CompanionRuntime.answer_agent_permission()` 把用户选择写回 CLI stdin。
+面向用户的 `local_tools` backend 只提供授权文件夹内的读写、列目录、移动和删除能力，不注册 shell/命令执行工具。第三方 CLI backend 必须以授权文件夹作为工作目录，并通过 Lumina 的统一事件和结果格式回到同一轮对话。当前第三方入口已经拆成 `ClaudeCodeBackend` 和 `CodexCliBackend`，前者默认使用 `claude --output-format stream-json --input-format stream-json --print`，后者默认使用 `codex exec -`。stdout JSON、stderr、文本增量和工具权限问题会先归一成 Lumina 事件；桌面 UI 收到权限请求后，会通过 `CompanionRuntime.answer_agent_permission()` 把用户选择写回 CLI stdin。
 
-Agent CLI 可用性通过 `CompanionRuntime.capability_snapshot()["agent"]` 暴露。设置页展示当前引擎的默认命令、覆盖规则和连接测试；窗口启动会读取 setup snapshot，提示缺少 Node/Git/Claude/Codex、任务 API 未配置或授权文件夹不存在。
+Agent CLI 可用性通过 `CompanionRuntime.capability_snapshot()["agent"]` 暴露。设置页展示当前引擎的默认命令与覆盖规则；窗口启动只检查当前模式真正需要的聊天连接、Agent CLI、Agent 连接和授权文件夹，不再无差别检查 Node、Git、Claude 与 Codex。
 
-普通聊天 API 和任务 Agent API 已经分开保存。`[providers].llm_*` 只服务伴侣聊天和 Agent planner；`[agent].cli_*` 只服务 Claude Code / Codex CLI 任务执行。两处设置使用同一套一键预设目录，用户可以在聊天设置里选择预设，也可以在任务 API 设置里选择同一个预设。Claude Code backend 会把任务 API 注入为 `ANTHROPIC_*`、`--model`、`--permission-mode`、`--allowedTools` 和 `--settings {"env": ...}`，防止全局 Claude 配置覆盖 Lumina 的产品壳配置；Codex backend 会把任务模型、API Key、base URL 和权限模式注入为 `--model`、`OPENAI_*`、本次执行的 `-c model_providers.*`、`--sandbox` 和 `--ask-for-approval` 覆盖。
+AI 连接统一保存在 `[ai]`：内置模板只提供默认值，用户连接保存密钥和聊天、Claude Code、Codex 各自的协议面；聊天与 Agent 只保存连接 ID，可以共用，也可以分别绑定。Claude Code backend 会把解析后的连接注入为 `ANTHROPIC_*`、`--model`、`--permission-mode`、`--allowedTools` 和 `--settings {"env": ...}`；Codex backend 会注入 `--model`、`OPENAI_*`、本次执行的 `-c model_providers.*`、`--sandbox` 和 `--ask-for-approval`。这些桥接细节不进入 UI。
 
-聊天输入支持少量产品级 slash 命令：`/chat` 切回普通聊天，`/agent` 切到 Agent 模式，`/permission default|plan|edit|auto` 切换第三方 CLI 权限模式，`/help` 查看命令。任务型快捷命令仍是 `/read`、`/write`、`/list`、`/delete`、`/move`、`/run`，都进入同一个 `CompanionRuntime` 和授权文件夹边界。附件按钮会把用户选中的文件复制到授权文件夹的 `uploads/` 下，并把相对路径注入输入框，供本地工具或第三方 CLI 读取。
+聊天输入支持少量产品级 slash 命令：`/chat` 切回普通聊天，`/agent` 切到 Agent 模式，`/permission plan|edit` 切换第三方 CLI 权限模式，`/help` 查看命令。任务型快捷命令是 `/read`、`/write`、`/list`、`/delete`、`/move`，都进入同一个 `CompanionRuntime` 和授权文件夹边界；不提供面向用户的 shell 快捷入口。附件按钮会把用户选中的文件复制到授权文件夹的 `uploads/` 下，并把相对路径注入输入框，供本地工具或第三方 CLI 读取。
 
 Agent 失败后的下一步建议由 `AgentTaskService` 统一生成，最终聊天回复和 Markdown 任务记忆共用同一套文案。第三方 CLI 的依赖缺失、配置缺失、权限等待、CLI 错误和中断会给出对应修复方向。
 
 这条规则是产品边界，不是安全营销。它的目的很简单：用户平时得到的是普通聊天体验；需要 AI 做事时，用户能清楚知道 AI 可以动哪里、不能动哪里。
 
-当前已建立项目自动化迭代检查入口：`CompanionRuntime.run_project_iteration_checks()`。默认检查包括工作区快照、Python 编译、Lite runtime 测试、Qt offscreen 桌面烟测、旧 Vision/embedding 运行时残留扫描、文档边界扫描，以及 PyInstaller 打包检查。检查过程通过 `AgentRuntimeService` 执行，结果会写入 Markdown 记忆，作为后续迭代上下文。
+当前已建立项目自动化迭代检查入口：`CompanionRuntime.run_project_iteration_checks()`。默认检查包括工作区快照、Python 编译、Lite runtime 测试、Qt offscreen 桌面烟测、旧 Vision/embedding 运行时残留扫描、文档边界扫描，以及 PyInstaller 打包检查。检查过程固定通过内部 `local_tools` runtime 执行；这套内部 runtime 可以运行项目定义好的检查命令，但不会暴露给普通 Agent turn。结果会写入 Markdown 记忆，作为后续迭代上下文。
 
 项目迭代检查固定走内部 `local_tools` runtime，不受用户当前选择的 `claude_code` / `codex_cli` 影响；第三方 CLI 只用于普通 Agent turn。
 
@@ -228,20 +228,33 @@ outputs/iteration_checks/iteration_status.md
 Agent 执行边界由配置控制：
 
 ```toml
+[app]
+data_dir = "./data"
+
 [agent]
 mode = "chat"
 engine = "local_tools"
-permission_mode = "default"
-workspace_root = "./data/agent-workspace"
-allow_shell = false
+permission_mode = "plan"
+workspace_root = "agent-workspace"
 command_timeout_seconds = 120
-cli_command = ""
-cli_platform = "custom"
+cli_executable = ""
+
+[memory]
+path = "memory"
+
+[providers]
+stt_model_dir = "models/sense-voice"
+
+[ai]
+chat_connection_id = "builtin:pollinations"
+agent_connection_id = ""
 ```
 
-`mode = "chat"` 表示普通聊天模式，也是默认值。切到 Agent 模式后，`workspace_root` 就是授权文件夹；Agent 只能修改这个文件夹里面的内容。`engine` 可选 `local_tools`、`claude_code`、`codex_cli`；`permission_mode` 可选 `default`、`plan`、`accept_edits`、`bypass`；`cli_platform` 记录任务 API 当前选择的一键预设。`cli_command` 为空时使用内置默认命令，填写后覆盖第三方 CLI 启动命令。Claude Code 的内置默认命令是 `claude --output-format stream-json --input-format stream-json --print`，Codex 的内置默认命令是 `codex exec -`。
+`data_dir` 的相对路径以应用根目录解析：开发运行时是项目根目录，打包后是可执行文件所在目录。`memory.path`、`agent.workspace_root` 和 `providers.stt_model_dir` 的相对路径再以解析后的 `data_dir` 为基准；只有显式绝对路径才会覆盖这套规则。因此上面的实际目录分别是 `./data/memory`、`./data/agent-workspace` 和 `./data/models/sense-voice`，不会随进程当前工作目录漂移。
 
-设置页的 Agent 模式、执行引擎、CLI 命令、权限模式、任务 API、授权文件夹和 shell 开关保存后会立即应用到当前 `CompanionRuntime`，不需要重启；其它 provider、人物和语音设置仍按各自说明重启生效。
+`mode = "chat"` 表示普通聊天模式，也是默认值。切到 Agent 模式后，`workspace_root` 就是授权文件夹；Agent 只能修改这个文件夹里面的内容。`engine` 可选 `local_tools`、`claude_code`、`codex_cli`；持久化的 `permission_mode` 只允许 `plan`、`accept_edits`，不存在绕过审批和沙箱的模式。Codex 的 `accept_edits` 固定映射到 `workspace-write`；Claude Code 因无法在所有目标系统上证明进程级目录沙箱，当前强制使用只读 `plan`。`cli_executable` 最多只替换经过引擎校验的可执行文件路径；用户不能持久化任何额外 argv。Claude/Codex 的协议、模型、连接、工具、工作目录、沙箱和输出参数全部由 Lumina 根据类型化配置重建，其中 Codex 强制忽略用户级配置并只把授权文件夹作为进程工作根。聊天与 Agent 使用哪个模型连接由 `[ai]` 的两个连接 ID 决定。
+
+设置页保存后通过同一个配置服务原子写盘，并立即更新当前 `CompanionRuntime`；聊天 provider、人物、语音、记忆和 Agent 设置都不需要重启。
 
 ## 人物形象
 
@@ -252,7 +265,7 @@ lumina_lite/assets/characters/yexi/avatar.json
 lumina_lite/assets/characters/yexi/idle/
 ```
 
-用户可以在设置页 `Character` tab 切换人物，保存后重启生效。新增人物时，把人物目录放到：
+用户可以在设置页 `Character` tab 切换人物，保存后立即生效。新增人物时，把人物目录放到：
 
 ```text
 lumina_lite/assets/characters/<character_id>/

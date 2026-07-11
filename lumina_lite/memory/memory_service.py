@@ -1,18 +1,33 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta, timezone
+import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 from lumina_lite.companion.assessment import CompanionTurnAssessment, derive_relationship_state
 from lumina_lite.companion.context import CompanionContext
-from lumina_lite.companion.events import EventBus
-from lumina_lite.memory.indexer import MarkdownMemoryIndexer
-from lumina_lite.memory.markdown_store import MarkdownMemoryStore
+from lumina_lite.companion.events import EventBus, EventType
+from lumina_lite.memory.markdown_store import MEMORY_ENTRY_SEPARATOR, MarkdownMemoryStore
 from lumina_lite.memory.schemas import MemoryCapture, MemoryContextPack, MemoryWriteCandidate
 
-
 TASK_PHASE_SUMMARY_THRESHOLD = 3
+STABLE_SECTION_CHAR_LIMIT = 4_000
+EPISODE_CONTEXT_CHAR_LIMIT = 6_000
+RECENT_EPISODE_CONTEXT_CHAR_LIMIT = 4_000
+RECENT_TURNS_CONTEXT_CHAR_LIMIT = 8_000
+
+
+def _bounded_context(text: str, limit: int, *, keep_tail: bool = False) -> str:
+    value = text.strip()
+    if len(value) <= limit:
+        return value
+    marker = "\n\n…上下文已按预算截断…\n\n"
+    available = max(0, limit - len(marker))
+    if keep_tail:
+        return marker + value[-available:].lstrip()
+    return value[:available].rstrip() + marker
 
 
 class MemoryService:
@@ -25,43 +40,73 @@ class MemoryService:
     ) -> None:
         self._store = store
         self._events = event_bus
+        self._state_lock = threading.RLock()
         self._recent_turn_limit = recent_turn_limit
         self._overflow_strategy = overflow_strategy if overflow_strategy in {"slide", "reset"} else "slide"
         self._context_reset_at: datetime | None = None
         self._turns_since_reset = 0
         self._last_turn_created_at: datetime | None = None
         self._last_memory_created_at: datetime | None = None
-        self._indexer = MarkdownMemoryIndexer(store.root)
         self._store.ensure_initialized()
+
+    def reconfigure(self, *, recent_turn_limit: int, overflow_strategy: str) -> None:
+        if recent_turn_limit < 1:
+            raise ValueError("recent_turn_limit must be positive")
+        if overflow_strategy not in {"slide", "reset"}:
+            raise ValueError("overflow_strategy must be slide or reset")
+        with self._state_lock:
+            self._recent_turn_limit = recent_turn_limit
+            self._overflow_strategy = overflow_strategy
+            self._context_reset_at = None
+            self._turns_since_reset = 0
 
     def build_context(self, query: str) -> str:
         return self.build_memory_context_pack(query).full_text()
 
     def build_memory_context_pack(self, query: str) -> MemoryContextPack:
-        sections = self._store.read_stable_sections()
-        relationship = sections.get("relationship", "")
+        snapshot = self._store.read_snapshot()
+        sections = self._store.read_stable_sections(snapshot=snapshot)
+        profile = _bounded_context(sections.get("profile", ""), STABLE_SECTION_CHAR_LIMIT)
+        relationship = _bounded_context(sections.get("relationship", ""), STABLE_SECTION_CHAR_LIMIT)
+        preferences = _bounded_context(sections.get("preferences", ""), STABLE_SECTION_CHAR_LIMIT)
+        instructions = _bounded_context(sections.get("instructions", ""), STABLE_SECTION_CHAR_LIMIT)
         return MemoryContextPack(
-            profile=sections.get("profile", ""),
+            profile=profile,
             relationship=relationship,
             relationship_summary=_summarize_relationship_context(relationship),
             relationship_card=_build_relationship_state_card(
                 relationship_context=relationship,
-                preferences_context=sections.get("preferences", ""),
-                instructions_context=sections.get("instructions", ""),
+                preferences_context=preferences,
+                instructions_context=instructions,
             ),
-            preferences=sections.get("preferences", ""),
-            instructions=sections.get("instructions", ""),
-            episodes=self._store.search_episodes(query),
-            recent_episodes=self._store.read_recent_episodes(),
-            recent_turns=self.get_recent_turns_text(),
+            preferences=preferences,
+            instructions=instructions,
+            episodes=_bounded_context(
+                self._store.search_episodes(query, snapshot=snapshot),
+                EPISODE_CONTEXT_CHAR_LIMIT,
+            ),
+            recent_episodes=_bounded_context(
+                self._store.read_recent_episodes(snapshot=snapshot),
+                RECENT_EPISODE_CONTEXT_CHAR_LIMIT,
+                keep_tail=True,
+            ),
+            recent_turns=_bounded_context(
+                self.get_recent_turns_text(),
+                RECENT_TURNS_CONTEXT_CHAR_LIMIT,
+                keep_tail=True,
+            ),
         )
 
     def get_recent_turns_text(self) -> str:
-        since = self._context_reset_at if self._overflow_strategy == "reset" else None
-        return self._store.read_recent_turns(self._recent_turn_limit, since=since)
+        with self._state_lock:
+            since = self._context_reset_at if self._overflow_strategy == "reset" else None
+            limit = self._recent_turn_limit
+        return self._store.read_recent_turns(limit, since=since)
 
     def list_recent_turns(self, limit: int | None = None) -> list[dict[str, object]]:
-        return self._store.list_history_turns(limit or self._recent_turn_limit)
+        with self._state_lock:
+            effective_limit = limit or self._recent_turn_limit
+        return self._store.list_history_turns(effective_limit)
 
     def list_memory_items(
         self,
@@ -79,9 +124,11 @@ class MemoryService:
         return _annotate_memory_items(visible_items, all_items=items)
 
     def reset_session_context(self) -> None:
-        self._context_reset_at = datetime.now(timezone.utc)
-        self._turns_since_reset = 0
-        self._events.publish("memory_context_reset", {"at": self._context_reset_at.isoformat()})
+        with self._state_lock:
+            reset_at = datetime.now(timezone.utc)
+            self._context_reset_at = reset_at
+            self._turns_since_reset = 0
+        self._events.publish(EventType.MEMORY_CONTEXT_RESET, {"at": reset_at.isoformat()})
 
     def record_turn(
         self,
@@ -98,7 +145,7 @@ class MemoryService:
             created_at=created_at,
         )
         self._advance_context_window(created_at)
-        self._events.publish("memory_turn_recorded", {"turn_id": turn_id})
+        self._events.publish(EventType.MEMORY_TURN_RECORDED, {"turn_id": turn_id})
         return turn_id
 
     def create_memory_item(
@@ -118,21 +165,24 @@ class MemoryService:
             status=status,
             created_at=self._next_memory_created_at(),
         )
-        self._events.publish("memory_item_created", {"memory_id": memory_id, "category": category, "status": status})
+        self._events.publish(
+            EventType.MEMORY_ITEM_CREATED,
+            {"memory_id": memory_id, "category": category, "status": status},
+        )
         if status == "pending":
-            self._events.publish("memory_item_pending", {"memory_id": memory_id, "category": category})
+            self._events.publish(EventType.MEMORY_ITEM_PENDING, {"memory_id": memory_id, "category": category})
         return memory_id
 
     def archive_memory_item(self, memory_id: str) -> bool:
         archived = self._store.archive_memory_item(memory_id)
         if archived:
-            self._events.publish("memory_item_archived", {"memory_id": memory_id})
+            self._events.publish(EventType.MEMORY_ITEM_ARCHIVED, {"memory_id": memory_id})
         return archived
 
     def confirm_memory_item(self, memory_id: str) -> bool:
         confirmed = self._store.confirm_memory_item(memory_id)
         if confirmed:
-            self._events.publish("memory_item_confirmed", {"memory_id": memory_id})
+            self._events.publish(EventType.MEMORY_ITEM_CONFIRMED, {"memory_id": memory_id})
         return confirmed
 
     def confirm_latest_pending_memory(
@@ -193,7 +243,7 @@ class MemoryService:
     def update_memory_item_content(self, memory_id: str, content: str) -> bool:
         updated = self._store.update_memory_item_content(memory_id, content)
         if updated:
-            self._events.publish("memory_item_updated", {"memory_id": memory_id})
+            self._events.publish(EventType.MEMORY_ITEM_UPDATED, {"memory_id": memory_id})
         return updated
 
     def record_task_result(self, *, goal: str, result: str) -> str:
@@ -255,7 +305,7 @@ class MemoryService:
             )
         if captures:
             self._events.publish(
-                "companion_memory_captured",
+                EventType.COMPANION_MEMORY_CAPTURED,
                 {
                     "memory_ids": [capture.memory_id for capture in captures],
                     "memory_updates": [capture.to_dict() for capture in captures],
@@ -266,32 +316,38 @@ class MemoryService:
         return captures
 
     def rebuild_index(self) -> int:
-        entries = self._indexer.rebuild()
-        self._events.publish("memory_index_rebuilt", {"count": len(entries)})
-        return len(entries)
+        count = self._store.rebuild_index()
+        self._events.publish(EventType.MEMORY_INDEX_REBUILT, {"count": count})
+        return count
 
     def _advance_context_window(self, created_at: datetime) -> None:
-        if self._overflow_strategy != "reset" or self._recent_turn_limit <= 0:
-            return
-        self._turns_since_reset += 1
-        if self._turns_since_reset >= self._recent_turn_limit:
-            self._context_reset_at = created_at
-            self._turns_since_reset = 0
-            self._events.publish("memory_context_reset", {"at": created_at.isoformat()})
+        context_reset = False
+        with self._state_lock:
+            if self._overflow_strategy != "reset" or self._recent_turn_limit <= 0:
+                return
+            self._turns_since_reset += 1
+            if self._turns_since_reset >= self._recent_turn_limit:
+                self._context_reset_at = created_at
+                self._turns_since_reset = 0
+                context_reset = True
+        if context_reset:
+            self._events.publish(EventType.MEMORY_CONTEXT_RESET, {"at": created_at.isoformat()})
 
     def _next_turn_created_at(self) -> datetime:
-        created_at = datetime.now(timezone.utc)
-        if self._last_turn_created_at is not None and created_at <= self._last_turn_created_at:
-            created_at = self._last_turn_created_at + timedelta(microseconds=1)
-        self._last_turn_created_at = created_at
-        return created_at
+        with self._state_lock:
+            created_at = datetime.now(timezone.utc)
+            if self._last_turn_created_at is not None and created_at <= self._last_turn_created_at:
+                created_at = self._last_turn_created_at + timedelta(microseconds=1)
+            self._last_turn_created_at = created_at
+            return created_at
 
     def _next_memory_created_at(self) -> datetime:
-        created_at = datetime.now(timezone.utc)
-        if self._last_memory_created_at is not None and created_at <= self._last_memory_created_at:
-            created_at = self._last_memory_created_at + timedelta(microseconds=1)
-        self._last_memory_created_at = created_at
-        return created_at
+        with self._state_lock:
+            created_at = datetime.now(timezone.utc)
+            if self._last_memory_created_at is not None and created_at <= self._last_memory_created_at:
+                created_at = self._last_memory_created_at + timedelta(microseconds=1)
+            self._last_memory_created_at = created_at
+            return created_at
 
     def _maybe_record_task_phase_summary(self) -> str | None:
         task_items = [item for item in self.list_memory_items() if item.get("category") == "task"]
@@ -312,7 +368,7 @@ class MemoryService:
             if memory_id:
                 self.archive_memory_item(memory_id)
         self._events.publish(
-            "memory_task_phase_summary_created",
+            EventType.MEMORY_TASK_PHASE_SUMMARY_CREATED,
             {
                 "memory_id": phase_id,
                 "source_memory_ids": [item.get("id", "") for item in phase_items if item.get("id")],
@@ -656,7 +712,7 @@ def _looks_like_relationship_change(text: str) -> bool:
     )
 
 
-def _dedupe_texts(values: list[str]) -> list[str]:
+def _dedupe_texts(values: Iterable[str]) -> list[str]:
     seen: set[str] = set()
     result: list[str] = []
     for value in values:
@@ -761,7 +817,8 @@ def _explicit_correction_pairs(text: str) -> list[tuple[str, str]]:
 
 
 def _normalize_correction_phrase(value: str) -> str:
-    return value.strip(" ：:，,。；;！!？?\n\t ")
+    trim_chars = " ：:，,。；;！!？?\n\t "
+    return value.strip(trim_chars)
 
 
 def _dedupe_correction_pairs(values: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -982,22 +1039,11 @@ def _relationship_summary_group(item: str) -> str:
 
 
 def _readable_memory_items(text: str) -> list[str]:
-    items: list[str] = []
-    current: list[str] = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if line.startswith("## "):
-            if current:
-                items.append(_normalize_memory_item(current))
-            current = []
-            continue
-        if not line:
-            continue
-        if line.startswith(("- id:", "- source:", "- status:", "- episode_type:")):
-            continue
-        current.append(line)
-    if current:
-        items.append(_normalize_memory_item(current))
+    items = [
+        _normalize_memory_item(entry.splitlines())
+        for entry in text.split(MEMORY_ENTRY_SEPARATOR)
+        if entry.strip()
+    ]
     return _dedupe_texts([item for item in items if item])
 
 

@@ -34,24 +34,46 @@ class AvatarManifest:
 def load_avatar_manifest(path: str | Path) -> AvatarManifest:
     manifest_path = Path(path)
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Avatar manifest must be a JSON object: {manifest_path}")
     base = manifest_path.parent
-    motions = {
-        name: MotionSpec(
+    raw_motions = data.get("motions", {})
+    if not isinstance(raw_motions, dict) or not raw_motions:
+        raise ValueError(f"Avatar manifest must define motions: {manifest_path}")
+    motions: dict[str, MotionSpec] = {}
+    for raw_name, raw_spec in raw_motions.items():
+        name = str(raw_name).strip()
+        if not name or not isinstance(raw_spec, dict):
+            raise ValueError(f"Invalid avatar motion entry in {manifest_path}")
+        motion_path = (base / str(raw_spec.get("path", name))).resolve()
+        if motion_path != base.resolve() and base.resolve() not in motion_path.parents:
+            raise ValueError(f"Avatar motion path escapes character directory: {name}")
+        fps = int(raw_spec.get("fps", 8))
+        if fps <= 0:
+            raise ValueError(f"Avatar motion fps must be positive: {name}")
+        motions[name] = MotionSpec(
             name=name,
-            path=base / spec.get("path", name),
-            fps=int(spec.get("fps", 8)),
-            loop=bool(spec.get("loop", True)),
-            fallback=str(spec.get("fallback", "idle")),
-            anchor=_load_anchor(spec.get("anchor")),
+            path=motion_path,
+            fps=fps,
+            loop=bool(raw_spec.get("loop", True)),
+            fallback=str(raw_spec.get("fallback", "idle")).strip(),
+            anchor=_load_anchor(raw_spec.get("anchor")),
         )
-        for name, spec in data.get("motions", {}).items()
-    }
+    default_motion = str(data.get("default_motion", "idle")).strip()
+    if default_motion not in motions:
+        raise ValueError(f"Avatar default motion is not defined: {default_motion}")
+    for name, spec in motions.items():
+        if spec.fallback and spec.fallback not in motions:
+            raise ValueError(f"Avatar motion {name} has unknown fallback: {spec.fallback}")
     fallback = str(data.get("fallback_image") or "").strip()
+    fallback_path = (base / fallback).resolve() if fallback else None
+    if fallback_path is not None and fallback_path != base.resolve() and base.resolve() not in fallback_path.parents:
+        raise ValueError("Avatar fallback image escapes character directory")
     return AvatarManifest(
         character_id=str(data.get("character_id", "default")),
         display_name=str(data.get("display_name", "Lumina")),
-        default_motion=str(data.get("default_motion", "idle")),
-        fallback_image=(base / fallback) if fallback else None,
+        default_motion=default_motion,
+        fallback_image=fallback_path,
         motions=motions,
     )
 
@@ -67,6 +89,8 @@ def _load_anchor(raw: object) -> MotionAnchor:
 
 
 def _float_or_default(raw: object, default: float) -> float:
+    if not isinstance(raw, (int, float, str)):
+        return default
     try:
         return float(raw)
     except (TypeError, ValueError):

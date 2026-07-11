@@ -8,7 +8,6 @@ from lumina_lite.companion.context_pack import ContextPack
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.providers.registry import ProviderRegistry
 
-
 DEFAULT_CAPABILITY_BOUNDARY = (
     "默认作为普通陪伴聊天回应。"
     "不要声称自己已经读取、写入、删除、移动或运行了本地文件/命令；"
@@ -40,17 +39,41 @@ class TurnService:
         pack = self.build_context_pack(user_message, assessment=assessment)
         if on_context_pack is not None:
             on_context_pack(pack)
-        stream_reply = getattr(self._providers.llm, "stream_reply", None)
-        if callable(stream_reply):
-            source = stream_reply(context, pack)
-        else:
-            source = _chunk_text(self._providers.llm.generate_reply(context, pack))
+        provider = self._providers.llm
+        if _stopped(should_stop):
+            return
+        provider.start()
+        if _stopped(should_stop):
+            provider.stop()
+            return
+        source = provider.stream_reply(context, pack)
 
         for chunk in source:
-            if should_stop is not None and should_stop():
-                break
+            if _stopped(should_stop):
+                provider.stop()
+                return
             if chunk:
                 yield str(chunk)
+
+    def generate_reply(
+        self,
+        context: CompanionContext,
+        pack: ContextPack,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> str:
+        provider = self._providers.llm
+        if _stopped(should_stop):
+            return ""
+        provider.start()
+        if _stopped(should_stop):
+            provider.stop()
+            return ""
+        reply = provider.generate_reply(context, pack)
+        if _stopped(should_stop):
+            provider.stop()
+            return ""
+        return reply
 
     def build_context_pack(
         self,
@@ -87,6 +110,5 @@ class TurnService:
         )
 
 
-def _chunk_text(text: str, size: int = 32) -> Iterator[str]:
-    for index in range(0, len(text), size):
-        yield text[index : index + size]
+def _stopped(should_stop: Callable[[], bool] | None) -> bool:
+    return should_stop is not None and should_stop()

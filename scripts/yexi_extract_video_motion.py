@@ -7,9 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 from PIL import Image, ImageDraw
-
 
 DEFAULT_RUN_ROOT = Path("work/yexi-animation/video-runs")
 
@@ -106,8 +104,10 @@ def extract_video_frames(
     if not frames:
         raise RuntimeError("ffmpeg did not extract any frames")
     if len(frames) > target_frames:
+        overflow_dir = raw_dir / "overflow"
+        overflow_dir.mkdir(exist_ok=True)
         for extra in frames[target_frames:]:
-            extra.unlink()
+            extra.replace(overflow_dir / extra.name)
         frames = frames[:target_frames]
     return frames, {
         "source_duration": source_duration,
@@ -170,7 +170,9 @@ def main() -> None:
 
     run_dir = (args.run_root / args.motion).resolve()
     if run_dir.exists():
-        shutil.rmtree(run_dir)
+        raise SystemExit(
+            f"run directory already exists: {run_dir}. Choose a new --motion run name; existing output is never removed."
+        )
     originals_dir = run_dir / "00_originals"
     raw_dir = run_dir / "01_raw"
     qa_dir = run_dir / "02_qa"
