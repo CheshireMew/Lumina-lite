@@ -14,6 +14,7 @@ class CompanionResponse:
     memory_update_details: list[dict[str, str]] = field(default_factory=list)
     task_state: str = "chat_completed"
     assessment: dict[str, object] = field(default_factory=dict)
+    artifacts: list[dict[str, str]] = field(default_factory=list)
 
     def to_event_payload(self) -> dict[str, object]:
         return {
@@ -27,6 +28,7 @@ class CompanionResponse:
             "memory_update_details": [dict(item) for item in self.memory_update_details],
             "task_state": self.task_state,
             "assessment": dict(self.assessment),
+            "artifacts": [dict(item) for item in self.artifacts],
             "relationship_state": _relationship_state(self.assessment),
         }
 

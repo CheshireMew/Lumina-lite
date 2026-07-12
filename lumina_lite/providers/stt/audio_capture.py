@@ -16,6 +16,7 @@ except ModuleNotFoundError:  # pragma: no cover - optional runtime dependency.
     _SOUNDDEVICE_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+SPEECH_SAMPLE_RATE = 16_000
 
 
 class _InputStream(Protocol):
@@ -36,6 +37,10 @@ class AudioInputDevice:
     channels: int
     sample_rate: int
     hostapi: str
+
+    @property
+    def device_id(self) -> str:
+        return f"{self.hostapi}::{self.index}::{self.name}"
 
 
 def list_input_devices() -> list[AudioInputDevice]:
@@ -74,16 +79,16 @@ class MicrophoneCapture:
         self.on_speech_end = on_speech_end
         self.on_status = on_status
         self.vad = VADProcessor(
-            sample_rate=config.sample_rate,
+            sample_rate=SPEECH_SAMPLE_RATE,
             frame_duration_ms=config.frame_duration_ms,
             aggressiveness=config.vad_aggressiveness,
             speech_start_threshold=config.speech_start_threshold,
             speech_end_threshold=config.speech_end_threshold,
             min_speech_frames=config.min_speech_frames,
         )
-        self.frame_size = int(config.sample_rate * config.frame_duration_ms / 1000)
+        self.frame_size = int(SPEECH_SAMPLE_RATE * config.frame_duration_ms / 1000)
         self.stream: _InputStream | None = None
-        self.device_index = self._resolve_device_index(config.device_name)
+        self.device_index = self._resolve_device_index(config.input_device_id)
         self._suspended = threading.Event()
         self._vad_lock = threading.Lock()
 
@@ -98,7 +103,7 @@ class MicrophoneCapture:
             _InputStream,
             sd.InputStream(
                 device=self.device_index,
-                samplerate=self.config.sample_rate,
+                samplerate=SPEECH_SAMPLE_RATE,
                 channels=1,
                 dtype="float32",
                 blocksize=self.frame_size,
@@ -150,12 +155,12 @@ class MicrophoneCapture:
             self.on_status("thinking")
             self.on_speech_end(result.audio_data)
 
-    def _resolve_device_index(self, device_name: str) -> int | None:
-        wanted = device_name.strip()
+    def _resolve_device_index(self, device_id: str) -> int | None:
+        wanted = device_id.strip()
         if not wanted or wanted.lower() == "auto":
             return None
         for device in list_input_devices():
-            if device.name == wanted:
+            if device.device_id == wanted:
                 return device.index
         logger.warning("Configured audio input device was not found: %s", wanted)
         return None

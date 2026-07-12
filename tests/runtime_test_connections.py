@@ -21,115 +21,6 @@ def _run_qt_script(script: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_connection_check_runs_without_blocking_the_dialog() -> None:
-    result = _run_qt_script(
-        r'''
-import time
-
-from PySide6.QtCore import QThreadPool
-from PySide6.QtWidgets import QApplication, QMessageBox
-
-import lumina_lite.desktop.widgets.ai_connections_dialog as dialog_module
-from lumina_lite.config.connection_test import ConnectionTestResult
-from lumina_lite.config.models import AppConfig
-
-
-def slow_connection_test(**kwargs):
-    time.sleep(0.35)
-    return ConnectionTestResult(True, endpoint=kwargs["endpoint"], status_code=200)
-
-
-app = QApplication.instance() or QApplication([])
-dialog_module.test_openai_chat_connection = slow_connection_test
-messages = []
-dialog_module.QMessageBox.information = lambda *args, **kwargs: messages.append(args[2]) or QMessageBox.Ok
-dialog = dialog_module.AiConnectionsDialog(config=AppConfig())
-dialog.profile_chat_endpoint.setText("https://example.test/v1/chat/completions")
-dialog.profile_chat_model.setText("test-model")
-
-started = time.perf_counter()
-dialog._test_chat_connection()
-elapsed = time.perf_counter() - started
-assert elapsed < 0.15, elapsed
-assert not dialog.test_chat_button.isEnabled()
-
-deadline = time.time() + 3
-while not dialog.test_chat_button.isEnabled() and time.time() < deadline:
-    app.processEvents()
-    time.sleep(0.01)
-
-assert dialog.test_chat_button.isEnabled()
-assert "https://example.test/v1/chat/completions" in dialog.connection_test_status.text()
-assert messages
-dialog.reject()
-
-def failing_connection_test(**kwargs):
-    raise RuntimeError("unexpected probe failure")
-
-dialog_module.test_openai_chat_connection = failing_connection_test
-failed_dialog = dialog_module.AiConnectionsDialog(config=AppConfig())
-failed_dialog.profile_chat_endpoint.setText("https://failed.example/v1/chat/completions")
-failed_dialog.profile_chat_model.setText("test-model")
-failed_dialog._test_chat_connection()
-deadline = time.time() + 3
-while not failed_dialog.test_chat_button.isEnabled() and time.time() < deadline:
-    app.processEvents()
-    time.sleep(0.01)
-assert failed_dialog.test_chat_button.isEnabled()
-assert "unexpected probe failure" in failed_dialog.connection_test_status.text()
-failed_dialog.reject()
-QThreadPool.globalInstance().waitForDone(3000)
-print("async-connection-test-ok")
-'''
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "async-connection-test-ok" in result.stdout
-
-
-def test_agent_settings_show_only_fields_used_by_the_selected_engine() -> None:
-    result = _run_qt_script(
-        r'''
-from PySide6.QtWidgets import QApplication
-
-from lumina_lite.config.models import AgentSection, AppConfig
-from lumina_lite.desktop.widgets.settings_dialog import SettingsDialog
-
-app = QApplication.instance() or QApplication([])
-dialog = SettingsDialog(config=AppConfig(agent=AgentSection(engine="local_tools")))
-assert dialog.agent_cli_executable.isHidden()
-assert dialog.agent_cli_hint.isHidden()
-assert dialog.agent_permission_mode.isHidden()
-assert dialog.agent_connection_value.isHidden()
-
-dialog.agent_engine.setCurrentIndex(dialog.agent_engine.findData("codex_cli"))
-app.processEvents()
-assert not dialog.agent_cli_executable.isHidden()
-assert not dialog.agent_cli_hint.isHidden()
-assert not dialog.agent_permission_mode.isHidden()
-assert not dialog.agent_connection_value.isHidden()
-assert dialog.agent_permission_mode.isEnabled()
-
-dialog.agent_permission_mode.setCurrentIndex(dialog.agent_permission_mode.findData("accept_edits"))
-dialog.agent_engine.setCurrentIndex(dialog.agent_engine.findData("claude_code"))
-app.processEvents()
-assert not dialog.agent_permission_mode.isEnabled()
-assert dialog.agent_permission_mode.currentData() == "plan"
-
-dialog.agent_engine.setCurrentIndex(dialog.agent_engine.findData("local_tools"))
-dialog.agent_cli_executable.setText('ignored-for-local-tools')
-patches = []
-dialog.settings_saved.connect(patches.append)
-dialog._save()
-assert patches[-1]["agent"]["cli_executable"] == ""
-print("engine-fields-ok")
-'''
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "engine-fields-ok" in result.stdout
-
-
 def test_sensevoice_cancellation_is_reset_only_when_a_new_session_starts(monkeypatch, tmp_path: Path) -> None:
     from lumina_lite.providers.stt.sensevoice import SenseVoiceSTTProvider
 
@@ -149,33 +40,29 @@ def test_sensevoice_cancellation_is_reset_only_when_a_new_session_starts(monkeyp
     assert not provider._stop_event.is_set()
 
 
-def test_claude_code_cannot_enable_unbounded_edit_permissions() -> None:
+def test_claude_code_accepts_workspace_scoped_edit_permissions() -> None:
     from lumina_lite.config.models import AgentSection, AppConfig
     from lumina_lite.config.service import ConfigService
 
-    service = ConfigService.in_memory(AppConfig(agent=AgentSection(engine="claude_code")))
+    service = ConfigService.in_memory(AppConfig(agent=AgentSection(cli_id="claude_code", auth_mode="account")))
 
-    try:
-        service.update({"agent": {"permission_mode": "accept_edits"}}, persist=False)
-    except ValueError as exc:
-        assert "read-only plan mode" in str(exc)
-    else:
-        raise AssertionError("Claude Code edit mode bypassed the workspace boundary")
+    updated = service.update({"agent": {"permission_mode": "accept_edits"}}, persist=False)
+    assert updated.agent.permission_mode == "accept_edits"
 
     try:
         service.update(
             {
                 "agent": {
-                    "engine": "codex_cli",
-                    "cli_executable": "python",
+                    "cli_id": "lumina_agent",
+                    "auth_mode": "account",
                 }
             },
             persist=False,
         )
     except ValueError as exc:
-        assert "does not match" in str(exc)
+        assert "does not support" in str(exc)
     else:
-        raise AssertionError("an arbitrary executable entered the Codex sandbox boundary")
+        raise AssertionError("an unsupported CLI model source entered the execution boundary")
 
 
 def test_changing_data_dir_rebases_only_paths_derived_from_the_old_data_dir(tmp_path: Path) -> None:
@@ -285,6 +172,7 @@ def test_qt_packaging_uses_one_closed_runtime_allowlist() -> None:
     allowlist_path = root / "lumina_lite" / "packaging" / "qt_runtime_allowlist.json"
     allowlist = json.loads(allowlist_path.read_text(encoding="utf-8"))
     plugins = set(allowlist["plugin_files"])
+    modules = set(allowlist["module_files"])
 
     assert {
         "platforms/qwindows.dll",
@@ -297,12 +185,87 @@ def test_qt_packaging_uses_one_closed_runtime_allowlist() -> None:
         "tls/qschannelbackend.dll",
     } <= plugins
     assert not any(plugin.startswith("generic/") for plugin in plugins)
+    assert {
+        "Qt6Qml.dll",
+        "Qt6Quick.dll",
+        "Qt6QuickControls2.dll",
+        "Qt6QuickLayouts.dll",
+        "QtQml.pyd",
+        "QtQuick.pyd",
+        "QtQuickControls2.pyd",
+    } <= modules
 
     spec_text = (root / "lumina_lite" / "packaging" / "lumina_lite.spec").read_text(encoding="utf-8")
     build_text = (root / "scripts" / "build_lite.ps1").read_text(encoding="utf-8-sig")
     assert "qt_runtime_allowlist.json" in spec_text
+    assert '"PySide6.QtQuick"' in spec_text
+    assert '"lumina_lite" / "desktop" / "qml"' in spec_text
     assert "qt_runtime_allowlist.json" in build_text
     assert "in ALLOWED_QT_PLUGIN_FILES" in spec_text
     assert "$allowedQtPlugins -notcontains $_" in build_text
     assert "UNUSED_QT_RUNTIME_FILES" not in spec_text
     assert "$unexpectedQtFiles" not in build_text
+
+
+# Qt Quick replacements for the retired dialog-specific tests above.
+def test_connection_check_runs_without_blocking_the_dialog() -> None:
+    result = _run_qt_script(
+        r'''
+import time
+from pathlib import Path
+from PySide6.QtCore import QThreadPool
+from PySide6.QtWidgets import QApplication
+import lumina_lite.desktop.qml_bridge as bridge_module
+from lumina_lite.config.connection_test import ConnectionTestResult
+from lumina_lite.config.models import AppConfig,AppSection
+from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
+
+class FakeRuntime:
+    def __init__(self): self.config=AppConfig(app=AppSection(data_dir=Path.cwd()/".tmp-qml-connection"))
+    def recent_history(self,limit,*,before=None): return []
+    def memory_snapshot(self): return {}
+    def memory_items(self,**kwargs): return []
+    def cancel_audio(self): pass
+
+def slow_work(**kwargs):
+    def run(): time.sleep(.35); return ConnectionTestResult(True,endpoint=kwargs["endpoint"],status_code=200)
+    return run
+
+bridge_module.connection_test_work=slow_work
+app=QApplication.instance() or QApplication([]);runtime=FakeRuntime();playback=AvatarPlaybackController();bridge=bridge_module.QmlBridge(runtime=runtime,playback=playback)
+results=[];bridge.connectionTestFinished.connect(lambda ok,msg:results.append((ok,msg)))
+start=time.perf_counter();bridge.testProvider({"chat_endpoint":"https://example.test/v1/chat/completions","chat_model":"test"});assert time.perf_counter()-start<.15
+deadline=time.time()+3
+while not results and time.time()<deadline: app.processEvents();time.sleep(.01)
+assert results and results[0][0] and "https://example.test/v1/chat/completions" in results[0][1]
+QThreadPool.globalInstance().waitForDone(3000);bridge.shutdown();playback.stop();print("async-qml-connection-test-ok")
+'''
+    )
+    assert result.returncode == 0, result.stderr
+    assert "async-qml-connection-test-ok" in result.stdout
+
+
+def test_agent_settings_show_only_fields_used_by_the_selected_engine() -> None:
+    root = Path(__file__).resolve().parents[1]
+    qml = (root / "lumina_lite/desktop/qml/views/SettingsView.qml").read_text(encoding="utf-8")
+    routing = (root / "lumina_lite/desktop/qml/views/ConnectionsView.qml").read_text(encoding="utf-8")
+    assert "agentEngine" not in qml
+    assert "cliExecutable" not in qml
+    assert "model: snapshot.agent.permission_options || []" in qml
+    assert 'objectName: "agentPermissionExplanation"' in qml
+    assert "root.selectedPermissionOption().detail" in qml
+    assert 'snapshot.agent.cli_id === "claude_code"' not in qml
+    assert "id: executionCli" in routing
+    assert "id: authMode" in routing
+    assert "id: executionAssignment" in routing
+    assert "id: installDialog" in routing
+    assert "bridge.installCli(root.pendingInstallCli)" in routing
+
+
+def test_connection_editor_uses_the_scroll_view_as_its_layout_boundary() -> None:
+    root = Path(__file__).resolve().parents[1]
+    qml = (root / "lumina_lite/desktop/qml/views/ConnectionsView.qml").read_text(encoding="utf-8")
+    assert "id: editorScroll" in qml
+    assert "width: editorScroll.availableWidth" in qml
+    assert "id: chatAssignment" in qml
+    assert "id: executionAssignment" in qml

@@ -27,7 +27,7 @@ def _context() -> CompanionContext:
 
 
 def _pack(message: str = "hello") -> ContextPack:
-    return ContextPack(memory_context="", recent_turns="", user_message=message)
+    return ContextPack(user_message=message)
 
 
 def _provider() -> OpenAICompatibleLLMProvider:

@@ -189,7 +189,7 @@ def test_runtime_injects_relationship_state_from_markdown_memory(tmp_path: Path)
     }
 
 
-def test_runtime_captures_companion_memory_after_completed_turn(tmp_path: Path) -> None:
+def test_runtime_does_not_curate_memory_after_single_completed_turn(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         desktop=DesktopSection(),
@@ -199,11 +199,7 @@ def test_runtime_captures_companion_memory_after_completed_turn(tmp_path: Path) 
         providers=ProvidersSection(stt="none", tts="none"),
     )
     events = EventBus()
-    captured_memory: list[dict[str, object]] = []
     finished_payloads: list[dict[str, object]] = []
-    events.subscribe(
-        lambda event: captured_memory.append(event.payload) if event.type is EventType.COMPANION_MEMORY_CAPTURED else None
-    )
     events.subscribe(
         lambda event: finished_payloads.append(event.payload) if event.type is EventType.ASSISTANT_MESSAGE_FINISHED else None
     )
@@ -227,39 +223,18 @@ def test_runtime_captures_companion_memory_after_completed_turn(tmp_path: Path) 
     )
 
     pack = memory.build_memory_context_pack("长期伙伴")
-    assert captured_memory
-    assert "我们这个项目追求" not in pack.profile
-    assert "我们这个项目追求" in pack.relationship
-    assert "长期伙伴" in pack.relationship
-    assert "用中文直接说重点" in pack.preferences
+    assert pack.full_text() == ""
     assert pack.instructions == ""
-    stored_items = memory.list_memory_items()
-    assert all(item["source"].startswith("turn_") for item in stored_items)
-    assert all(item["source"] != "companion_turn" for item in stored_items)
+    assert memory.list_memory_items() == []
     assert finished_payloads[-1]["content"] == "我在。"
     assert finished_payloads[-1]["text"] == "我在。"
     assert finished_payloads[-1]["emotion"] == "calm"
     assert finished_payloads[-1]["avatar_motion"] == "idle"
     assert finished_payloads[-1]["tts_style"] == "natural"
     assert finished_payloads[-1]["task_state"] == "chat_completed"
-    assert len(finished_payloads[-1]["memory_updates"]) == 3
-    assert str(captured_memory[-1]["source"]).startswith("turn_")
-    assert captured_memory[-1]["memory_ids"] == finished_payloads[-1]["memory_updates"]
-    assert captured_memory[-1]["categories"] == ["relationship", "relationship", "preference"]
-    assert finished_payloads[-1]["memory_update_categories"] == [
-        "relationship",
-        "relationship",
-        "preference",
-    ]
-    assert finished_payloads[-1]["memory_update_details"] == captured_memory[-1]["memory_updates"]
-    detail_contents = [
-        str(item.get("content") or "")
-        for item in finished_payloads[-1]["memory_update_details"]
-        if isinstance(item, dict)
-    ]
-    assert any("我们这个项目追求" in content for content in detail_contents)
-    assert any("长期伙伴" in content for content in detail_contents)
-    assert any("用中文直接说重点" in content for content in detail_contents)
+    assert finished_payloads[-1]["memory_updates"] == []
+    assert finished_payloads[-1]["memory_update_categories"] == []
+    assert finished_payloads[-1]["memory_update_details"] == []
 
 
 def test_runtime_uses_recent_user_state_memory_on_later_echo_turn(tmp_path: Path) -> None:
@@ -269,7 +244,7 @@ def test_runtime_uses_recent_user_state_memory_on_later_echo_turn(tmp_path: Path
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
     )
     events = EventBus()
@@ -297,8 +272,11 @@ def test_runtime_uses_recent_user_state_memory_on_later_echo_turn(tmp_path: Path
         providers=ProviderRegistry(config),
         avatar_director=AvatarDirector(events),
     )
+    runtime.create_memory_item(
+        category="episode",
+        content="用户状态：我最近总是焦虑，做项目时压力很大。",
+    )
 
-    runtime.submit_user_text("我最近总是焦虑，做项目时压力很大。")
     runtime.submit_user_text("下一步具体怎么做？")
 
     assert "我最近总是焦虑" in assessments[-1]["recent_user_state"]
@@ -314,7 +292,7 @@ def test_runtime_echo_uses_recent_episodes_on_later_turn_without_query_match(tmp
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
     )
     events = EventBus()
@@ -343,9 +321,10 @@ def test_runtime_echo_uses_recent_episodes_on_later_turn_without_query_match(tmp
         providers=ProviderRegistry(config),
         avatar_director=AvatarDirector(events),
     )
-    memory.record_task_result(
-        goal="整理项目状态",
-        result="Task memory summary:\n- Goal: 整理项目状态\n- Status: ok",
+    memory.create_memory_item(
+        category="episode",
+        content="共同任务摘要:\n- 完成了什么: 整理项目状态\n- 结果状态: 已完成\n- 下一步: 继续推进。",
+        source="llm_curator:test",
     )
 
     runtime.submit_user_text("我们现在做到哪了？")
@@ -359,7 +338,7 @@ def test_runtime_echo_uses_recent_episodes_on_later_turn_without_query_match(tmp
     assert "我会把最近记录当作接续线索，但不会假装一直在场。" in replies[-1]
     assert "我记得最近的重要进展：" in replies[-1]
     assert "整理项目状态" in replies[-1]
-    assert "Task memory summary" in replies[-1]
+    assert "共同任务摘要" in replies[-1]
 
     runtime.submit_user_text("那下一步呢？")
 
@@ -391,14 +370,10 @@ def test_runtime_memory_snapshot_exposes_structured_sections(tmp_path: Path) -> 
 
     runtime.create_memory_item(category="relationship", content="用户希望夜希像长期伙伴。")
     runtime.create_memory_item(category="preference", content="用户偏好中文和直接回答。")
-    memory.record_task_result(
-        goal="整理项目状态",
-        result=_summarize_task_result(
-            AgentTaskResult(
-                goal="整理项目状态",
-                results=[ActionResult(tool="read_text", ok=True, output="Status: ok")],
-            )
-        ),
+    memory.create_memory_item(
+        category="episode",
+        content="共同任务摘要:\n- 完成了什么: 整理项目状态\n- 结果状态: 已完成\n- 下一步: 继续推进。",
+        source="llm_curator:test",
     )
 
     snapshot = runtime.memory_snapshot()
@@ -419,7 +394,7 @@ def test_runtime_memory_snapshot_exposes_structured_sections(tmp_path: Path) -> 
 
 
 def test_memory_dialog_hides_markdown_metadata_in_readable_sections() -> None:
-    from lumina_lite.desktop.widgets.memory_dialog import _readable_memory_text
+    from lumina_lite.desktop.memory_presentation import readable_memory_text
 
     raw = """
 ## 2026-07-08 12:00 | relationship | confidence: 0.82
@@ -431,7 +406,7 @@ def test_memory_dialog_hides_markdown_metadata_in_readable_sections() -> None:
 关系定位：最终目标应该是构建一个有记忆、有温度的 AI 虚拟伴侣
 """
 
-    readable = _readable_memory_text(raw)
+    readable = readable_memory_text(raw)
 
     assert readable == "关系定位：最终目标应该是构建一个有记忆、有温度的 AI 虚拟伴侣"
     assert "mem_" not in readable
@@ -439,9 +414,18 @@ def test_memory_dialog_hides_markdown_metadata_in_readable_sections() -> None:
     assert "confidence:" not in readable
 
 
+def test_memory_item_preview_collapses_multiline_content_and_limits_length() -> None:
+    from lumina_lite.desktop.memory_presentation import memory_item_preview
+
+    assert memory_item_preview("Goal: check\n\nStatus: ok\n1. command: ok") == (
+        "Goal: check Status: ok 1. command: ok"
+    )
+    assert memory_item_preview("a" * 140, limit=12) == "a" * 11 + "…"
+
+
 def test_memory_dialog_formats_relationship_summary_separately() -> None:
     from lumina_lite.desktop.i18n import translator
-    from lumina_lite.desktop.widgets.memory_dialog import _format_memory_snapshot
+    from lumina_lite.desktop.memory_presentation import format_memory_snapshot
 
     snapshot = {
         "context": "",
@@ -463,7 +447,7 @@ def test_memory_dialog_formats_relationship_summary_separately() -> None:
         "episodes": "",
     }
 
-    formatted = _format_memory_snapshot(snapshot, translator("zh-CN").t)
+    formatted = format_memory_snapshot(snapshot, translator("zh-CN").t)
 
     assert "## 关系状态摘要" in formatted
     assert "## 关系状态卡片" in formatted
@@ -478,11 +462,11 @@ def test_memory_dialog_formats_relationship_summary_separately() -> None:
 
 def test_memory_dialog_labels_pending_items_with_confirmation_index() -> None:
     from lumina_lite.desktop.i18n import translator
-    from lumina_lite.desktop.widgets.memory_dialog import _format_memory_item_label
+    from lumina_lite.desktop.memory_presentation import format_memory_item_label
 
     tr = translator("zh-CN").t
 
-    first = _format_memory_item_label(
+    first = format_memory_item_label(
         {
             "category": "relationship",
             "status": "pending",
@@ -491,7 +475,7 @@ def test_memory_dialog_labels_pending_items_with_confirmation_index() -> None:
         pending_index=1,
         tr=tr,
     )
-    second = _format_memory_item_label(
+    second = format_memory_item_label(
         {
             "category": "relationship",
             "status": "pending",
@@ -500,7 +484,7 @@ def test_memory_dialog_labels_pending_items_with_confirmation_index() -> None:
         pending_index=2,
         tr=tr,
     )
-    active = _format_memory_item_label(
+    active = format_memory_item_label(
         {
             "category": "relationship",
             "status": "active",
@@ -511,7 +495,7 @@ def test_memory_dialog_labels_pending_items_with_confirmation_index() -> None:
 
     assert first == "relationship · 待确认 1 | 共同目标：第一条待确认。"
     assert second == "relationship · 待确认 2 | 共同目标：第二条待确认。"
-    archived = _format_memory_item_label(
+    archived = format_memory_item_label(
         {
             "category": "relationship",
             "status": "archived",
@@ -526,9 +510,9 @@ def test_memory_dialog_labels_pending_items_with_confirmation_index() -> None:
 
 def test_memory_dialog_shows_pending_relationship_explanation_in_detail() -> None:
     from lumina_lite.desktop.i18n import translator
-    from lumina_lite.desktop.widgets.memory_dialog import _format_memory_item_detail
+    from lumina_lite.desktop.memory_presentation import format_memory_item_detail
 
-    detail = _format_memory_item_detail(
+    detail = format_memory_item_detail(
         {
             "id": "mem_1",
             "category": "relationship",
@@ -555,7 +539,7 @@ def test_memory_dialog_shows_pending_relationship_explanation_in_detail() -> Non
 
 def test_memory_dialog_formats_recent_episodes_as_separate_snapshot_section() -> None:
     from lumina_lite.desktop.i18n import translator
-    from lumina_lite.desktop.widgets.memory_dialog import _format_memory_snapshot
+    from lumina_lite.desktop.memory_presentation import format_memory_snapshot
 
     snapshot = {
         "profile": "",
@@ -564,27 +548,28 @@ def test_memory_dialog_formats_recent_episodes_as_separate_snapshot_section() ->
         "instructions": "",
         "session_resume_hint": "整理项目状态；下一步：继续推进。",
         "recent_episodes": """
-## 2026-07-08 12:00 | task | confidence: 1.00
+## 2026-07-08 12:00 | episode | confidence: 0.90
 
 - id: mem_20260708_120000_000001
-- source: agent_task
+- source: llm_curator:test
 - status: active
-- episode_type: task_result
+- episode_type: common_experience
 
-Task memory summary:
-- Goal: 整理项目状态
-- Status: ok
+共同任务摘要:
+- 完成了什么: 整理项目状态
+- 结果状态: 已完成
+- 下一步: 继续推进。
 """,
         "episodes": "",
         "context": "",
     }
 
-    formatted = _format_memory_snapshot(snapshot, translator("zh-CN").t)
+    formatted = format_memory_snapshot(snapshot, translator("zh-CN").t)
 
-    assert "## 最近重要事件" in formatted
+    assert "## 最近事件" in formatted
     assert "## 本次接续线索" in formatted
     assert "整理项目状态；下一步：继续推进。" in formatted
-    assert "Task memory summary:" in formatted
+    assert "共同任务摘要:" in formatted
     assert "整理项目状态" in formatted
     assert "mem_20260708" not in formatted
     assert "source:" not in formatted
@@ -594,9 +579,9 @@ Task memory summary:
 
 def test_memory_dialog_formats_selected_memory_item_details() -> None:
     from lumina_lite.desktop.i18n import translator
-    from lumina_lite.desktop.widgets.memory_dialog import _format_memory_item_detail
+    from lumina_lite.desktop.memory_presentation import format_memory_item_detail
 
-    detail = _format_memory_item_detail(
+    detail = format_memory_item_detail(
         {
             "id": "mem_20260708_120000_000001",
             "category": "relationship",
@@ -618,19 +603,18 @@ def test_memory_dialog_formats_selected_memory_item_details() -> None:
 
 
 def test_memory_dialog_filters_memory_items_by_category() -> None:
-    from lumina_lite.desktop.widgets.memory_dialog import _filter_memory_items
+    from lumina_lite.desktop.memory_presentation import filter_memory_items
 
     items = [
         {"id": "mem_1", "category": "relationship", "status": "active"},
         {"id": "mem_2", "category": "preference", "status": "pending"},
         {"id": "mem_3", "category": "relationship", "status": "archived"},
-        {"id": "mem_4", "category": "task", "status": "active"},
+        {"id": "mem_4", "category": "episode", "status": "active"},
     ]
 
-    assert _filter_memory_items(items, category="") == items
-    assert [item["id"] for item in _filter_memory_items(items, category="relationship")] == ["mem_1", "mem_3"]
-    assert [item["id"] for item in _filter_memory_items(items, category="task")] == ["mem_4"]
-    assert _filter_memory_items(items, category="episode") == []
+    assert filter_memory_items(items, category="") == items
+    assert [item["id"] for item in filter_memory_items(items, category="relationship")] == ["mem_1", "mem_3"]
+    assert [item["id"] for item in filter_memory_items(items, category="episode")] == ["mem_4"]
 
 
 def test_memory_items_can_include_archived_when_explicitly_requested(tmp_path: Path) -> None:
@@ -743,7 +727,7 @@ def test_control_window_formats_all_context_pack_phases_in_turn_state_history() 
                     "previews": {"relationship_context": "关系角色：长期伙伴"},
                 },
                 {
-                    "phase": "agent_planner",
+                    "phase": "execution_cli",
                     "intent": "agent_request",
                     "emotion": "focused",
                     "user_message_chars": 15,
@@ -754,7 +738,7 @@ def test_control_window_formats_all_context_pack_phases_in_turn_state_history() 
             ],
             "agent_decisions": [
                 {
-                    "source": "agent_planner",
+                    "source": "execution_cli",
                     "mode": "agent",
                     "goal": "创建计划文件",
                     "action_count": 1,
@@ -770,7 +754,7 @@ def test_control_window_formats_all_context_pack_phases_in_turn_state_history() 
     assert "阶段: chat" in text
     assert "- relationship_context: 有, 42 字" in text
     assert "进入模型的上下文 2" in text
-    assert "阶段: agent_planner" in text
+    assert "阶段: execution_cli" in text
     assert "- capability_boundary: 有, 56 字" in text
     assert "默认作为普通陪伴聊天回应" in text
 
@@ -1045,18 +1029,12 @@ def test_markdown_memory_store_updates_exact_memory_id_only(tmp_path: Path) -> N
     assert items[second_id]["content"] == "第十条记忆。"
 
 
-def test_companion_memory_correction_archives_old_item_and_records_replacement(tmp_path: Path) -> None:
-    from lumina_lite.companion.assessment import assess_companion_turn
+def test_llm_curator_updates_existing_memory_from_batch_evidence(tmp_path: Path) -> None:
+    import threading
+
+    from lumina_lite.memory.curator import MemoryCurator
 
     events = EventBus()
-    archived_events: list[dict[str, object]] = []
-    captured_events: list[dict[str, object]] = []
-    events.subscribe(
-        lambda event: archived_events.append(event.payload) if event.type is EventType.MEMORY_ITEM_ARCHIVED else None
-    )
-    events.subscribe(
-        lambda event: captured_events.append(event.payload) if event.type is EventType.COMPANION_MEMORY_CAPTURED else None
-    )
     memory = MemoryService(
         store=MarkdownMemoryStore(tmp_path / "memory"),
         event_bus=events,
@@ -1067,41 +1045,35 @@ def test_companion_memory_correction_archives_old_item_and_records_replacement(t
         content="关系定位：Lumina Lite 的方向是通用 Agent。",
         source="manual",
     )
-    user_message = "纠正一下，不是通用 Agent，是有记忆、有温度的虚拟伴侣。"
-    assessment = assess_companion_turn(user_message, agent_enabled=False)
-
-    captures = memory.capture_companion_turn_memory(
-        user_message=user_message,
-        assistant_message="我会按新的方向记。",
-        assessment=assessment,
-        source="turn_correction",
+    context = CompanionContext("tester", "Tester", "yexi", "session")
+    turn_id = memory.record_turn(
+        context=context,
+        user_message="纠正一下，不是通用 Agent，是有记忆、有温度的虚拟伴侣。",
+        assistant_message="明白。",
     )
-    pack = memory.build_memory_context_pack("虚拟伴侣")
-    active_items = memory.list_memory_items()
-    relationship_source = (tmp_path / "memory" / "items" / "relationship" / f"{old_id}.md").read_text(encoding="utf-8")
-
-    assert archived_events[-1]["memory_id"] == old_id
-    assert captures[0].category == "relationship"
-    assert captures[0].source == "turn_correction"
-    assert "有记忆、有温度的虚拟伴侣" in captures[0].content
-    assert active_items == [
-        {
-            "id": captures[0].memory_id,
-            "category": "relationship",
-            "status": "active",
-            "source": "turn_correction",
+    provider = MemoryCuratorLLMProvider(
+        [json.dumps({"operations": [{
+            "action": "update",
+            "memory_id": old_id,
             "content": "关系定位：Lumina Lite 的方向是有记忆、有温度的虚拟伴侣。",
-        }
-    ]
+            "evidence_turn_ids": [turn_id],
+            "reason": "用户明确纠正了旧方向",
+        }]}, ensure_ascii=False)]
+    )
+    curator = MemoryCurator(memory=memory, provider=provider, llm_lock=threading.RLock())
+
+    assert curator.process_available(context, force=True) == 1
+    pack = memory.build_memory_context_pack("虚拟伴侣")
+
     assert "通用 Agent" not in pack.relationship
     assert "有记忆、有温度的虚拟伴侣" in pack.relationship
-    assert f'"id":"{old_id}"' in relationship_source
-    assert '"status":"archived"' in relationship_source
-    assert captured_events[-1]["memory_ids"] == [captures[0].memory_id]
+    assert memory.list_memory_items()[0]["id"] == old_id
 
 
-def test_relationship_change_memory_is_pending_until_confirmed(tmp_path: Path) -> None:
-    from lumina_lite.companion.assessment import assess_companion_turn
+def test_llm_curator_relationship_change_is_pending_until_confirmed(tmp_path: Path) -> None:
+    import threading
+
+    from lumina_lite.memory.curator import MemoryCurator
 
     events = EventBus()
     pending_events: list[dict[str, object]] = []
@@ -1122,45 +1094,45 @@ def test_relationship_change_memory_is_pending_until_confirmed(tmp_path: Path) -
         content="关系定位：当前方向是长期伙伴。",
         source="manual",
     )
-    user_message = "我们这个项目新的方向改成有记忆、有温度的 AI 虚拟伴侣。"
-    assessment = assess_companion_turn(user_message, agent_enabled=False)
+    context = CompanionContext("tester", "Tester", "yexi", "session")
+    turn_id = memory.record_turn(
+        context=context,
+        user_message="我们这个项目新的方向改成有记忆、有温度的 AI 虚拟伴侣。",
+        assistant_message="我先把这个作为待确认的关系变化记下。",
+    )
+    provider = MemoryCuratorLLMProvider(
+        [json.dumps({"operations": [{
+            "action": "create",
+            "category": "relationship",
+            "content": "关系定位：新的方向是有记忆、有温度的 AI 虚拟伴侣。",
+            "evidence_turn_ids": [turn_id],
+            "reason": "用户明确提出新的关系方向",
+        }]}, ensure_ascii=False)]
+    )
+    curator = MemoryCurator(memory=memory, provider=provider, llm_lock=threading.RLock())
 
-    captures = memory.capture_companion_turn_memory(
-        user_message=user_message,
-        assistant_message="我先把这个作为待确认的关系变化记下。",
-        assessment=assessment,
-        source="turn_change",
-    )
-    duplicate_captures = memory.capture_companion_turn_memory(
-        user_message=user_message,
-        assistant_message="我先把这个作为待确认的关系变化记下。",
-        assessment=assessment,
-        source="turn_change_again",
-    )
+    assert curator.process_available(context, force=True) == 1
+    captures = [item for item in memory.list_memory_items(include_pending=True) if item["status"] == "pending"]
 
     assert captures
-    assert duplicate_captures == []
-    assert captures[0].category == "relationship"
-    assert captures[0].status == "pending"
-    assert captures[0].explanation == "这看起来会调整已有关系记忆；确认后才进入上下文，不确认就不会影响后续回应。"
-    assert pending_events[-1]["memory_id"] == captures[0].memory_id
+    assert captures[0]["category"] == "relationship"
+    assert captures[0]["status"] == "pending"
+    assert pending_events[-1]["memory_id"] == captures[0]["id"]
     assert "有记忆、有温度" not in memory.build_memory_context_pack("虚拟伴侣").relationship
-    pending_items = [
-        item for item in memory.list_memory_items(include_pending=True) if item["id"] == captures[0].memory_id
-    ]
+    pending_items = [item for item in memory.list_memory_items(include_pending=True) if item["id"] == captures[0]["id"]]
     assert [item["status"] for item in pending_items] == ["pending"]
-    assert pending_items[0]["explanation"] == captures[0].explanation
+    assert pending_items[0]["explanation"] == "这看起来会调整已有关系记忆；确认后才进入上下文，不确认就不会影响后续回应。"
     assert pending_items[0]["related_active"] == "当前已启用关系：关系定位：当前方向是长期伙伴。"
     assert pending_items[0]["current_relationship"] == "关系定位：当前方向是长期伙伴。"
     assert "有记忆、有温度" in pending_items[0]["pending_relationship"]
 
-    assert memory.confirm_memory_item(captures[0].memory_id) is True
+    assert memory.confirm_memory_item(captures[0]["id"]) is True
 
     pack = memory.build_memory_context_pack("虚拟伴侣")
 
-    assert confirmed_events[-1]["memory_id"] == captures[0].memory_id
+    assert confirmed_events[-1]["memory_id"] == captures[0]["id"]
     assert "有记忆、有温度" in pack.relationship
-    assert [item["status"] for item in memory.list_memory_items() if item["id"] == captures[0].memory_id] == ["active"]
+    assert [item["status"] for item in memory.list_memory_items() if item["id"] == captures[0]["id"]] == ["active"]
 
 
 def test_memory_service_confirms_latest_pending_memory(tmp_path: Path) -> None:
@@ -1354,9 +1326,13 @@ def test_memory_archive_filters_episode_search_results(tmp_path: Path) -> None:
         recent_turn_limit=20,
     )
 
-    memory_id = memory.record_task_result(goal="检查项目", result="Status: ok")
+    memory_id = memory.create_memory_item(
+        category="episode",
+        content="共同任务摘要:\n- 完成了什么: 检查项目\n- 结果状态: 已完成",
+        source="llm_curator:test",
+    )
 
-    assert "Status: ok" in memory.build_memory_context_pack("检查项目").episodes
+    assert "结果状态: 已完成" in memory.build_memory_context_pack("检查项目").episodes
     assert memory.archive_memory_item(memory_id) is True
     assert memory.build_memory_context_pack("检查项目").episodes == ""
 
@@ -1538,15 +1514,12 @@ def test_runtime_confirms_pending_memory_from_chat_message(tmp_path: Path) -> No
     events = EventBus()
     replies: list[str] = []
     finished_payloads: list[dict[str, object]] = []
-    captured_memory: list[dict[str, object]] = []
     confirmed_events: list[dict[str, object]] = []
 
     def capture(event) -> None:
         if event.type is EventType.ASSISTANT_MESSAGE_FINISHED:
             finished_payloads.append(event.payload)
             replies.append(str(event.payload.get("content") or ""))
-        if event.type is EventType.COMPANION_MEMORY_CAPTURED:
-            captured_memory.append(event.payload)
         if event.type is EventType.MEMORY_ITEM_CONFIRMED:
             confirmed_events.append(event.payload)
 
@@ -1575,7 +1548,6 @@ def test_runtime_confirms_pending_memory_from_chat_message(tmp_path: Path) -> No
     assert confirmed_events[-1]["memory_id"] == pending_id
     assert finished_payloads[-1]["task_state"] == "memory_confirmed"
     assert finished_payloads[-1]["memory_updates"] == []
-    assert captured_memory == []
     assert "我已经确认这条关系记忆" in replies[-1]
     assert "有记忆、有温度" in runtime.memory_snapshot()["relationship"]
     assert runtime.memory_items()[0]["id"] == pending_id
@@ -1694,15 +1666,12 @@ def test_runtime_rejects_pending_memory_from_chat_message(tmp_path: Path) -> Non
     events = EventBus()
     replies: list[str] = []
     finished_payloads: list[dict[str, object]] = []
-    captured_memory: list[dict[str, object]] = []
     archived_events: list[dict[str, object]] = []
 
     def capture(event) -> None:
         if event.type is EventType.ASSISTANT_MESSAGE_FINISHED:
             finished_payloads.append(event.payload)
             replies.append(str(event.payload.get("content") or ""))
-        if event.type is EventType.COMPANION_MEMORY_CAPTURED:
-            captured_memory.append(event.payload)
         if event.type is EventType.MEMORY_ITEM_ARCHIVED:
             archived_events.append(event.payload)
 
@@ -1731,7 +1700,6 @@ def test_runtime_rejects_pending_memory_from_chat_message(tmp_path: Path) -> Non
     assert archived_events[-1]["memory_id"] == pending_id
     assert finished_payloads[-1]["task_state"] == "memory_rejected"
     assert finished_payloads[-1]["memory_updates"] == []
-    assert captured_memory == []
     assert "我已经不采用这条待确认的关系记忆" in replies[-1]
     assert "这条不要进入上下文" not in runtime.memory_snapshot()["relationship"]
     assert runtime.memory_items(include_pending=True) == []
@@ -1834,13 +1802,14 @@ def test_runtime_rejects_all_pending_memory_from_chat_message(tmp_path: Path) ->
     assert "第二条待确认" not in runtime.memory_snapshot()["relationship"]
 
 
-def test_runtime_correction_turn_archives_conflicting_relationship_memory(tmp_path: Path) -> None:
+def test_runtime_correction_turn_waits_for_batch_curation(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         desktop=DesktopSection(),
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
     )
     events = EventBus()
@@ -1874,12 +1843,11 @@ def test_runtime_correction_turn_archives_conflicting_relationship_memory(tmp_pa
     snapshot = runtime.memory_snapshot()
     active_items = runtime.memory_items()
 
-    assert archived_events[-1]["memory_id"] == old_id
-    assert "通用 Agent" not in snapshot["relationship"]
-    assert "有记忆、有温度的虚拟伴侣" in snapshot["relationship"]
-    assert [item["content"] for item in active_items] == ["关系定位：Lumina Lite 的方向是有记忆、有温度的虚拟伴侣。"]
-    assert finished_payloads[-1]["memory_update_categories"] == ["relationship"]
-    assert finished_payloads[-1]["memory_update_details"][0]["content"] == active_items[0]["content"]
+    assert archived_events == []
+    assert "通用 Agent" in snapshot["relationship"]
+    assert "有记忆、有温度的虚拟伴侣" not in snapshot["relationship"]
+    assert [item["id"] for item in active_items] == [old_id]
+    assert finished_payloads[-1]["memory_update_categories"] == []
 
 
 def test_memory_context_pack_ignores_empty_stable_template_headings(tmp_path: Path) -> None:
@@ -1898,49 +1866,45 @@ def test_memory_context_pack_ignores_empty_stable_template_headings(tmp_path: Pa
     assert pack.full_text() == ""
 
 
-def test_memory_rolls_task_results_into_phase_episode(tmp_path: Path) -> None:
+def test_memory_records_curated_events_as_individual_episodes(tmp_path: Path) -> None:
     memory = MemoryService(
         store=MarkdownMemoryStore(tmp_path / "memory"),
         event_bus=EventBus(),
         recent_turn_limit=20,
     )
 
-    task_ids = [
-        memory.record_task_result(
-            goal="检查项目状态",
-            result="共同任务摘要:\n- 结果状态: 已完成\n- 下一步: 继续整理文档。",
+    episode_ids = [
+        memory.create_memory_item(
+            category="episode",
+            content="共同任务摘要:\n- 完成了什么: 检查项目状态\n- 结果状态: 已完成\n- 下一步: 继续整理文档。",
+            source="llm_curator:test",
         ),
-        memory.record_task_result(
-            goal="整理伴侣路线图",
-            result="共同任务摘要:\n- 结果状态: 已完成\n- 下一步: 继续补阶段记忆。",
+        memory.create_memory_item(
+            category="episode",
+            content="共同任务摘要:\n- 完成了什么: 整理伴侣路线图\n- 结果状态: 已完成\n- 下一步: 继续补阶段记忆。",
+            source="llm_curator:test",
         ),
-        memory.record_task_result(
-            goal="确认记忆面板状态",
-            result="共同任务摘要:\n- 结果状态: 已完成\n- 下一步: 继续检查 UI 呈现。",
+        memory.create_memory_item(
+            category="episode",
+            content="共同任务摘要:\n- 完成了什么: 确认记忆面板状态\n- 结果状态: 已完成\n- 下一步: 继续检查 UI 呈现。",
+            source="llm_curator:test",
         ),
     ]
 
     active_items = memory.list_memory_items()
-    task_items = [item for item in active_items if item["category"] == "task"]
-    phase_items = [item for item in active_items if item["source"] == "task_phase_summary"]
+    episode_items = [item for item in active_items if item["category"] == "episode"]
     pack = memory.build_memory_context_pack("阶段任务")
     content = "\n".join(path.read_text(encoding="utf-8") for path in (tmp_path / "memory" / "items").glob("*/*.md"))
 
-    assert task_items == []
-    assert len(phase_items) == 1
-    assert phase_items[0]["episode_type"] == "phase_milestone"
-    assert "阶段任务摘要：" in phase_items[0]["content"]
-    assert "检查项目状态" in phase_items[0]["content"]
-    assert "整理伴侣路线图" in phase_items[0]["content"]
-    assert "确认记忆面板状态" in phase_items[0]["content"]
-    assert "继续整理文档" in phase_items[0]["content"]
-    assert all(task_id in phase_items[0]["content"] for task_id in task_ids)
-    assert "阶段任务摘要：" in pack.episodes
+    assert len(episode_items) == 3
+    assert all(item["episode_type"] == "common_experience" for item in episode_items)
+    assert all(item["source"] == "llm_curator:test" for item in episode_items)
+    assert all(episode_id.startswith("mem_") for episode_id in episode_ids)
     assert "检查项目状态" in pack.episodes
     assert "确认记忆面板状态" in pack.recent_episodes
-    assert content.count('"status":"archived"') == 3
-    assert '"source":"task_phase_summary"' in content
-    assert '"episode_type":"phase_milestone"' in content
+    assert '"category":"task"' not in content
+    assert '"source":"agent_task"' not in content
+    assert "run_command" not in content
 
 
 def test_recent_episodes_feed_later_context_without_query_match(tmp_path: Path) -> None:
@@ -1960,14 +1924,10 @@ def test_recent_episodes_feed_later_context_without_query_match(tmp_path: Path) 
         recent_turn_limit=20,
     )
 
-    memory.record_task_result(
-        goal="整理项目状态",
-        result=_summarize_task_result(
-            AgentTaskResult(
-                goal="整理项目状态",
-                results=[ActionResult(tool="read_text", ok=True, output="Status: ok")],
-            )
-        ),
+    memory.create_memory_item(
+        category="episode",
+        content="共同任务摘要:\n- 完成了什么: 整理项目状态\n- 结果状态: 已完成\n- 下一步: 可以基于这个结果继续推进。",
+        source="llm_curator:test",
     )
 
     memory_pack = memory.build_memory_context_pack("我们现在做到哪了")
@@ -1979,7 +1939,7 @@ def test_recent_episodes_feed_later_context_without_query_match(tmp_path: Path) 
     assert "下一步：可以基于这个结果继续推进。" in memory_pack.session_resume_hint()
     assert "mem_" not in memory_pack.session_resume_hint()
     assert "source:" not in memory_pack.session_resume_hint()
-    assert "Task memory summary:" in memory_pack.recent_episodes
+    assert "Task memory summary:" not in memory_pack.recent_episodes
     assert "mem_" not in memory_pack.recent_episodes
     assert "agent_task" not in memory_pack.recent_episodes
     assert "status: active" not in memory_pack.recent_episodes
@@ -1989,34 +1949,30 @@ def test_recent_episodes_feed_later_context_without_query_match(tmp_path: Path) 
     assert "- 完成了什么: 整理项目状态" in context_pack.episodes_context
     assert "- 下一步: 可以基于这个结果继续推进。" in context_pack.episodes_context
     assert "整理项目状态" in context_pack.episodes_context
-    assert "整理项目状态" in context_pack.memory_context
-    assert "Task memory summary:" in context_pack.episodes_context
-    assert "- Goal: 整理项目状态" in context_pack.episodes_context
-    assert "- Status: ok" in context_pack.episodes_context
+    assert "Task memory summary:" not in context_pack.episodes_context
     assert "mem_" not in context_pack.episodes_context
     assert "source:" not in context_pack.episodes_context
     assert "status: active" not in context_pack.episodes_context
     assert "episode_type:" not in context_pack.episodes_context
     assert "confidence:" not in context_pack.episodes_context
-    assert "mem_" not in context_pack.memory_context
-    assert "source:" not in context_pack.memory_context
-    assert "status: active" not in context_pack.memory_context
-    assert "episode_type:" not in context_pack.memory_context
-    assert "confidence:" not in context_pack.memory_context
     assert "mem_" not in memory_pack.prompt_full_text()
     assert "source:" not in memory_pack.prompt_full_text()
     assert "status: active" not in memory_pack.prompt_full_text()
     assert "confidence:" not in memory_pack.prompt_full_text()
 
 
-def test_recent_episodes_ignore_archived_task_memory(tmp_path: Path) -> None:
+def test_recent_episodes_ignore_archived_curated_episode(tmp_path: Path) -> None:
     memory = MemoryService(
         store=MarkdownMemoryStore(tmp_path / "memory"),
         event_bus=EventBus(),
         recent_turn_limit=20,
     )
 
-    memory_id = memory.record_task_result(goal="整理项目状态", result="Status: ok")
+    memory_id = memory.create_memory_item(
+        category="episode",
+        content="共同任务摘要:\n- 完成了什么: 整理项目状态\n- 结果状态: 已完成",
+        source="llm_curator:test",
+    )
     assert "整理项目状态" in memory.build_memory_context_pack("完全无关").recent_episodes
 
     assert memory.archive_memory_item(memory_id) is True
@@ -2044,7 +2000,11 @@ def test_memory_context_pack_keeps_companion_memory_sections_separate(tmp_path: 
     memory.create_memory_item(category="relationship", content="用户希望夜希像长期伙伴。")
     memory.create_memory_item(category="preference", content="用户偏好中文、直接、温暖。")
     memory.create_memory_item(category="instruction", content="重要任务先解释边界。")
-    memory.record_task_result(goal="检查项目", result="Status: ok")
+    memory.create_memory_item(
+        category="episode",
+        content="共同任务摘要:\n- 完成了什么: 检查项目\n- 结果状态: 已完成",
+        source="llm_curator:test",
+    )
     memory.record_turn(context=context, user_message="今天有点累", assistant_message="先慢一点。")
 
     pack = memory.build_memory_context_pack("检查项目")
@@ -2053,8 +2013,8 @@ def test_memory_context_pack_keeps_companion_memory_sections_separate(tmp_path: 
     assert "长期伙伴" in pack.relationship
     assert "中文、直接、温暖" in pack.preferences
     assert "先解释边界" in pack.instructions
-    assert "Status: ok" in pack.episodes
-    assert "今天有点累" in pack.recent_turns
+    assert "结果状态: 已完成" in pack.episodes
+    assert "今天有点累" in memory.list_recent_turns(1)[0]["user_message"]
     assert "长期伙伴" in pack.full_text()
 
 
@@ -2107,7 +2067,6 @@ def test_relationship_context_uses_card_and_summary_without_losing_full_snapshot
     assert "关系细节:" in context_pack.relationship_context
     assert len(pack.relationship_summary) <= 700
     assert context_pack.relationship_context == pack.prompt_relationship_text()
-    assert "第 0 条相处约定" not in context_pack.memory_context
     assert "第 0 条相处约定" not in context_pack.relationship_context
 
 
@@ -2172,129 +2131,253 @@ def test_relationship_prompt_text_groups_long_term_relationship_state(tmp_path: 
     assert context_pack.relationship_context == pack.prompt_relationship_text()
 
 
-def test_memory_captures_stable_companion_candidates_once(tmp_path: Path) -> None:
-    from lumina_lite.companion.assessment import assess_companion_turn
+def test_memory_curator_waits_for_twenty_unprocessed_turns(tmp_path: Path) -> None:
+    import threading
 
-    events = EventBus()
+    from lumina_lite.memory.curator import MemoryCurator
+
     memory = MemoryService(
         store=MarkdownMemoryStore(tmp_path / "memory"),
+        event_bus=EventBus(),
+        recent_turn_limit=20,
+    )
+    context = CompanionContext("tester", "Tester", "yexi", "session")
+    for index in range(19):
+        memory.record_turn(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
+    provider = MemoryCuratorLLMProvider(['{"operations":[]}'])
+    curator = MemoryCurator(memory=memory, provider=provider, llm_lock=threading.RLock())
+
+    assert curator.process_available(context, force=False) == 0
+    assert provider.packs == []
+
+    memory.record_turn(context=context, user_message="用户 19", assistant_message="回复 19")
+
+    assert curator.process_available(context, force=False) == 20
+    assert len(provider.packs) == 1
+    assert curator.pending_turn_count() == 0
+
+
+def test_memory_curator_startup_force_processes_partial_batch(tmp_path: Path) -> None:
+    import threading
+
+    from lumina_lite.memory.curator import MemoryCurator
+
+    memory = MemoryService(
+        store=MarkdownMemoryStore(tmp_path / "memory"),
+        event_bus=EventBus(),
+        recent_turn_limit=20,
+    )
+
+    context = CompanionContext("tester", "Tester", "yexi", "session")
+    for index in range(3):
+        memory.record_turn(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
+    provider = MemoryCuratorLLMProvider(['{"operations":[]}'])
+    curator = MemoryCurator(memory=memory, provider=provider, llm_lock=threading.RLock())
+
+    assert curator.process_available(context, force=True) == 3
+    assert len(provider.packs) == 1
+    assert curator.pending_turn_count() == 0
+
+
+def test_runtime_start_immediately_processes_any_pending_memory_batch(tmp_path: Path) -> None:
+    config = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        desktop=DesktopSection(),
+        companion=CompanionSection(user_name="Tester"),
+        memory=MemorySection(path=tmp_path / "memory"),
+        audio=AudioSection(),
+        providers=ProvidersSection(stt="none", tts="none"),
+    )
+    events = EventBus()
+    memory = MemoryService(
+        store=MarkdownMemoryStore(config.memory.path),
         event_bus=events,
         recent_turn_limit=20,
     )
-    message = "我们这个项目追求有记忆、有温度的 AI 虚拟伴侣，我希望你以后像长期伙伴，默认用中文直接说重点。"
-    assessment = assess_companion_turn(message, agent_enabled=False)
-
-    first_ids = memory.capture_companion_turn_memory(
-        user_message=message,
-        assistant_message="我会按这个方向记住。",
-        assessment=assessment,
+    context = CompanionContext("tester", "Tester", "yexi", "old-session")
+    for index in range(3):
+        memory.record_turn(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
+    providers = ProviderRegistry(config)
+    provider = MemoryBatchRuntimeLLMProvider()
+    providers.llm = provider
+    runtime = CompanionRuntime(
+        config_service=ConfigService.in_memory(config),
+        event_bus=events,
+        memory=memory,
+        providers=providers,
+        avatar_director=AvatarDirector(events),
     )
-    second_ids = memory.capture_companion_turn_memory(
-        user_message=message,
-        assistant_message="我会按这个方向记住。",
-        assessment=assessment,
+
+    try:
+        runtime.start()
+        deadline = time.time() + 3
+        while runtime._memory_curator.pending_turn_count() and time.time() < deadline:
+            time.sleep(0.01)
+
+        assert runtime._memory_curator.pending_turn_count() == 0
+        assert len(provider.curator_packs) == 1
+    finally:
+        runtime.shutdown()
+
+
+def test_runtime_triggers_memory_curation_when_twentieth_turn_finishes(tmp_path: Path) -> None:
+    config = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        desktop=DesktopSection(),
+        companion=CompanionSection(user_name="Tester"),
+        memory=MemorySection(path=tmp_path / "memory"),
+        audio=AudioSection(),
+        providers=ProvidersSection(stt="none", tts="none"),
     )
-    pack = memory.build_memory_context_pack("长期伙伴")
+    events = EventBus()
+    memory = MemoryService(
+        store=MarkdownMemoryStore(config.memory.path),
+        event_bus=events,
+        recent_turn_limit=20,
+    )
+    context = CompanionContext("tester", "Tester", "yexi", "old-session")
+    for index in range(19):
+        memory.record_turn(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
+    providers = ProviderRegistry(config)
+    provider = MemoryBatchRuntimeLLMProvider()
+    providers.llm = provider
+    runtime = CompanionRuntime(
+        config_service=ConfigService.in_memory(config),
+        event_bus=events,
+        memory=memory,
+        providers=providers,
+        avatar_director=AvatarDirector(events),
+    )
 
-    assert len(first_ids) == 3
-    assert second_ids == []
-    assert first_ids[0].memory_id.startswith("mem_")
-    assert [item.category for item in first_ids] == ["relationship", "relationship", "preference"]
-    assert first_ids[0].source == "companion_turn"
-    assert "我们这个项目追求" in first_ids[0].content
-    assert "长期伙伴" in first_ids[1].content
-    assert pack.profile == ""
-    assert "关系定位：" in pack.relationship
-    assert "我们这个项目追求" in pack.relationship
-    assert "长期伙伴" in pack.relationship
-    assert "用户偏好：" in pack.preferences
-    assert pack.instructions == ""
+    try:
+        runtime.submit_user_text("第 20 轮")
+        deadline = time.time() + 3
+        while runtime._memory_curator.pending_turn_count() and time.time() < deadline:
+            time.sleep(0.01)
+
+        assert runtime._memory_curator.pending_turn_count() == 0
+        assert len(provider.curator_packs) == 1
+    finally:
+        runtime.shutdown()
 
 
-def test_memory_only_captures_explicit_long_term_instructions(tmp_path: Path) -> None:
-    from lumina_lite.companion.assessment import assess_companion_turn
+def test_memory_curator_failure_does_not_advance_cursor(tmp_path: Path) -> None:
+    import threading
+
+    from lumina_lite.memory.curator import MemoryCurator
 
     memory = MemoryService(
         store=MarkdownMemoryStore(tmp_path / "memory"),
         event_bus=EventBus(),
         recent_turn_limit=20,
     )
-
-    casual_message = "我今天不要聊工作，只想休息。"
-    memory.capture_companion_turn_memory(
-        user_message=casual_message,
-        assistant_message="好，先休息。",
-        assessment=assess_companion_turn(casual_message, agent_enabled=False),
+    context = CompanionContext("tester", "Tester", "yexi", "session")
+    for index in range(2):
+        memory.record_turn(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
+    curator = MemoryCurator(
+        memory=memory,
+        provider=MemoryCuratorLLMProvider(["not json"]),
+        llm_lock=threading.RLock(),
     )
-    assert memory.build_memory_context_pack("休息").instructions == ""
 
-    explicit_message = "以后请先安静听我说完，再给建议。"
-    memory.capture_companion_turn_memory(
-        user_message=explicit_message,
-        assistant_message="我会记住这个相处方式。",
-        assessment=assess_companion_turn(explicit_message, agent_enabled=False),
-    )
-    assert "先安静听我说完" in memory.build_memory_context_pack("建议").instructions
+    assert curator.process_available(context, force=True) == 0
+    assert curator.pending_turn_count() == 2
+    assert not (tmp_path / "memory" / "curation" / "state.json").exists()
 
 
-def test_memory_captures_persistent_user_state_as_episode_even_with_instruction(tmp_path: Path) -> None:
-    from lumina_lite.companion.assessment import assess_companion_turn
+def test_memory_curator_creates_only_llm_planned_memory(tmp_path: Path) -> None:
+    import threading
+
+    from lumina_lite.memory.curator import MemoryCurator
 
     memory = MemoryService(
         store=MarkdownMemoryStore(tmp_path / "memory"),
         event_bus=EventBus(),
         recent_turn_limit=20,
     )
-    message = "我最近总是焦虑，做项目时压力很大。以后请先安静听我说完，再给建议。"
-
-    captures = memory.capture_companion_turn_memory(
-        user_message=message,
-        assistant_message="我先听你说完，再一起收口下一步。",
-        assessment=assess_companion_turn(message, agent_enabled=False),
-    )
-    pack = memory.build_memory_context_pack("焦虑")
-
-    assert [item.category for item in captures] == ["instruction", "episode"]
-    episode_items = [item for item in memory.list_memory_items() if item.get("category") == "episode"]
-    assert episode_items[0]["episode_type"] == "common_experience"
-    assert "先安静听我说完" in pack.instructions
-    assert "用户状态：我最近总是焦虑" in pack.episodes
-    assert "当时回应：我先听你说完" in pack.episodes
-    assert "episode_type:" not in pack.prompt_episodes_text()
-
-
-def test_memory_captures_interaction_feedback_as_relationship(tmp_path: Path) -> None:
-    from lumina_lite.companion.assessment import assess_companion_turn
-
-    memory = MemoryService(
-        store=MarkdownMemoryStore(tmp_path / "memory"),
-        event_bus=EventBus(),
-        recent_turn_limit=20,
-    )
-    message = "你刚才太像工单了，没有接住我的状态。"
-
-    captures = memory.capture_companion_turn_memory(
-        user_message=message,
+    context = CompanionContext("tester", "Tester", "yexi", "session")
+    turn_id = memory.record_turn(
+        context=context,
+        user_message="你刚才太像工单了，没有接住我的状态。",
         assistant_message="收到，我会先接住你，再推进。",
-        assessment=assess_companion_turn(message, agent_enabled=False),
     )
-    pack = memory.build_memory_context_pack("工单")
+    response = json.dumps({"operations": [{
+        "action": "create",
+        "category": "preference",
+        "content": "用户希望回应先承接情绪，不要像工单。",
+        "evidence_turn_ids": [turn_id],
+        "reason": "用户给出了明确且可能长期有效的互动反馈",
+    }]}, ensure_ascii=False)
+    curator = MemoryCurator(
+        memory=memory,
+        provider=MemoryCuratorLLMProvider([response]),
+        llm_lock=threading.RLock(),
+    )
 
-    assert [item.category for item in captures] == ["relationship", "relationship"]
-    assert "相处反馈：你刚才太像工单了" in pack.relationship
-    assert "相处反馈：没有接住我的状态" in pack.relationship
-    assert pack.episodes == ""
+    assert curator.process_available(context, force=True) == 1
+    assert curator._provider.packs[0].request_purpose == "memory_curator"
+    assert "不要像工单" in memory.build_memory_context_pack("工单").preferences
+    audit = memory.memory_audit()
+    assert audit[-1]["operation"] == "create"
+    assert audit[-1]["trace_id"].startswith("trace_batch_")
+    assert audit[-1]["evidence_turn_ids"] == [turn_id]
 
 
-def test_memory_reset_overflow_strategy_clears_prompt_context(tmp_path: Path) -> None:
-    events = EventBus()
-    seen: list[EventType] = []
-    events.subscribe(lambda event: seen.append(event.type))
+def test_memory_operations_keep_immutable_evidence_ledger(tmp_path: Path) -> None:
+    from lumina_lite.observability import observability_scope
+
     memory = MemoryService(
         store=MarkdownMemoryStore(tmp_path / "memory"),
-        event_bus=events,
+        event_bus=EventBus(),
+        recent_turn_limit=20,
+    )
+    with observability_scope(
+        trace_id="trace-memory",
+        session_id="session-memory",
+        turn_id="turn-evidence",
+        operation="memory_curator",
+    ):
+        memory_id = memory.create_memory_item(
+            category="preference",
+            content="用户偏好直接回答。",
+            source="llm_curator:batch-test",
+            evidence_turn_ids=["turn-evidence"],
+            reason="用户明确表达长期偏好",
+            batch_id="batch-test",
+        )
+        assert memory.update_memory_item_content(
+            memory_id,
+            "用户偏好中文直接回答。",
+            source="llm_curator:batch-test",
+            evidence_turn_ids=["turn-evidence"],
+            reason="补充语言偏好",
+            batch_id="batch-test",
+        )
+        assert memory.archive_memory_item(
+            memory_id,
+            source="llm_curator:batch-test",
+            evidence_turn_ids=["turn-evidence"],
+            reason="用户撤回偏好",
+            batch_id="batch-test",
+        )
+
+    ledger = memory.memory_audit()
+    assert [entry["operation"] for entry in ledger] == ["create", "update", "archive"]
+    assert all(entry["trace_id"] == "trace-memory" for entry in ledger)
+    assert ledger[0]["evidence_turn_ids"] == ["turn-evidence"]
+    assert ledger[0]["reason"] == "用户明确表达长期偏好"
+    assert ledger[1]["before"]["content"] == "用户偏好直接回答。"
+    assert ledger[1]["after"]["content"] == "用户偏好中文直接回答。"
+    assert ledger[2]["after"]["status"] == "archived"
+    audit_path = tmp_path / "memory" / "audit" / "memory_operations.jsonl"
+    assert len(audit_path.read_text(encoding="utf-8").splitlines()) == 3
+
+
+def test_conversation_history_paginates_without_resetting_truth(tmp_path: Path) -> None:
+    memory = MemoryService(
+        store=MarkdownMemoryStore(tmp_path / "memory"),
+        event_bus=EventBus(),
         recent_turn_limit=2,
-        overflow_strategy="reset",
     )
     context = CompanionContext(
         user_id="tester",
@@ -2304,22 +2387,71 @@ def test_memory_reset_overflow_strategy_clears_prompt_context(tmp_path: Path) ->
     )
 
     memory.record_turn(context=context, user_message="one", assistant_message="一")
-    assert "one" in memory.get_recent_turns_text()
-
     memory.record_turn(context=context, user_message="two", assistant_message="二")
-    assert memory.get_recent_turns_text() == ""
-    assert EventType.MEMORY_CONTEXT_RESET in seen
-
     memory.record_turn(context=context, user_message="three", assistant_message="三")
-    recent = memory.get_recent_turns_text()
+    recent = memory.list_recent_turns(2)
+    earlier = memory.list_recent_turns(2, before=str(recent[0]["time"]))
 
-    assert "three" in recent
-    assert "one" not in recent
-    assert "two" not in recent
+    assert [turn["user_message"] for turn in recent] == ["two", "three"]
+    assert [turn["user_message"] for turn in earlier] == ["one"]
     assert len(memory.list_recent_turns(10)) == 3
 
 
-def test_memory_reset_overflow_uses_monotonic_turn_timestamps(tmp_path: Path, monkeypatch) -> None:
+def test_clear_conversation_history_preserves_long_term_memory(tmp_path: Path) -> None:
+    store = MarkdownMemoryStore(tmp_path / "memory")
+    memory = MemoryService(store=store, event_bus=EventBus(), recent_turn_limit=20)
+    context = CompanionContext(
+        user_id="tester",
+        user_name="Tester",
+        character_id="default",
+        session_id="session",
+    )
+    memory.create_memory_item(category="preference", content="喜欢安静的回答", source="test")
+    memory.record_turn(context=context, user_message="one", assistant_message="一")
+    memory.record_turn(context=context, user_message="two", assistant_message="二")
+
+    cleared = memory.clear_history()
+
+    assert cleared == 2
+    assert memory.list_recent_turns(20) == []
+    assert memory.history_dates() == []
+    assert memory.search_history_turns("one") == []
+    assert "喜欢安静的回答" in memory.build_memory_context_pack("").preferences
+    assert list(store.history_dir.glob("*.jsonl"))
+    assert all(path.read_text(encoding="utf-8") == "" for path in store.history_dir.glob("*.jsonl"))
+
+
+def test_conversation_history_groups_and_loads_turns_by_local_diary_date(tmp_path: Path) -> None:
+    store = MarkdownMemoryStore(tmp_path / "memory")
+    memory = MemoryService(store=store, event_bus=EventBus(), recent_turn_limit=20)
+    context = CompanionContext(
+        user_id="tester",
+        user_name="Tester",
+        character_id="default",
+        session_id="session",
+    )
+    local_timezone = datetime.now().astimezone().tzinfo
+    assert local_timezone is not None
+    store.append_history_turn(
+        context=context,
+        user_message="第一天",
+        assistant_message="记得。",
+        created_at=datetime(2026, 7, 1, 23, 30, tzinfo=local_timezone),
+    )
+    store.append_history_turn(
+        context=context,
+        user_message="第二天",
+        assistant_message="新的一天。",
+        created_at=datetime(2026, 7, 2, 0, 30, tzinfo=local_timezone),
+    )
+
+    assert memory.history_dates() == ["2026-07-02", "2026-07-01"]
+    assert [turn["user_message"] for turn in memory.history_for_date("2026-07-01")] == ["第一天"]
+    assert [turn["user_message"] for turn in memory.history_for_date("2026-07-02")] == ["第二天"]
+    assert memory.history_for_date("not-a-date") == []
+
+
+def test_conversation_history_uses_monotonic_turn_timestamps(tmp_path: Path, monkeypatch) -> None:
     from datetime import datetime, timezone
 
     import lumina_lite.memory.memory_service as memory_service_module
@@ -2334,7 +2466,6 @@ def test_memory_reset_overflow_uses_monotonic_turn_timestamps(tmp_path: Path, mo
         store=MarkdownMemoryStore(tmp_path / "memory"),
         event_bus=EventBus(),
         recent_turn_limit=2,
-        overflow_strategy="reset",
     )
     context = CompanionContext(
         user_id="tester",
@@ -2347,15 +2478,68 @@ def test_memory_reset_overflow_uses_monotonic_turn_timestamps(tmp_path: Path, mo
     memory.record_turn(context=context, user_message="two", assistant_message="二")
     memory.record_turn(context=context, user_message="three", assistant_message="三")
 
-    recent = memory.get_recent_turns_text()
+    history = memory.list_recent_turns(10)
 
-    assert "three" in recent
-    assert "one" not in recent
-    assert "two" not in recent
+    assert [turn["user_message"] for turn in history] == ["one", "two", "three"]
+    assert [turn["time"] for turn in history] == sorted(turn["time"] for turn in history)
+
+
+def test_context_assembler_enforces_token_budget_and_keeps_traceable_continuity(tmp_path: Path) -> None:
+    from lumina_lite.companion.context_assembler import assemble_context_pack
+
+    memory = MemoryService(
+        store=MarkdownMemoryStore(tmp_path / "memory"),
+        event_bus=EventBus(),
+        recent_turn_limit=20,
+    )
+    context = CompanionContext(
+        user_id="tester",
+        user_name="Tester",
+        character_id="default",
+        session_id="session",
+    )
+    for index in range(10):
+        memory.record_turn(
+            context=context,
+            user_message=f"第 {index} 轮用户消息 " + ("琥珀计划 " if index == 0 else "") + "很长的内容" * 60,
+            assistant_message=f"第 {index} 轮回复 " + "持续讨论" * 60,
+        )
+
+    history = memory.list_recent_turns(20)
+    relevant_history = memory.search_history_turns("琥珀计划", limit=2)
+    pack = assemble_context_pack(
+        memory=memory.build_memory_context_pack("继续"),
+        history=history,
+        relevant_history=relevant_history,
+        user_message="继续我们刚才的讨论",
+        system_prompt="你是夜希。",
+        context_window_tokens=2_048,
+        max_output_tokens=512,
+    )
+
+    assert pack.input_token_budget == 1_536
+    assert pack.input_token_estimate <= pack.input_token_budget
+    assert pack.conversation_messages
+    assert pack.conversation_messages[-1].content.startswith("第 9 轮回复")
+    assert relevant_history[0]["user_message"].startswith("第 0 轮用户消息")
+    assert "turn_" in pack.continuity_context
+    assert "@ 20" in pack.continuity_context
+
+    oversized = assemble_context_pack(
+        memory=memory.build_memory_context_pack(""),
+        history=[],
+        user_message="超长输入" * 2_000,
+        system_prompt="角色设定" * 1_000,
+        context_window_tokens=2_048,
+        max_output_tokens=512,
+    )
+    assert oversized.input_token_estimate <= oversized.input_token_budget
+    assert "按 token 预算截断" in oversized.user_message
+    assert "按 token 预算截断" in oversized.system_prompt
 
 
 def test_openai_compatible_provider_injects_structured_companion_memory(monkeypatch) -> None:
-    from lumina_lite.companion.context_pack import ContextPack
+    from lumina_lite.companion.context_pack import ContextMessage, ContextPack
 
     captured = {}
 
@@ -2390,8 +2574,6 @@ def test_openai_compatible_provider_injects_structured_companion_memory(monkeypa
             session_id="test",
         ),
         ContextPack(
-            memory_context="flat fallback should not be used",
-            recent_turns="User: hi",
             user_message="继续",
             profile_context="用户正在打造 Lumina Lite。",
             relationship_context="用户希望夜希像长期伙伴。",
@@ -2400,6 +2582,8 @@ def test_openai_compatible_provider_injects_structured_companion_memory(monkeypa
             episodes_context="检查项目 Status: ok",
             companion_state="intent: emotional_support",
             capability_boundary="默认作为普通陪伴聊天回应，不要声称已经执行本地操作。",
+            continuity_context="此前在讨论同一个项目。",
+            conversation_messages=(ContextMessage("user", "hi"), ContextMessage("assistant", "hello")),
         ),
     )
 
@@ -2412,7 +2596,11 @@ def test_openai_compatible_provider_injects_structured_companion_memory(monkeypa
     assert "## 用户偏好\n用户偏好中文、直接、温暖。" in system_message
     assert "## 长期指令\n重要任务先解释边界。" in system_message
     assert "## 相关事件\n检查项目 Status: ok" in system_message
-    assert "flat fallback should not be used" not in system_message
-    assert "最近对话：\nUser: hi" in system_message
+    assert payload["messages"][1:] == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+        {"role": "user", "content": "继续"},
+    ]
+    assert "对话接续：\n此前在讨论同一个项目。" in system_message
     assert "当前伴侣判断：\nintent: emotional_support" in system_message
     assert "能力边界：\n默认作为普通陪伴聊天回应" in system_message

@@ -12,7 +12,6 @@ from lumina_lite.avatar.manifest import load_avatar_manifest
 from lumina_lite.avatar.registry import list_avatar_characters, resolve_avatar_manifest_path
 from lumina_lite.avatar.sprite_player import SpritePlayer
 from lumina_lite.companion.action_executor import ActionExecutor, ActionResult, AgentAction
-from lumina_lite.companion.agent_control import format_agent_task_reply
 from lumina_lite.companion.agent_runtime import (
     AgentExecutionRequest,
     AgentRuntimeService,
@@ -21,7 +20,7 @@ from lumina_lite.companion.agent_runtime import (
     build_agent_backend,
     default_agent_cli_argv,
 )
-from lumina_lite.companion.agent_task_service import AgentTaskResult, _summarize_task_result
+from lumina_lite.companion.agent_task_service import AgentArtifact, AgentTaskResult
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.iteration_controller import (
@@ -53,24 +52,24 @@ from lumina_lite.companion.project_iteration import (
 from lumina_lite.companion.runtime import CompanionRuntime
 from lumina_lite.companion.speech_pipeline import speech_chunks
 from lumina_lite.config.ai_connections import (
-    get_connection_template,
-    resolve_agent_cli_config,
-    resolve_connection,
+    get_provider_definition,
+    resolve_cli_provider_config,
+    resolve_profile,
 )
 from lumina_lite.config.defaults import DEFAULT_CONFIG
 from lumina_lite.config.loader import load_config
 from lumina_lite.config.models import (
-    AgentCliConfig,
     AgentSection,
-    AiConnectionProfile,
     AiSection,
     AppConfig,
     AppSection,
     AudioSection,
+    CliProviderConfig,
     CompanionSection,
     ConfigRecoveryStatus,
     DesktopSection,
     MemorySection,
+    ModelProviderProfile,
     ProvidersSection,
 )
 from lumina_lite.config.service import ConfigService
@@ -88,9 +87,8 @@ def _pack(user_message: str):
     from lumina_lite.companion.context_pack import ContextPack
 
     return ContextPack(
-        memory_context="# Preferences\n\n用户喜欢中文。",
-        recent_turns="",
         user_message=user_message,
+        preferences_context="用户喜欢中文。",
     )
 
 class FakeTTSProvider:
@@ -172,6 +170,47 @@ class BrokenLLMProvider(NoopLLMRequestLifecycle):
         yield ""
 
 
+class MemoryCuratorLLMProvider(NoopLLMRequestLifecycle):
+    provider_id = "memory_curator_test"
+    context_window_tokens = 16_384
+    max_output_tokens = 2_048
+
+    def __init__(self, responses: list[str]) -> None:
+        self.responses = list(responses)
+        self.packs = []
+
+    def generate_reply(self, context, pack) -> str:
+        del context
+        self.packs.append(pack)
+        if not self.responses:
+            raise RuntimeError("No curator response queued")
+        return self.responses.pop(0)
+
+    def stream_reply(self, context, pack):
+        yield self.generate_reply(context, pack)
+
+
+class MemoryBatchRuntimeLLMProvider(NoopLLMRequestLifecycle):
+    provider_id = "memory_batch_runtime_test"
+    context_window_tokens = 16_384
+    max_output_tokens = 2_048
+
+    def __init__(self, curator_response: str = '{"operations":[]}') -> None:
+        self.curator_response = curator_response
+        self.curator_packs = []
+
+    def generate_reply(self, context, pack) -> str:
+        del context
+        if "长期记忆整理器" not in pack.system_prompt:
+            return "我在。"
+        self.curator_packs.append(pack)
+        return self.curator_response
+
+    def stream_reply(self, context, pack):
+        del context, pack
+        yield "我在。"
+
+
 class CompanionStateCaptureLLMProvider(NoopLLMRequestLifecycle):
     provider_id = "companion_state_capture"
 
@@ -192,8 +231,8 @@ class CompanionStateCaptureLLMProvider(NoopLLMRequestLifecycle):
         self.last_capability_boundary = pack.capability_boundary
         yield "我在。"
 
-class AgentPlannerLLMProvider(NoopLLMRequestLifecycle):
-    provider_id = "agent_planner"
+class BoundaryChatLLMProvider(NoopLLMRequestLifecycle):
+    provider_id = "boundary_chat"
 
     def __init__(self, planner_reply: str) -> None:
         self.planner_reply = planner_reply

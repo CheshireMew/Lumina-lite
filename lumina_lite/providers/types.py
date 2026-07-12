@@ -7,8 +7,24 @@ from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextPack
 
 
+class ProviderRequestError(RuntimeError):
+    def __init__(
+        self,
+        kind: str,
+        *,
+        detail: str = "",
+        status_code: int = 0,
+    ) -> None:
+        self.kind = kind
+        self.detail = detail
+        self.status_code = status_code
+        super().__init__(detail or kind)
+
+
 class LLMProvider(Protocol):
     provider_id: str
+    context_window_tokens: int
+    max_output_tokens: int
 
     def start(self) -> None:
         ...

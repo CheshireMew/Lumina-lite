@@ -4,31 +4,77 @@ import re
 
 from lumina_lite.companion.assessment import CompanionTurnAssessment
 
-EMOTION_TAGS = {
-    "joy",
-    "happy",
-    "sad",
-    "angry",
-    "surprised",
-    "surprise",
-    "neutral",
-    "thinking",
-    "shy",
-    "love",
-    "sleepy",
-    "confused",
-    "serious",
-    "embarrassed",
-    "wave",
-    "listening",
+MOTION_BY_EMOTION_TAG = {
+    "joy": "happy",
+    "happy": "happy",
+    "love": "happy",
+    "shy": "happy",
+    "embarrassed": "happy",
+    "surprised": "happy",
+    "surprise": "happy",
+    "sad": "sad",
+    "angry": "sad",
+    "sleepy": "sleepy",
+    "wave": "wave",
+    "listening": "listening",
+    "thinking": "thinking",
+    "serious": "thinking",
+    "confused": "thinking",
+    "neutral": "idle",
 }
+EMOTION_TAGS = frozenset(MOTION_BY_EMOTION_TAG)
+
+COMPANION_RESPONSE_PROTOCOL = (
+    "形象动作协议：每次普通聊天回复开头只输出一个动作标签，可用标签为 "
+    "[happy]、[sad]、[sleepy]、[thinking]、[wave]、[listening]、[neutral]。"
+    "标签只用于驱动形象，不属于正文。除上述动作标签外，不要用圆括号、方括号或星号输出"
+    "（轻轻点头）、(叹气) 一类自然语言舞台动作描述。"
+)
+
+_SILENT_ASIDE_PATTERNS = (
+    re.compile(r"\([^()]*\)", re.DOTALL),
+    re.compile(r"（[^（）]*）", re.DOTALL),
+    re.compile(r"\[[^\[\]]*\]", re.DOTALL),
+    re.compile(r"【[^【】]*】", re.DOTALL),
+)
 
 SPEECH_CHUNK_TARGET_CHARS = 80
 SPEECH_CHUNK_HARD_LIMIT_CHARS = 140
 
 
 def clean_spoken_text(text: str) -> str:
-    return strip_emotion_tags(text).replace("&", "").strip()
+    cleaned = re.sub(r"<\|.*?\|>", " ", text, flags=re.DOTALL)
+    cleaned = _strip_silent_asides(cleaned)
+    cleaned = _strip_emoji(cleaned)
+    cleaned = cleaned.replace("&", "")
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+([。！？!?,，、；;：:])", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def _strip_emoji(text: str) -> str:
+    cleaned = re.sub(r"[0-9#*]\ufe0f?\u20e3", "", text)
+    return "".join(char for char in cleaned if not _is_emoji_codepoint(ord(char)))
+
+
+def _is_emoji_codepoint(codepoint: int) -> bool:
+    return (
+        0x1F1E6 <= codepoint <= 0x1F1FF
+        or 0x1F300 <= codepoint <= 0x1FAFF
+        or 0x2600 <= codepoint <= 0x27BF
+        or 0x1F3FB <= codepoint <= 0x1F3FF
+        or codepoint in {0x200D, 0x20E3, 0xFE0E, 0xFE0F}
+    )
+
+
+def _strip_silent_asides(text: str) -> str:
+    cleaned = text
+    while True:
+        previous = cleaned
+        for pattern in _SILENT_ASIDE_PATTERNS:
+            cleaned = pattern.sub(" ", cleaned)
+        if cleaned == previous:
+            return cleaned
 
 
 def speech_chunks(text: str) -> list[str]:
@@ -166,24 +212,13 @@ def strip_emotion_tags(text: str) -> str:
 
 def motion_hint_from_text(text: str) -> str:
     normalized = re.sub(r"<\|([A-Z_]+)\|>", r"[\1]", text, flags=re.IGNORECASE).lower()
-    for tags, motion in (
-        (("joy", "happy", "love", "shy", "embarrassed"), "happy"),
-        (("sad", "angry"), "sad"),
-        (("sleepy",), "sleepy"),
-        (("wave",), "wave"),
-        (("listening",), "listening"),
-        (("thinking", "serious", "confused", "neutral"), "thinking"),
-        (("surprised", "surprise"), "happy"),
-    ):
-        if any(
-            f"[{tag}]" in normalized
-            or f"({tag})" in normalized
-            or f"（{tag}）" in normalized
-            or f"<{tag}>" in normalized
-            for tag in tags
-        ):
-            return motion
-    return ""
+    tags = "|".join(sorted(EMOTION_TAGS, key=len, reverse=True))
+    matches = re.findall(
+        rf"[\[\(（<]\s*({tags})\s*[\]\)）>]",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    return MOTION_BY_EMOTION_TAG.get(matches[-1].lower(), "") if matches else ""
 
 
 def estimate_speech_duration_ms(text: str) -> int:

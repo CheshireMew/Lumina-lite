@@ -8,11 +8,15 @@ class AvatarDirector:
     def __init__(self, event_bus: EventBus, sprite_player: SpritePlayer | None = None) -> None:
         self._events = event_bus
         self._player = sprite_player or SpritePlayer()
+        self._display_name = ""
         self.state = "idle"
 
     @property
     def display_name(self) -> str:
-        return self._player.display_name
+        return self._display_name or self._player.display_name
+
+    def set_display_name(self, display_name: str) -> None:
+        self._display_name = display_name.strip()
 
     def set_sprite_player(self, sprite_player: SpritePlayer) -> None:
         self._player = sprite_player
@@ -47,7 +51,7 @@ class AvatarDirector:
                 "avatar_cue": avatar_cue,
                 "motion_candidates": list(candidates),
                 "resolved_from_fallback": selected != requested,
-                "display_name": self._player.display_name,
+                "display_name": self.display_name,
                 "frame_path": str(frame_paths[0]) if frame_paths else "",
                 "frame_paths": [str(path) for path in frame_paths],
                 "fps": fps,

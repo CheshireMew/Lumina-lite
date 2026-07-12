@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import logging
 import os
 import sys
+from pathlib import Path
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
@@ -13,19 +15,31 @@ from lumina_lite.avatar.sprite_player import SpritePlayer
 from lumina_lite.companion.events import EventBus, EventType, RuntimeEvent
 from lumina_lite.companion.runtime import CompanionRuntime
 from lumina_lite.config.service import ConfigService
+from lumina_lite.config.cli_catalog import cli_snapshot, get_cli_definition
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.avatar_window import AvatarWindow
-from lumina_lite.desktop.control_window import ControlWindow
+from lumina_lite.desktop.qml_window import QmlControlWindow
 from lumina_lite.desktop.tray import TrayController
+from lumina_lite.diagnostics import (
+    configure_file_logging,
+    config_revision,
+    developer_json,
+    install_global_exception_logging,
+    runtime_environment_snapshot,
+)
 from lumina_lite.memory.markdown_store import MarkdownMemoryStore
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.providers.registry import ProviderRegistry
+
+logger = logging.getLogger("lumina_lite.app")
 
 
 class DesktopShell:
     def __init__(self) -> None:
         self.config_service = ConfigService.load()
         self.config = self.config_service.config
+        self.log_path = configure_file_logging(self.config.app.data_dir)
+        self.crash_log_path = install_global_exception_logging(self.config.app.data_dir)
         existing_app = QApplication.instance()
         if existing_app is None:
             self.app = QApplication(sys.argv)
@@ -45,9 +59,33 @@ class DesktopShell:
             store=MarkdownMemoryStore(self.config.memory.path),
             event_bus=self.events,
             recent_turn_limit=self.config.memory.recent_turn_limit,
-            overflow_strategy=self.config.memory.overflow_strategy,
         )
         self.providers = ProviderRegistry(self.config)
+        cli_definition = get_cli_definition(self.config.agent.cli_id)
+        logger.info(
+            "APPLICATION STARTUP\n%s",
+            developer_json(
+                {
+                    "app_name": self.config.app.name,
+                    "language": self.config.app.language,
+                    "config_path": self.config_service.path,
+                    "config_revision": config_revision(self.config),
+                    "data_dir": self.config.app.data_dir,
+                    "log_path": self.log_path,
+                    "crash_log_path": self.crash_log_path,
+                    "environment": runtime_environment_snapshot(Path(__file__).resolve().parents[2]),
+                    "character_id": self.config.companion.character_id,
+                    "agent_mode": self.config.agent.mode,
+                    "execution_cli": self.config.agent.cli_id,
+                    "execution_auth_mode": self.config.agent.auth_mode,
+                    "workspace_root": self.config.agent.workspace_root,
+                    "providers": self.providers.capability_status(),
+                    "execution_cli_status": (
+                        cli_snapshot(cli_definition) if cli_definition is not None else {}
+                    ),
+                }
+            ),
+        )
         self.runtime = CompanionRuntime(
             config_service=self.config_service,
             event_bus=self.events,
@@ -55,14 +93,14 @@ class DesktopShell:
             providers=self.providers,
             avatar_director=self.avatar_director,
         )
-        self.avatar_playback = AvatarPlaybackController(display_name=avatar_manifest.display_name)
+        self.avatar_playback = AvatarPlaybackController(display_name=self.avatar_director.display_name)
         self.avatar_window = AvatarWindow(
             always_on_top=self.config.desktop.avatar_always_on_top,
             on_double_click=self.show_control_window,
             playback=self.avatar_playback,
-            display_name=avatar_manifest.display_name,
+            display_name=self.avatar_director.display_name,
         )
-        self.control_window = ControlWindow(runtime=self.runtime, playback=self.avatar_playback)
+        self.control_window = QmlControlWindow(runtime=self.runtime, playback=self.avatar_playback)
         self.tray = TrayController(
             app=self.app,
             avatar_window=self.avatar_window,
@@ -87,6 +125,7 @@ class DesktopShell:
         return self.app.exec()
 
     def shutdown(self) -> None:
+        logger.info("APPLICATION SHUTDOWN requested")
         self.control_window.shutdown()
         self.avatar_playback.stop()
         self.runtime.shutdown()
@@ -103,6 +142,21 @@ class DesktopShell:
         if event.type is not EventType.CONFIG_CHANGED:
             return
         self.config = self.runtime.config
+        self.log_path = configure_file_logging(self.config.app.data_dir)
+        self.crash_log_path = install_global_exception_logging(self.config.app.data_dir)
+        logger.info(
+            "APPLICATION CONFIG APPLIED\n%s",
+            developer_json(
+                {
+                    "language": self.config.app.language,
+                    "character_id": self.config.companion.character_id,
+                    "agent_mode": self.config.agent.mode,
+                    "execution_cli": self.config.agent.cli_id,
+                    "chat_profile_id": self.config.ai.chat_profile_id,
+                    "execution_profile_id": self.config.ai.execution_profile_id,
+                }
+            ),
+        )
         self.tray.set_language(self.config.app.language)
         self.tray.set_app_name(self.config.app.name)
         self.avatar_window.set_always_on_top(self.config.desktop.avatar_always_on_top)

@@ -10,8 +10,8 @@ from PySide6.QtGui import QImage, QPixmap
 
 from lumina_lite.avatar.frame_cache import shared_image_cache
 from lumina_lite.companion.events import EventType, RuntimeEvent
+from lumina_lite.desktop.avatar_frame_view import AvatarFrameView, parse_anchor
 from lumina_lite.desktop.event_bridge import QtEventBridge
-from lumina_lite.desktop.widgets.avatar_frame_view import AvatarFrameView, parse_anchor
 
 PlaceholderFactory = Callable[[str, str], QPixmap]
 MOTION_TRANSITION_MS = 160
@@ -57,6 +57,8 @@ class AvatarPlaybackController(QObject):
     """Own the avatar timeline once and project each frame into bound views."""
 
     metadata_changed = Signal(str, str)
+    frame_changed = Signal(str, float, float)
+    motion_finished = Signal(str)
 
     def __init__(self, *, display_name: str = "Avatar", parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -64,6 +66,8 @@ class AvatarPlaybackController(QObject):
         self._motion = "idle"
         self._frame_paths: list[str] = []
         self._frame_index = 0
+        self._frame_interval_ms = 125
+        self._timeline_started = False
         self._loop = True
         self._anchor_x = 0.5
         self._anchor_y = 1.0
@@ -163,6 +167,7 @@ class AvatarPlaybackController(QObject):
         self._anchor_y = anchor_y
         self._frame_paths = [path for path in frame_paths if path]
         self._frame_index = 0
+        self._timeline_started = False
         self._motion_transition_pending = bool(
             self._frame_paths and self._has_presented_asset and motion != previous_motion
         )
@@ -174,23 +179,29 @@ class AvatarPlaybackController(QObject):
             self._start_frame_load(self._load_generation, self._frame_paths)
         if len(self._frame_paths) > 1:
             interval_ms = frame_duration_ms if frame_duration_ms > 0 else int(1000 / max(1, fps))
-            self._frame_timer.start(max(16, interval_ms))
+            self._frame_interval_ms = max(16, interval_ms)
 
     def _advance_frame(self) -> None:
         if not self._frame_paths:
             self._frame_timer.stop()
             return
-        self._frame_index += 1
-        if self._frame_index >= len(self._frame_paths):
+        next_index = self._frame_index + 1
+        if next_index >= len(self._frame_paths):
             if not self._loop:
-                self._frame_index = len(self._frame_paths) - 1
                 self._frame_timer.stop()
+                self.motion_finished.emit(self._motion)
+                return
             else:
-                self._frame_index = 0
+                next_index = 0
+        next_path = self._frame_paths[next_index]
+        if next_path not in self._decoded_images:
+            return
+        self._frame_index = next_index
         self._display_current_frame()
 
     def _display_current_frame(self, *, binding_keys: tuple[int, ...] | None = None) -> None:
         frame_path = self._frame_paths[self._frame_index] if self._frame_paths else ""
+        self.frame_changed.emit(frame_path, self._anchor_x, self._anchor_y)
         pixmap = self._pixmaps.get(frame_path, QPixmap()) if frame_path else QPixmap()
         if pixmap.isNull() and frame_path:
             image = self._decoded_images.get(frame_path)
@@ -251,6 +262,9 @@ class AvatarPlaybackController(QObject):
         current_path = self._frame_paths[self._frame_index] if self._frame_paths else ""
         if frame_path == current_path:
             self._display_current_frame()
+            if not self._timeline_started and len(self._frame_paths) > 1:
+                self._timeline_started = True
+                self._frame_timer.start(self._frame_interval_ms)
 
     def _finish_frame_load(self, task: object) -> None:
         if isinstance(task, FrameLoadTask):

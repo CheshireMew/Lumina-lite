@@ -362,9 +362,9 @@ Agent 模式：
 - 记忆列表会显示状态和来源；默认显示 active/pending，用户打开“显示已停用”后可以查看 archived 条目，确认它们已不进入 prompt。
 - 记忆列表可以按 profile、relationship、preference、instruction、episode、task 筛选，便于用户快速定位关系记忆或任务记忆。
 - 重要关系记忆变更会进入 pending，可在记忆面板或聊天里确认/停用。
-- runtime 会发布 `context_pack_built` 调试事件，包含本轮 assessment、chat/agent_planner 阶段、各上下文分区长度、存在状态和短预览，方便确认真正交给 provider 的上下文。
+- runtime 会发布 `context_pack_built` 调试事件，包含本轮 assessment、chat/execution_cli 阶段、各上下文分区长度、存在状态和短预览，方便确认真正交给 provider 或 CLI 的上下文。
 - 桌面“本轮状态”入口会把最近 8 轮 assessment、同一回合内多个 `context_pack_built` 阶段和 `agent_decision_made` 摘要格式化给用户查看，不需要只靠事件订阅或测试断言。
-- runtime 会发布 `agent_decision_made` 调试事件，区分 explicit_command、agent_planner、reply、agent 和 fallback_chat，并给出 action_count、tools、goal 或 reply preview，方便排查 Agent 模式为什么执行或回退。
+- runtime 会发布 `agent_decision_made` 调试事件，区分 explicit_command、execution_cli 与普通聊天边界，并给出 action_count、tools 和 goal，方便排查 Agent 模式路由。
 
 需要补强：
 

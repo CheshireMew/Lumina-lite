@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from lumina_lite.companion.events import RuntimeEvent
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
-from lumina_lite.desktop.widgets.avatar_frame_view import AvatarFrameView
+from lumina_lite.desktop.avatar_frame_view import AvatarFrameView
 
 
 class AvatarWindow(QWidget):

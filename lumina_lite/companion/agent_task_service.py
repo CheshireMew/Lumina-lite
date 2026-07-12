@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, replace
+from pathlib import Path
 from uuid import uuid4
 
 from lumina_lite.companion.action_executor import ActionExecutor, ActionResult, AgentAction
 from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.tool_registry import ToolRegistry
 from lumina_lite.memory.memory_service import MemoryService
+from lumina_lite.observability import current_observability_context, new_trace_id, observability_scope
 
 TASK_DETAIL_LIMIT = 400
 
@@ -15,6 +18,8 @@ TASK_DETAIL_LIMIT = 400
 class AgentTaskResult:
     goal: str
     results: list[ActionResult]
+    artifacts: tuple["AgentArtifact", ...] = ()
+    task_id: str = ""
 
     @property
     def ok(self) -> bool:
@@ -23,6 +28,121 @@ class AgentTaskResult:
     @property
     def interrupted(self) -> bool:
         return any(result.error_type == "interrupted" for result in self.results)
+
+
+@dataclass(frozen=True)
+class AgentArtifact:
+    path: str
+    relative_path: str
+    change: str
+    before_sha256: str = ""
+    after_sha256: str = ""
+    before_size: int | None = None
+    after_size: int | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "path": self.path,
+            "relative_path": self.relative_path,
+            "change": self.change,
+        }
+        if self.before_sha256:
+            payload["before_sha256"] = self.before_sha256
+        if self.after_sha256:
+            payload["after_sha256"] = self.after_sha256
+        if self.before_size is not None:
+            payload["before_size"] = self.before_size
+        if self.after_size is not None:
+            payload["after_size"] = self.after_size
+        return payload
+
+
+@dataclass(frozen=True)
+class WorkspaceFileEvidence:
+    mtime_ns: int
+    size: int
+    sha256: str
+
+
+WorkspaceFileSnapshot = dict[str, WorkspaceFileEvidence]
+
+
+def snapshot_workspace_files(workspace_root: str | Path) -> WorkspaceFileSnapshot:
+    root = Path(workspace_root).resolve()
+    if not root.is_dir():
+        return {}
+    snapshot: WorkspaceFileSnapshot = {}
+    for path in root.rglob("*"):
+        try:
+            if not path.is_file() or path.is_symlink():
+                continue
+            stat = path.stat()
+            snapshot[path.relative_to(root).as_posix()] = WorkspaceFileEvidence(
+                mtime_ns=stat.st_mtime_ns,
+                size=stat.st_size,
+                sha256=_file_sha256(path),
+            )
+        except OSError:
+            continue
+    return snapshot
+
+
+def workspace_artifacts_since(
+    workspace_root: str | Path,
+    before: WorkspaceFileSnapshot,
+) -> tuple[AgentArtifact, ...]:
+    root = Path(workspace_root).resolve()
+    after = snapshot_workspace_files(root)
+    artifacts: list[AgentArtifact] = []
+    for relative_path, signature in after.items():
+        previous = before.get(relative_path)
+        if previous is not None and previous.sha256 == signature.sha256:
+            continue
+        path = (root / Path(relative_path)).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError:
+            continue
+        artifacts.append(
+            AgentArtifact(
+                path=str(path),
+                relative_path=relative_path,
+                change="created" if previous is None else "modified",
+                before_sha256=previous.sha256 if previous is not None else "",
+                after_sha256=signature.sha256,
+                before_size=previous.size if previous is not None else None,
+                after_size=signature.size,
+            )
+        )
+    for relative_path, previous in before.items():
+        if relative_path in after:
+            continue
+        path = (root / Path(relative_path)).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError:
+            continue
+        artifacts.append(
+            AgentArtifact(
+                path=str(path),
+                relative_path=relative_path,
+                change="deleted",
+                before_sha256=previous.sha256,
+                before_size=previous.size,
+            )
+        )
+    return tuple(sorted(artifacts, key=lambda item: (item.change != "created", item.relative_path)))
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+    except OSError:
+        return ""
+    return digest.hexdigest()
 
 
 def interrupted_task_result(goal: str, *, tool: str = "agent_task", summary: str = "") -> AgentTaskResult:
@@ -64,6 +184,28 @@ class AgentTaskService:
         if self._executor.is_execution_cancelled(execution_token):
             return interrupted_task_result(goal)
         task_id = f"task_{uuid4().hex[:12]}"
+        current_trace = current_observability_context()
+        with observability_scope(
+            trace_id=current_trace.trace_id or new_trace_id("trace_agent"),
+            task_id=task_id,
+            operation="agent_task",
+        ):
+            return self._run_actions_traced(
+                goal=goal,
+                actions=actions,
+                execution_token=execution_token,
+                task_id=task_id,
+            )
+
+    def _run_actions_traced(
+        self,
+        *,
+        goal: str,
+        actions: list[AgentAction],
+        execution_token: int,
+        task_id: str,
+    ) -> AgentTaskResult:
+        workspace_before = snapshot_workspace_files(self._executor.workspace_root)
         self._events.publish(
             EventType.AGENT_TASK_STARTED,
             {"task_id": task_id, "goal": goal, "step_count": len(actions), "status": "running"},
@@ -148,7 +290,12 @@ class AgentTaskService:
             result.error_type == "interrupted" for result in results
         ):
             results.append(interrupted_task_result(goal).results[0])
-        task_result = AgentTaskResult(goal=goal, results=results)
+        task_result = AgentTaskResult(
+            goal=goal,
+            results=results,
+            artifacts=workspace_artifacts_since(self._executor.workspace_root, workspace_before),
+            task_id=task_id,
+        )
         self._events.publish(
             EventType.AGENT_TASK_FINISHED,
             {
@@ -162,18 +309,10 @@ class AgentTaskService:
                 ),
                 "completed_steps": sum(1 for result in task_result.results if result.ok),
                 "failed_steps": sum(1 for result in task_result.results if not result.ok),
+                "artifacts": [artifact.to_dict() for artifact in task_result.artifacts],
             },
         )
-        if not task_result.interrupted:
-            self._memory.record_task_result(goal=goal, result=_summarize_task_result(task_result))
         return task_result
-
-
-def _summarize_task_result(task_result: AgentTaskResult) -> str:
-    lines = _companion_task_episode_lines(task_result)
-    lines.append("")
-    lines.extend(_task_debug_lines(task_result))
-    return "\n".join(lines)
 
 
 def _agent_task_plan_payload(
@@ -257,46 +396,6 @@ def _argument_path(arguments: dict[str, object], key: str, *, default: str = "(�
     return _brief_task_detail(str(value), limit=120)
 
 
-def _companion_task_episode_lines(task_result: AgentTaskResult) -> list[str]:
-    steps = _task_step_summary(task_result)
-    if task_result.ok:
-        return [
-            "共同任务摘要:",
-            f"- 完成了什么: {task_result.goal}",
-            "- 结果状态: 已完成",
-            f"- 关键步骤: {steps or '没有执行步骤'}",
-            "- 遇到什么: 没有阻塞",
-            "- 下一步: 可以基于这个结果继续推进。",
-        ]
-    first_failure = next((result for result in task_result.results if not result.ok), None)
-    failure_text = _task_failure_text(first_failure)
-    return [
-        "共同任务摘要:",
-        f"- 完成了什么: {task_result.goal}",
-        "- 结果状态: 未完成",
-        f"- 关键步骤: {steps or '没有成功步骤'}",
-        f"- 遇到什么: {failure_text}",
-        f"- 下一步: {agent_failure_next_step(first_failure)}",
-    ]
-
-
-def _task_step_summary(task_result: AgentTaskResult) -> str:
-    parts: list[str] = []
-    for result in task_result.results:
-        status = "完成" if result.ok else "失败"
-        step = result.summary or result.tool
-        parts.append(f"{step} {status}")
-    return "；".join(parts)
-
-
-def _task_failure_text(result: ActionResult | None) -> str:
-    if result is None:
-        return "任务没有可执行步骤"
-    if result.error_type:
-        return f"{result.tool} 失败（{agent_failure_label(result.error_type)}）"
-    return f"{result.tool} 失败"
-
-
 def agent_failure_next_step(result: ActionResult | None) -> str:
     if result is None:
         return "先补充至少一个明确动作，再继续推进。"
@@ -352,45 +451,12 @@ def _cli_tool_label(tool: str) -> str:
     }.get(tool, "")
 
 
-def _task_debug_lines(task_result: AgentTaskResult) -> list[str]:
-    lines = [
-        "Task memory summary:",
-        f"- Goal: {task_result.goal}",
-        f"- Status: {'ok' if task_result.ok else 'failed'}",
-        "- Steps:",
-    ]
-    for index, result in enumerate(task_result.results, start=1):
-        status = "ok" if result.ok else "failed"
-        lines.append(f"  {index}. {result.tool}: {status}")
-        if result.summary:
-            lines.append(f"     summary: {result.summary}")
-        if result.exit_code is not None:
-            lines.append(f"     exit_code: {result.exit_code}")
-        if result.error_type:
-            lines.append(f"     failure_type: {result.error_type}")
-        detail = result.output if result.ok else result.error
-        if detail:
-            lines.append("     detail:")
-            lines.append(_indent_task_detail(_brief_task_detail(detail)))
-    if not task_result.ok:
-        first_failure = next((result for result in task_result.results if not result.ok), None)
-        if first_failure is not None:
-            lines.append(f"- Next: {agent_failure_next_step(first_failure)}")
-    return lines
-
-
 def _brief_task_detail(detail: str, limit: int = TASK_DETAIL_LIMIT) -> str:
     text = detail.strip()
     if len(text) <= limit:
         return text
     omitted = len(text) - limit
     return text[:limit].rstrip() + f"\n...[task detail truncated {omitted} chars]"
-
-
-def _indent_task_detail(detail: str) -> str:
-    return "\n".join(f"       {line}" if line else "" for line in detail.splitlines())
-
-
 def agent_failure_label(error_type: str) -> str:
     return {
         "workspace_boundary": "超出授权文件夹",

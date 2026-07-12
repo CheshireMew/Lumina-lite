@@ -140,7 +140,6 @@ def _memory_category_label(category: str) -> str:
         "instruction": "长期指令",
         "profile": "用户画像",
         "episode": "事件记忆",
-        "task": "任务记忆",
     }.get(category, "记忆")
 
 

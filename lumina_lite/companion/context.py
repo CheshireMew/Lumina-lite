@@ -9,3 +9,6 @@ class CompanionContext:
     user_name: str
     character_id: str
     session_id: str = "default"
+    turn_id: str = ""
+    trace_id: str = ""
+    parent_trace_id: str = ""

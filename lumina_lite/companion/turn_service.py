@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 
 from lumina_lite.companion.assessment import CompanionTurnAssessment
 from lumina_lite.companion.context import CompanionContext
+from lumina_lite.companion.context_assembler import CONTINUITY_TURN_LIMIT, assemble_context_pack
 from lumina_lite.companion.context_pack import ContextPack
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.providers.registry import ProviderRegistry
@@ -42,18 +43,19 @@ class TurnService:
         provider = self._providers.llm
         if _stopped(should_stop):
             return
-        provider.start()
-        if _stopped(should_stop):
-            provider.stop()
-            return
-        source = provider.stream_reply(context, pack)
-
-        for chunk in source:
+        with self._providers.llm_lock:
+            provider.start()
             if _stopped(should_stop):
                 provider.stop()
                 return
-            if chunk:
-                yield str(chunk)
+            source = provider.stream_reply(context, pack)
+
+            for chunk in source:
+                if _stopped(should_stop):
+                    provider.stop()
+                    return
+                if chunk:
+                    yield str(chunk)
 
     def generate_reply(
         self,
@@ -65,36 +67,38 @@ class TurnService:
         provider = self._providers.llm
         if _stopped(should_stop):
             return ""
-        provider.start()
-        if _stopped(should_stop):
-            provider.stop()
-            return ""
-        reply = provider.generate_reply(context, pack)
-        if _stopped(should_stop):
-            provider.stop()
-            return ""
-        return reply
+        with self._providers.llm_lock:
+            provider.start()
+            if _stopped(should_stop):
+                provider.stop()
+                return ""
+            reply = provider.generate_reply(context, pack)
+            if _stopped(should_stop):
+                provider.stop()
+                return ""
+            return reply
 
     def build_context_pack(
         self,
         user_message: str,
         *,
         assessment: CompanionTurnAssessment | None = None,
+        system_prompt: str | None = None,
     ) -> ContextPack:
         memory_pack = self._memory.build_memory_context_pack(user_message)
-        episodes_context = memory_pack.prompt_episodes_text()
-        return ContextPack(
-            memory_context=memory_pack.prompt_full_text(),
-            recent_turns=memory_pack.recent_turns,
+        provider = self._providers.llm
+        return assemble_context_pack(
+            memory=memory_pack,
+            history=self._memory.list_recent_turns(
+                self._memory.recent_turn_limit + CONTINUITY_TURN_LIMIT
+            ),
+            relevant_history=self._memory.search_history_turns(user_message, limit=5),
             user_message=user_message,
-            system_prompt=self._system_prompt,
-            companion_state=assessment.to_prompt_section() if assessment is not None else "",
-            profile_context=memory_pack.profile,
-            relationship_context=memory_pack.prompt_relationship_text(),
-            preferences_context=memory_pack.preferences,
-            instructions_context=memory_pack.instructions,
-            episodes_context=episodes_context,
+            system_prompt=self._system_prompt if system_prompt is None else system_prompt,
+            companion_state=(assessment.to_prompt_section() if assessment is not None else ""),
             capability_boundary=DEFAULT_CAPABILITY_BOUNDARY,
+            context_window_tokens=int(getattr(provider, "context_window_tokens", 16_384)),
+            max_output_tokens=int(getattr(provider, "max_output_tokens", 2_048)),
         )
 
     def record_turn(

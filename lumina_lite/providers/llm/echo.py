@@ -8,6 +8,8 @@ from lumina_lite.companion.context_pack import ContextPack
 
 class EchoLLMProvider:
     provider_id = "echo"
+    context_window_tokens = 16_384
+    max_output_tokens = 2_048
 
     def start(self) -> None:
         return None
@@ -56,12 +58,10 @@ def _context_hints(pack: ContextPack) -> str:
             parts.append(f"我记得最近的重要进展：{excerpt}")
         else:
             parts.append("我记得最近的重要进展。")
-    if pack.recent_turns.strip():
+    if pack.conversation_messages:
         parts.append("我也记得刚才我们聊过的内容。")
     if not parts and pack.companion_state.strip():
         parts.append("我也读到了当前伴侣判断。")
-    if not parts and pack.memory_context.strip():
-        parts.append("我也读到了当前 Markdown 记忆上下文。")
     return "\n".join(parts)
 
 

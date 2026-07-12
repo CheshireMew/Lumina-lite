@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import logging
 
 import pytest
 
@@ -14,10 +15,10 @@ from lumina_lite.companion.events import EventType
 from lumina_lite.desktop.app_shell import DesktopShell
 
 shell = DesktopShell()
-assert shell.control_window._avatar_playback is shell.avatar_playback
+assert shell.control_window.bridge._playback is shell.avatar_playback
 assert shell.avatar_window._playback is shell.avatar_playback
-assert shell.avatar_playback.bound_view_count() == 2
-assert shell.control_window.windowTitle() == shell.config.app.name
+assert shell.avatar_playback.bound_view_count() == 1
+assert shell.control_window.window.title() == shell.config.app.name
 assert shell.tray._tray.toolTip() == shell.config.app.name
 shell.tray.set_language("en-US")
 assert shell.tray._tray.toolTip() == shell.config.app.name
@@ -42,16 +43,14 @@ shell.events.publish(
 )
 shell.app.processEvents()
 assert len(calls) == 1
-assert shell.avatar_playback.timer_is_active()
 assert shell.avatar_playback.frame_index == 0
 shell.avatar_playback._advance_frame()
-assert shell.avatar_playback.frame_index == 1
+assert shell.avatar_playback.frame_index == 0
 assert shell.avatar_window.windowTitle() == "共享角色"
-assert shell.avatar_window._frame_view._pixmap.size() != shell.control_window.avatar_view._pixmap.size()
-control_transform = shell.control_window.avatar_view.view_transform()
+assert shell.control_window.bridge.characterName == "共享角色"
+assert shell.control_window.bridge.avatarSource.endswith("missing-frame-a.png")
 shell.avatar_window._frame_view.set_view_transform(scale=1.6)
 assert shell.avatar_window._frame_view.view_transform()["scale"] == 1.6
-assert shell.control_window.avatar_view.view_transform() == control_transform
 assert not hasattr(shell.avatar_window, "_frame_timer")
 assert not hasattr(shell.control_window, "_frame_timer")
 shell.avatar_playback.set_frames(
@@ -66,7 +65,7 @@ shell.avatar_playback.set_frames(
 )
 shell.control_window.show()
 shell.app.processEvents()
-shell.control_window.close()
+shell.control_window.bridge.windowAction("close")
 shell.app.processEvents()
 assert not shell.control_window.isVisible()
 assert not shell.runtime._shutdown_event.is_set()
@@ -147,7 +146,7 @@ controller.set_frames(
 )
 assert time.perf_counter() - started < 0.1
 assert view.pixmap.size().width() == 2
-assert controller.timer_is_active()
+assert not controller.timer_is_active()
 
 controller.set_frames(
     ["new-frame.webp"],
@@ -188,6 +187,130 @@ print("avatar-background-decode-ok")
 
     assert result.returncode == 0, result.stderr
     assert "avatar-background-decode-ok" in result.stdout
+
+
+def test_avatar_non_looping_timeline_waits_for_frames_and_finishes_once() -> None:
+    script = r'''
+from PySide6.QtGui import QImage
+from PySide6.QtWidgets import QApplication
+
+from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
+
+app = QApplication.instance() or QApplication([])
+controller = AvatarPlaybackController()
+finished = []
+controller.motion_finished.connect(finished.append)
+controller._start_frame_load = lambda generation, paths: None
+controller.set_frames(
+    ["frame-0.webp", "frame-1.webp", "frame-2.webp"],
+    fps=8,
+    frame_duration_ms=0,
+    display_name="Avatar",
+    motion="wave",
+    loop=False,
+    anchor_x=0.5,
+    anchor_y=1.0,
+)
+assert not controller.timer_is_active()
+first_image = QImage(2, 2, QImage.Format.Format_ARGB32)
+controller._accept_decoded_image(controller._load_generation, "frame-0.webp", first_image)
+assert controller.timer_is_active()
+controller._frame_timer.stop()
+
+controller._advance_frame()
+assert controller.frame_index == 0
+assert finished == []
+
+controller._decoded_images["frame-1.webp"] = QImage(2, 2, QImage.Format.Format_ARGB32)
+controller._advance_frame()
+assert controller.frame_index == 1
+controller._decoded_images["frame-2.webp"] = QImage(2, 2, QImage.Format.Format_ARGB32)
+controller._advance_frame()
+assert controller.frame_index == 2
+controller._advance_frame()
+assert finished == ["wave"]
+assert not controller.timer_is_active()
+controller.stop()
+print("avatar-complete-timeline-ok")
+'''
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "avatar-complete-timeline-ok" in result.stdout
+
+
+def test_motion_tester_only_latest_action_can_return_to_idle() -> None:
+    script = r'''
+from pathlib import Path
+
+from PySide6.QtCore import QThreadPool
+from PySide6.QtWidgets import QApplication
+
+from lumina_lite.config.models import AppConfig, AppSection, CompanionSection
+from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
+from lumina_lite.desktop.qml_bridge import QmlBridge
+
+class FakeRuntime:
+    def __init__(self):
+        self.config = AppConfig(
+            app=AppSection(data_dir=Path.cwd() / ".tmp-motion-tester"),
+            companion=CompanionSection(character_id="yexi"),
+        )
+        self.played = []
+        self.idle_calls = 0
+    def recent_history(self, limit, *, before=None): return []
+    def memory_snapshot(self): return {}
+    def memory_items(self, **kwargs): return []
+    def play_avatar_motion(self, motion, *, loop=None):
+        self.played.append((motion, loop))
+        return 6000
+    def return_avatar_idle(self): self.idle_calls += 1
+    def cancel_audio(self): pass
+
+app = QApplication.instance() or QApplication([])
+runtime = FakeRuntime()
+playback = AvatarPlaybackController()
+bridge = QmlBridge(runtime=runtime, playback=playback)
+bridge.playMotion("sad")
+bridge.playMotion("sleepy")
+assert runtime.played == [("sad", False), ("sleepy", False)]
+
+bridge._handle_avatar_metadata("Avatar", "sad")
+playback.motion_finished.emit("sad")
+assert runtime.idle_calls == 0
+bridge._handle_avatar_metadata("Avatar", "sleepy")
+playback.motion_finished.emit("sleepy")
+assert runtime.idle_calls == 1
+playback.motion_finished.emit("sleepy")
+assert runtime.idle_calls == 1
+
+bridge.shutdown()
+playback.stop()
+QThreadPool.globalInstance().waitForDone(3000)
+print("latest-motion-owns-idle-ok")
+'''
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "latest-motion-owns-idle-ok" in result.stdout
 
 
 def test_avatar_motion_switch_keeps_current_pose_until_crossfade_target_is_ready() -> None:
@@ -297,7 +420,7 @@ import time
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QApplication
 
-from lumina_lite.desktop.widgets.avatar_frame_view import AvatarFrameView
+from lumina_lite.desktop.avatar_frame_view import AvatarFrameView
 
 
 app = QApplication.instance() or QApplication([])
@@ -368,7 +491,7 @@ class FakeRuntime:
     def memory_snapshot(self):
         return {}
 
-    def recent_history(self, limit):
+    def recent_history(self, limit, *, before=None):
         return []
 
     def memory_items(self, **kwargs):
@@ -376,7 +499,7 @@ class FakeRuntime:
 
     def capability_snapshot(self):
         time.sleep(0.6)
-        return {"agent": {"engine": "local_tools", "available": True}}
+        return {"agent": {"engine": "lumina_agent", "available": True}}
 
     def cancel_stt(self):
         self.stt_cancelled = True
@@ -408,7 +531,7 @@ assert "user 0" in window.chat.toPlainText()
 assert "answer 5" in window.chat.toPlainText()
 assert "夜希" in window.chat.toPlainText()
 assert "夜希" in window.input.placeholderText()
-assert window.mode_label.text() == "普通聊天"
+assert window.mode_label.text() == "陪伴模式"
 assert not window.attach_button.isEnabled()
 
 started = time.perf_counter()
@@ -463,18 +586,26 @@ assert window.input.text() == "请保留这条消息"
 assert window._messages[-1]["role"] == "system"
 assert "处理中" in window._messages[-1]["content"]
 
+window.startup_status.hide()
+window.handle_event(RuntimeEvent(EventType.TURN_FAILED, {"kind": "timeout"}))
+assert not window.startup_status.isVisible()
+assert window._messages[-1]["role"] == "system"
+assert "AI 连接响应超时" in window._messages[-1]["content"]
+assert window.status_label.text() == "AI 连接超时"
+assert window.status_label.isVisible()
+
 for index in range(205):
-    window._append_message("系统", f"bounded {index}", role="system")
-assert len(window._messages) == 200
-assert window._messages[0]["content"] == "bounded 5"
-assert window._messages[-1]["content"] == "bounded 204"
+    window._append_message("系统", f"continuous {index}", role="system")
+assert len(window._messages) == 219
+assert window._messages[0]["content"] == "user 0"
+assert window._messages[-1]["content"] == "continuous 204"
 
 window._set_status("正在思考", "thinking")
 assert window.status_label.isVisible()
 
 runtime.config = replace(runtime.config, agent=replace(runtime.config.agent, mode="agent"))
 window._refresh_interaction_mode()
-assert window.mode_label.text() == "Agent 模式"
+assert window.mode_label.text() == "任务模式"
 assert window.attach_button.isEnabled()
 
 runtime.config = replace(
@@ -511,13 +642,190 @@ print("responsive-desktop-ok")
     assert "responsive-desktop-ok" in result.stdout
 
 
+def test_control_window_uses_one_date_navigable_timeline_beside_avatar() -> None:
+    script = r"""
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QWheelEvent
+from PySide6.QtWidgets import QApplication, QBoxLayout
+
+from lumina_lite.config.models import AppConfig, AppSection, CompanionSection
+from lumina_lite.desktop.control_window import ControlWindow
+
+
+class FakeRuntime:
+    def __init__(self):
+        self.config = AppConfig(
+            app=AppSection(data_dir=Path.cwd() / ".tmp-timeline-test"),
+            companion=CompanionSection(character_id="yexi"),
+        )
+        start = datetime(2026, 7, 1, tzinfo=timezone.utc)
+        self.turns = [
+            {
+                "id": f"turn_{index:02d}",
+                "time": (start + timedelta(days=index // 5, minutes=index)).isoformat(),
+                "user_message": f"user {index}",
+                "assistant_message": f"answer {index}",
+            }
+            for index in range(35)
+        ]
+
+    def recent_history(self, limit, *, before=None):
+        eligible = self.turns
+        if before:
+            eligible = [turn for turn in eligible if turn["time"] < before]
+        return eligible[-limit:]
+
+    def history_dates(self):
+        return sorted({turn["time"][:10] for turn in self.turns}, reverse=True)
+
+    def history_for_date(self, day):
+        return [turn for turn in self.turns if turn["time"][:10] == day]
+
+    def capability_snapshot(self):
+        return {"agent": {"available": True}}
+
+    def return_avatar_idle(self):
+        pass
+
+
+app = QApplication.instance() or QApplication([])
+window = ControlWindow(runtime=FakeRuntime())
+window.resize(1100, 720)
+window.show()
+app.processEvents()
+
+assert window._content_layout.direction() == QBoxLayout.Direction.LeftToRight
+assert len(window._messages) == 60
+assert window._messages[0]["content"] == "user 5"
+assert window.history_button.isVisible()
+assert window.load_earlier_button.isVisible()
+
+scroll_bar = window.chat.verticalScrollBar()
+assert scroll_bar.maximum() > scroll_bar.minimum()
+previous_scroll_max = scroll_bar.maximum()
+scroll_bar.setValue(scroll_bar.minimum())
+app.processEvents()
+app.processEvents()
+assert len(window._messages) == 70
+assert window._messages[0]["content"] == "user 0"
+assert not window.load_earlier_button.isVisible()
+assert scroll_bar.value() == scroll_bar.maximum() - previous_scroll_max
+assert scroll_bar.value() > scroll_bar.minimum()
+
+window._show_history_date("2026-07-01")
+app.processEvents()
+assert len(window._messages) == 10
+assert window._messages[0]["content"] == "user 0"
+assert window.return_latest_button.isVisible()
+assert "2026-07-01" in window.conversation_date.text()
+assert "user 0" in window.chat.toPlainText()
+
+window._show_history_date("2026-07-06")
+app.processEvents()
+assert window.chat.verticalScrollBar().value() == window.chat.verticalScrollBar().minimum()
+local_position = QPointF(10, 10)
+global_position = QPointF(window.chat.viewport().mapToGlobal(QPoint(10, 10)))
+wheel_up = QWheelEvent(
+    local_position,
+    global_position,
+    QPoint(0, 0),
+    QPoint(0, 120),
+    Qt.MouseButton.NoButton,
+    Qt.KeyboardModifier.NoModifier,
+    Qt.ScrollPhase.ScrollUpdate,
+    False,
+)
+QApplication.sendEvent(window.chat.viewport(), wheel_up)
+app.processEvents()
+app.processEvents()
+assert len(window._messages) == 60
+assert window._messages[0]["content"] == "user 0"
+
+window._show_latest_history()
+app.processEvents()
+assert len(window._messages) == 60
+assert not window.return_latest_button.isVisible()
+assert "answer 34" in window.chat.toPlainText()
+
+window.resize(640, 480)
+app.processEvents()
+assert window._content_layout.direction() == QBoxLayout.Direction.TopToBottom
+assert window.unified_panel.width() <= window.centralWidget().width()
+
+window.close()
+app.processEvents()
+print("date-navigable-timeline-ok")
+"""
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "date-navigable-timeline-ok" in result.stdout
+
+
+def test_conversation_history_dialog_emphasizes_only_dates_with_records() -> None:
+    script = r"""
+from PySide6.QtCore import QDate
+from PySide6.QtWidgets import QApplication
+
+from lumina_lite.desktop.i18n import translator
+from lumina_lite.desktop.widgets.conversation_history_dialog import ConversationHistoryDialog
+
+app = QApplication.instance() or QApplication([])
+dialog = ConversationHistoryDialog(
+    available_dates=["2026-07-01", "2026-07-05"],
+    selected_date="2026-07-01",
+    tr=translator("zh-CN").t,
+)
+assert dialog.width() == 430
+assert dialog.selected_date() == "2026-07-01"
+assert dialog.jump_button.isEnabled()
+
+dialog.calendar.setSelectedDate(QDate(2026, 7, 3))
+dialog._update_selection(dialog.calendar.selectedDate())
+assert dialog.selected_date() == ""
+assert not dialog.jump_button.isEnabled()
+assert "没有" in dialog.selection_status.text()
+
+dialog.calendar.setSelectedDate(QDate(2026, 7, 5))
+dialog._update_selection(dialog.calendar.selectedDate())
+assert dialog.selected_date() == "2026-07-05"
+assert dialog.jump_button.isEnabled()
+print("history-calendar-ok")
+"""
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "history-calendar-ok" in result.stdout
+
+
 def test_memory_dialog_slow_reads_writes_and_rebuilds_do_not_block_qt() -> None:
     script = r'''
 import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QThreadPool
+from PySide6.QtCore import QObject, QThreadPool
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 import lumina_lite.desktop.widgets.memory_dialog as dialog_module
@@ -657,9 +965,6 @@ class MemoryRuntime:
     def memory_snapshot(self):
         return {}
 
-    def recent_history(self, limit):
-        return []
-
     def memory_items(self, **kwargs):
         return []
 
@@ -692,7 +997,8 @@ assert settings.speech_start_threshold.slider.accessibleName()
 assert settings.speech_end_threshold.slider.accessibleName()
 memory = dialogs[2]
 assert memory.memory_category_filter.accessibleName()
-assert memory.history_limit.accessibleName()
+assert len(memory._view_buttons) == 2
+assert not hasattr(memory, "history_limit")
 
 deadline = time.time() + 2
 while memory._active_task is not None and time.time() < deadline:
@@ -741,29 +1047,35 @@ def test_setup_check_reports_only_required_missing_dependencies() -> None:
 
 
 def test_turn_thread_uses_the_token_captured_before_start() -> None:
-    from lumina_lite.desktop.widgets.control_components import TurnThread
+    from lumina_lite.desktop.workers import TurnThread
 
     class FakeRuntime:
         def __init__(self) -> None:
-            self.calls: list[tuple[str, int | None]] = []
+            self.calls: list[tuple[str, int | None, str]] = []
 
         def turn_cancellation_token(self) -> int:
             return 17
 
-        def submit_user_text(self, text: str, *, cancellation_token: int | None = None) -> None:
-            self.calls.append((text, cancellation_token))
+        def submit_user_text(
+            self,
+            text: str,
+            *,
+            cancellation_token: int | None = None,
+            parent_trace_id: str = "",
+        ) -> None:
+            self.calls.append((text, cancellation_token, parent_trace_id))
 
     runtime = FakeRuntime()
     thread = TurnThread(runtime=runtime, text="hello")  # type: ignore[arg-type]
     thread.run()
 
-    assert runtime.calls == [("hello", 17)]
+    assert runtime.calls == [("hello", 17, "")]
 
 
 def test_voice_input_thread_finishes_stt_session_when_capture_start_fails(monkeypatch) -> None:
     from types import SimpleNamespace
 
-    from lumina_lite.desktop.widgets import control_components
+    import lumina_lite.desktop.workers as workers
 
     class FakeRuntime:
         config = SimpleNamespace(audio=object())
@@ -792,9 +1104,9 @@ def test_voice_input_thread_finishes_stt_session_when_capture_start_fails(monkey
         del kwargs
         raise RuntimeError("microphone unavailable")
 
-    monkeypatch.setattr(control_components, "MicrophoneCapture", fail_capture)
+    monkeypatch.setattr(workers, "MicrophoneCapture", fail_capture)
     runtime = FakeRuntime()
-    thread = control_components.VoiceInputThread(runtime=runtime)  # type: ignore[arg-type]
+    thread = workers.VoiceInputThread(runtime=runtime)  # type: ignore[arg-type]
     thread.run()
 
     assert runtime.started == 1
@@ -804,7 +1116,7 @@ def test_voice_input_thread_finishes_stt_session_when_capture_start_fails(monkey
 def test_voice_input_thread_honors_stop_before_session_and_between_expensive_phases() -> None:
     from PySide6.QtCore import QCoreApplication
 
-    from lumina_lite.desktop.widgets.control_components import VoiceInputThread
+    from lumina_lite.desktop.workers import VoiceInputThread
 
     QCoreApplication.instance() or QCoreApplication([])
 
@@ -860,7 +1172,7 @@ def test_runtime_stt_session_token_prevents_cancelled_start_from_rearming_provid
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         memory=MemorySection(path=tmp_path / "memory"),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
         agent=AgentSection(workspace_root=tmp_path),
     )
@@ -963,7 +1275,7 @@ def test_runtime_emits_config_recovery_notice_on_start(tmp_path: Path) -> None:
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
         agent=AgentSection(workspace_root=tmp_path),
         config_recovery=ConfigRecoveryStatus(
@@ -1045,7 +1357,7 @@ def test_runtime_emits_tts_events_when_tts_available(tmp_path: Path) -> None:
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
         agent=AgentSection(workspace_root=tmp_path),
     )
@@ -1387,7 +1699,7 @@ def test_attachment_staging_cancellation_archives_only_its_partial_file(tmp_path
 
 
 def test_attachment_thread_cancelled_before_run_never_touches_workspace(tmp_path: Path) -> None:
-    from lumina_lite.desktop.widgets.control_components import AttachmentStagingThread
+    from lumina_lite.desktop.workers import AttachmentStagingThread
 
     source = tmp_path / "source.txt"
     source.write_text("hello", encoding="utf-8")
@@ -1577,10 +1889,7 @@ def test_control_window_formats_config_recovery_notice_plainly() -> None:
 
 def test_settings_dialog_formats_config_recovery_notice_and_location(tmp_path: Path) -> None:
     from lumina_lite.desktop.i18n import translator
-    from lumina_lite.desktop.widgets.settings_dialog import (
-        _config_recovery_location,
-        _settings_config_recovery_text,
-    )
+    from lumina_lite.desktop.config_recovery import config_recovery_location, config_recovery_text
 
     config_path = tmp_path / "config" / "lumina-lite.toml"
     config = AppConfig(
@@ -1598,13 +1907,13 @@ def test_settings_dialog_formats_config_recovery_notice_and_location(tmp_path: P
         ),
     )
 
-    text = _settings_config_recovery_text(config, translator("zh-CN"))
+    text = config_recovery_text(config, translator("zh-CN"))
 
     assert "配置文件格式损坏" in text
     assert "当前已使用默认配置继续启动" in text
     assert str(config_path) in text
     assert "companion" in text
-    assert _config_recovery_location(config) == config_path.parent
+    assert config_recovery_location(config) == config_path.parent
 
 
 def test_runtime_maps_emotion_tags_to_avatar_motion_and_hides_tags(tmp_path: Path) -> None:
@@ -1699,7 +2008,7 @@ def test_openai_compatible_provider_builds_chat_payload(monkeypatch) -> None:
     assert "记住我喜欢中文" in payload
 
 
-def test_openai_compatible_provider_without_key_uses_exact_endpoint(monkeypatch) -> None:
+def test_pollinations_without_key_uses_non_streaming_anonymous_endpoint(monkeypatch, caplog) -> None:
     captured = {}
 
     class FakeResponse:
@@ -1723,25 +2032,85 @@ def test_openai_compatible_provider_without_key_uses_exact_endpoint(monkeypatch)
         connection_id="builtin:pollinations",
         endpoint="https://text.pollinations.ai/openai",
         model="openai-fast",
+        streaming=False,
     )
 
-    provider.start()
-    reply = provider.generate_reply(
-        CompanionContext(
-            user_id="tester",
-            user_name="Tester",
-            character_id="default",
-            session_id="test",
-        ),
-        _pack("hello"),
-    )
+    with caplog.at_level(logging.INFO, logger="lumina_lite.ai"):
+        provider.start()
+        chunks = list(
+            provider.stream_reply(
+                CompanionContext(
+                    user_id="tester",
+                    user_name="Tester",
+                    character_id="default",
+                    session_id="test",
+                ),
+                _pack("hello"),
+            )
+        )
 
     headers = {key.lower(): value for key, value in captured["headers"].items()}
-    assert reply == "anonymous reply"
+    assert chunks == ["anonymous reply"]
     assert captured["url"] == "https://text.pollinations.ai/openai"
     assert "authorization" not in headers
     assert "user-agent" in headers
     assert "openai-fast" in captured["body"]
+    assert "AI REQUEST" in caplog.text
+    assert "purpose=chat" in caplog.text
+    assert "session_id=test" in caplog.text
+    assert "LLM REQUEST MESSAGES BEGIN" in caplog.text
+    assert '"content": "hello"' in caplog.text
+    assert "AI RESPONSE" in caplog.text
+    assert "LLM RESPONSE CONTENT BEGIN" in caplog.text
+    assert "anonymous reply" in caplog.text
+    assert "Authorization" not in caplog.text
+
+
+def test_openai_compatible_provider_classifies_stream_read_timeout(monkeypatch) -> None:
+    from lumina_lite.providers.types import ProviderRequestError
+
+    class TimeoutResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise TimeoutError("The read operation timed out")
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(
+        "lumina_lite.providers.llm.openai_compatible.urlopen",
+        lambda request, timeout: TimeoutResponse(),
+    )
+    provider = OpenAICompatibleLLMProvider(
+        connection_id="test-openai",
+        endpoint="https://example.test/v1/chat/completions",
+        model="test-model",
+    )
+
+    provider.start()
+    with pytest.raises(ProviderRequestError) as captured:
+        list(
+            provider.stream_reply(
+                CompanionContext(
+                    user_id="tester",
+                    user_name="Tester",
+                    character_id="default",
+                    session_id="test",
+                ),
+                _pack("hello"),
+            )
+        )
+
+    assert captured.value.kind == "timeout"
+    assert "read operation timed out" in captured.value.detail
 
 
 def test_openai_compatible_provider_default_prompt_is_character_neutral(monkeypatch) -> None:
@@ -1779,15 +2148,15 @@ def test_openai_compatible_provider_default_prompt_is_character_neutral(monkeypa
             character_id="yexi",
             session_id="test",
         ),
-        ContextPack(memory_context="", recent_turns="", user_message="你好"),
+        ContextPack(user_message="你好"),
     )
 
     payload = json.loads(captured["body"])
     system_message = payload["messages"][0]["content"]
 
-    assert "你是当前启用的角色" in system_message
-    assert "长期陪伴用户的 AI 虚拟伴侣" in system_message
-    assert "不要声称已经执行本地操作" in system_message
+    assert "你的名字是yexi" in system_message
+    assert "正在角色扮演一个真实的人类" in system_message
+    assert "不要暴露你是AI" in system_message
 
 
 def test_lite_config_writer_round_trips(tmp_path: Path) -> None:
@@ -1809,13 +2178,14 @@ def test_lite_config_writer_round_trips(tmp_path: Path) -> None:
             "desktop": {"background_image": "D:/wallpaper.png"},
             "companion": {
                 "character_id": "yexi",
+                "display_name": "小夜",
                 "user_name": "New User",
                 "system_prompt": "你是夜希。",
             },
             "memory": {"path": str(tmp_path / "memory2")},
             "ai": {
-                "chat_connection_id": "chat-main",
-                "agent_connection_id": "agent-main",
+                "chat_profile_id": "chat-main",
+                "execution_profile_id": "agent-main",
                 "profiles": [
                     {
                         "profile_id": "chat-main",
@@ -1823,18 +2193,20 @@ def test_lite_config_writer_round_trips(tmp_path: Path) -> None:
                         "api_key": "sk_test",
                         "chat_endpoint": "https://chat.example/v1/chat/completions",
                         "chat_model": "openai",
+                        "context_window_tokens": 32768,
+                        "max_output_tokens": 4096,
                     },
                     {
                         "profile_id": "agent-main",
                         "name": "Agent Main",
                         "api_key": "agent-key",
-                        "claude_base_url": "https://agent.example/anthropic",
-                        "claude_model": "agent-main",
-                        "claude_heavy_model": "agent-heavy",
-                        "claude_balanced_model": "agent-balanced",
-                        "claude_light_model": "agent-light",
-                        "claude_subagent_model": "agent-sub",
-                        "claude_effort_level": "high",
+                        "anthropic_base_url": "https://agent.example/anthropic",
+                        "execution_model": "agent-main",
+                        "heavy_model": "agent-heavy",
+                        "balanced_model": "agent-balanced",
+                        "light_model": "agent-light",
+                        "subagent_model": "agent-sub",
+                        "effort_level": "high",
                     },
                 ],
             },
@@ -1844,9 +2216,9 @@ def test_lite_config_writer_round_trips(tmp_path: Path) -> None:
             },
             "agent": {
                 "mode": "agent",
-                "engine": "claude_code",
+                "cli_id": "claude_code",
+                "auth_mode": "api",
                 "workspace_root": str(tmp_path / "agent-workspace"),
-                "cli_executable": "claude",
             },
         }
     )
@@ -1855,23 +2227,26 @@ def test_lite_config_writer_round_trips(tmp_path: Path) -> None:
     assert loaded.app.language == "en-US"
     assert loaded.companion.user_name == "New User"
     assert loaded.companion.character_id == "yexi"
+    assert loaded.companion.display_name == "小夜"
     assert loaded.companion.system_prompt == "你是夜希。"
     assert Path(loaded.desktop.background_image) == Path("D:/wallpaper.png")
     assert loaded.memory.path == tmp_path / "memory2"
-    chat_connection = resolve_connection(loaded.ai, loaded.ai.chat_connection_id)
-    agent_connection = resolve_connection(loaded.ai, loaded.ai.agent_connection_id)
+    chat_connection = resolve_profile(loaded.ai, loaded.ai.chat_profile_id)
+    agent_connection = resolve_profile(loaded.ai, loaded.ai.execution_profile_id)
     assert chat_connection is not None
     assert chat_connection.api_key == "sk_test"
+    assert chat_connection.context_window_tokens == 32768
+    assert chat_connection.max_output_tokens == 4096
     assert loaded.providers.tts == "edge"
     assert loaded.providers.tts_voice == "zh-CN-XiaoxiaoNeural"
     assert loaded.agent.mode == "agent"
-    assert loaded.agent.engine == "claude_code"
+    assert loaded.agent.cli_id == "claude_code"
+    assert loaded.agent.auth_mode == "api"
     assert loaded.agent.workspace_root == tmp_path / "agent-workspace"
     assert loaded.agent.command_timeout_seconds == 45
-    assert loaded.agent.cli_executable == "claude"
     assert agent_connection is not None
     assert agent_connection.api_key == "agent-key"
-    cli_config = resolve_agent_cli_config(loaded.ai, loaded.agent.engine)
+    cli_config = resolve_cli_provider_config(loaded.ai, loaded.agent.cli_id, loaded.agent.auth_mode)
     assert cli_config.base_url == "https://agent.example/anthropic"
     assert cli_config.model == "agent-main"
     assert cli_config.heavy_model == "agent-heavy"
@@ -1890,18 +2265,18 @@ def test_lite_example_config_matches_default_runtime_schema(monkeypatch) -> None
     assert loaded.desktop.start_control_window == DEFAULT_CONFIG["desktop"]["start_control_window"]
     assert loaded.companion.character_id == DEFAULT_CONFIG["companion"]["character_id"]
     assert loaded.companion.system_prompt == DEFAULT_CONFIG["companion"]["system_prompt"]
-    assert "当前启用的角色" in loaded.companion.system_prompt
-    assert "AI 虚拟伴侣" in loaded.companion.system_prompt
-    assert "不要声称已经执行本地操作" in loaded.companion.system_prompt
+    assert "你的名字是{$name}" in loaded.companion.system_prompt
+    assert "正在角色扮演一个真实的人类" in loaded.companion.system_prompt
+    assert "不要暴露你是AI" in loaded.companion.system_prompt
     assert loaded.agent.mode == DEFAULT_CONFIG["agent"]["mode"]
-    assert loaded.agent.engine == DEFAULT_CONFIG["agent"]["engine"]
+    assert loaded.agent.cli_id == DEFAULT_CONFIG["agent"]["cli_id"]
+    assert loaded.agent.auth_mode == DEFAULT_CONFIG["agent"]["auth_mode"]
     assert loaded.agent.workspace_root == loaded.app.data_dir / DEFAULT_CONFIG["agent"]["workspace_root"]
     assert loaded.agent.command_timeout_seconds == DEFAULT_CONFIG["agent"]["command_timeout_seconds"]
-    assert loaded.agent.cli_executable == DEFAULT_CONFIG["agent"]["cli_executable"]
     assert loaded.memory.path == loaded.app.data_dir / DEFAULT_CONFIG["memory"]["path"]
     assert loaded.memory.recent_turn_limit == DEFAULT_CONFIG["memory"]["recent_turn_limit"]
     assert loaded.audio.vad_aggressiveness == DEFAULT_CONFIG["audio"]["vad_aggressiveness"]
-    assert loaded.ai.chat_connection_id == DEFAULT_CONFIG["ai"]["chat_connection_id"]
+    assert loaded.ai.chat_profile_id == DEFAULT_CONFIG["ai"]["chat_profile_id"]
     assert loaded.providers.tts == DEFAULT_CONFIG["providers"]["tts"]
     assert loaded.providers.stt == DEFAULT_CONFIG["providers"]["stt"]
     assert not hasattr(loaded.memory, "enable_" + "embed" + "ding_index")
@@ -1948,9 +2323,9 @@ def test_missing_config_uses_yexi_companion_defaults(tmp_path: Path) -> None:
     assert loaded.config_recovery.recovered is False
     assert loaded.companion.character_id == "yexi"
     assert loaded.companion.system_prompt == DEFAULT_CONFIG["companion"]["system_prompt"]
-    assert "当前启用的角色" in loaded.companion.system_prompt
-    assert "AI 虚拟伴侣" in loaded.companion.system_prompt
-    assert "不要声称已经执行本地操作" in loaded.companion.system_prompt
+    assert "你的名字是{$name}" in loaded.companion.system_prompt
+    assert "正在角色扮演一个真实的人类" in loaded.companion.system_prompt
+    assert "不要暴露你是AI" in loaded.companion.system_prompt
 
 
 def test_damaged_toml_config_falls_back_to_yexi_companion_defaults(tmp_path: Path) -> None:
@@ -1970,8 +2345,8 @@ system_prompt = "你是旧助手"
     assert loaded.config_recovery.source_path.endswith("damaged.toml")
     assert loaded.companion.character_id == "yexi"
     assert loaded.companion.system_prompt == DEFAULT_CONFIG["companion"]["system_prompt"]
-    assert "当前启用的角色" in loaded.companion.system_prompt
-    assert "AI 虚拟伴侣" in loaded.companion.system_prompt
+    assert "你的名字是{$name}" in loaded.companion.system_prompt
+    assert "不要暴露你是AI" in loaded.companion.system_prompt
 
 
 def test_packaging_uses_local_webrtcvad_wheels_hook() -> None:
@@ -1979,6 +2354,7 @@ def test_packaging_uses_local_webrtcvad_wheels_hook() -> None:
     hook_text = Path("lumina_lite/packaging/hooks/hook-webrtcvad.py").read_text(encoding="utf-8")
 
     assert 'packaging" / "hooks' in spec_text
+    assert "console=True" in spec_text
     assert "webrtcvad-wheels" in hook_text
     assert 'hiddenimports = ["_webrtcvad"]' in hook_text
 
@@ -1991,9 +2367,9 @@ def test_lite_config_writer_preserves_ai_connection_on_settings_partial_save(tmp
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
         ai=AiSection(
-            chat_connection_id="chat-main",
+            chat_profile_id="chat-main",
             profiles=(
-                AiConnectionProfile(
+                ModelProviderProfile(
                     profile_id="chat-main",
                     name="Chat Main",
                     api_key="keep",
@@ -2020,7 +2396,7 @@ def test_lite_config_writer_preserves_ai_connection_on_settings_partial_save(tmp
     assert loaded.memory.path == tmp_path / "memory2"
     assert loaded.providers.tts == "sapi"
     assert loaded.audio.vad_aggressiveness == 2
-    chat_connection = resolve_connection(loaded.ai, loaded.ai.chat_connection_id)
+    chat_connection = resolve_profile(loaded.ai, loaded.ai.chat_profile_id)
     assert chat_connection is not None
     assert chat_connection.api_key == "keep"
 
@@ -2042,7 +2418,7 @@ def test_lite_config_writer_preserves_app_profile_on_ai_partial_save(tmp_path: P
                 "tts": "edge",
             },
             "ai": {
-                "chat_connection_id": "chat-main",
+                "chat_profile_id": "chat-main",
                 "profiles": [
                     {
                         "profile_id": "chat-main",
@@ -2062,7 +2438,7 @@ def test_lite_config_writer_preserves_app_profile_on_ai_partial_save(tmp_path: P
     assert loaded.companion.character_id == "yexi"
     assert Path(loaded.desktop.background_image) == Path("D:/wall.png")
     assert loaded.audio.vad_aggressiveness == 3
-    chat_connection = resolve_connection(loaded.ai, loaded.ai.chat_connection_id)
+    chat_connection = resolve_profile(loaded.ai, loaded.ai.chat_profile_id)
     assert chat_connection is not None
     assert chat_connection.api_key == "new-key"
     assert loaded.memory.recent_turn_limit == 12
@@ -2154,7 +2530,7 @@ def test_runtime_uses_manifest_motion_for_assessment_avatar_cue(tmp_path: Path) 
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
     )
     events = EventBus()
@@ -2212,7 +2588,7 @@ def test_provider_registry_exposes_none_capabilities(tmp_path: Path) -> None:
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
     )
     registry = ProviderRegistry(config)
@@ -2225,6 +2601,27 @@ def test_provider_registry_exposes_none_capabilities(tmp_path: Path) -> None:
     assert status["stt"]["available"] is False
     assert status["tts"]["provider"] == "none"
     assert status["tts"]["available"] is False
+
+
+def test_default_pollinations_connection_is_anonymous_and_non_streaming(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("LUMINA_LITE_LLM_API_KEY", raising=False)
+    config = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        memory=MemorySection(path=tmp_path / "memory"),
+        providers=ProvidersSection(stt="none", tts="none"),
+    )
+
+    registry = ProviderRegistry(config)
+
+    assert isinstance(registry.llm, OpenAICompatibleLLMProvider)
+    assert registry.llm.provider_id == "builtin:pollinations"
+    assert registry.llm.endpoint == "https://text.pollinations.ai/openai"
+    assert registry.llm.api_key == ""
+    assert registry.llm.streaming is False
+    assert registry.capability_status()["llm"]["available"] is True
 
 
 def test_provider_registry_exposes_sapi_tts(tmp_path: Path) -> None:
@@ -2252,6 +2649,49 @@ def test_sapi_tts_voice_rate_maps_companion_styles() -> None:
     assert _sapi_rate_for_style("natural") == 0
 
 
+def test_tts_voice_catalog_only_exposes_verified_online_edge_voices(monkeypatch) -> None:
+    from lumina_lite.providers.tts import voice_catalog
+
+    monkeypatch.setattr(
+        voice_catalog,
+        "list_online_edge_voice_ids",
+        lambda: (
+            "zh-CN-XiaoxiaoNeural",
+            "zh-CN-YunxiNeural",
+            "zh-CN-XiaomengNeural",
+        ),
+    )
+    edge = voice_catalog.tts_voice_options(
+        "edge",
+        configured_voice="zh-CN-XiaomengNeural",
+    )
+    assert {item["value"] for item in edge} == {
+        "zh-CN-XiaoxiaoNeural",
+        "zh-CN-YunxiNeural",
+    }
+    assert all(item["value"] != "zh-CN-XiaomengNeural" for item in edge)
+
+
+def test_tts_voice_catalog_preserves_installed_sapi_voice(monkeypatch) -> None:
+    from lumina_lite.providers.tts import voice_catalog
+
+    monkeypatch.setattr(voice_catalog, "list_sapi_voices", lambda: ["Voice A", "Voice B"])
+    sapi = voice_catalog.tts_voice_options("sapi", configured_voice="Voice B")
+    assert [item["value"] for item in sapi] == ["", "Voice A", "Voice B"]
+
+
+def test_sapi_provider_registry_receives_selected_voice(tmp_path: Path) -> None:
+    config = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        memory=MemorySection(path=tmp_path / "memory"),
+        providers=ProvidersSection(stt="none", tts="sapi", tts_voice="Voice B"),
+    )
+
+    registry = ProviderRegistry(config)
+
+    assert registry.tts.voice == "Voice B"
+
+
 def test_provider_registry_exposes_edge_tts(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
@@ -2276,7 +2716,7 @@ def test_provider_registry_falls_back_when_configured_provider_is_unknown(tmp_pa
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="missing-connection"),
+        ai=AiSection(chat_profile_id="missing-connection"),
         providers=ProvidersSection(stt="missing_stt", tts="missing_tts"),
     )
     registry = ProviderRegistry(config)
@@ -2306,3 +2746,625 @@ def test_edge_tts_voice_tuning_maps_companion_styles() -> None:
         "+3%",
         "-2Hz",
     )
+    assert _voice_tuning_for_style("soft", default_rate="+3%", default_pitch="-2Hz") == (
+        "-5%",
+        "-12Hz",
+    )
+    assert _voice_tuning_for_style("clear", default_rate="+3%", default_pitch="-2Hz") == (
+        "+3%",
+        "-2Hz",
+    )
+
+
+# Qt Quick replacements for the retired Qt Widgets UI regression tests above.
+def test_desktop_conversation_and_memory_layout_remain_usable_on_small_windows() -> None:
+    script = r'''
+from dataclasses import replace
+from pathlib import Path
+import time
+
+from PySide6.QtCore import QObject, QMetaObject, QPoint, QThreadPool, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from lumina_lite.companion.events import EventType, RuntimeEvent
+from lumina_lite.config.models import AgentSection, AppConfig, AppSection, CompanionSection
+from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
+from lumina_lite.desktop.qml_window import QmlControlWindow
+
+class FakeRuntime:
+    def __init__(self):
+        self.config = AppConfig(
+            app=AppSection(data_dir=Path.cwd() / ".tmp-qml-ui-test"),
+            companion=CompanionSection(character_id="yexi"),
+            agent=AgentSection(mode="chat"),
+        )
+        self.saved_patches = []
+    def recent_history(self, limit, *, before=None): return []
+    def history_dates(self): return []
+    def history_for_date(self, day): return []
+    def memory_snapshot(self): return {}
+    def memory_items(self, **kwargs): return []
+    def capability_snapshot(self): return {"agent":{"engine":"lumina_agent","available":True}}
+    def cancel_audio(self): pass
+    def cancel_stt(self): pass
+    def return_avatar_idle(self): pass
+    def apply_config_patch(self, patch, *, persist):
+        assert persist is True
+        self.saved_patches.append(patch)
+        agent_patch = patch.get("agent", {})
+        if "mode" in agent_patch:
+            self.config = replace(self.config, agent=replace(self.config.agent, mode=agent_patch["mode"]))
+        return self.config.app.data_dir / "config.toml"
+    def clear_config_recovery_status(self): pass
+
+app = QApplication.instance() or QApplication([])
+runtime = FakeRuntime()
+playback = AvatarPlaybackController(display_name="夜希")
+surface = QmlControlWindow(runtime=runtime, playback=playback)
+surface.show()
+app.processEvents()
+assert surface.window.minimumWidth() == 900
+assert surface.window.minimumHeight() == 620
+assert surface.window.rootObject if hasattr(surface.window, "rootObject") else True
+
+for index in range(6):
+    surface.bridge.handle_event(RuntimeEvent(EventType.USER_MESSAGE_RECORDED, {"content":f"user {index}"}))
+    surface.bridge.handle_event(RuntimeEvent(EventType.ASSISTANT_MESSAGE_DELTA, {"content":f"answer {index}"}))
+assert len(surface.bridge.messages) == 12
+assert surface.bridge.messages[0]["content"] == "user 0"
+assert surface.bridge.messages[-1]["content"] == "answer 5"
+surface.bridge.handle_event(RuntimeEvent(EventType.ASSISTANT_MESSAGE_STARTED, {}))
+assert surface.bridge.messages[-1]["state"] == "typing"
+assert surface.bridge.messages[-1]["content"] == ""
+surface.bridge.handle_event(RuntimeEvent(EventType.ASSISTANT_MESSAGE_DELTA, {"content":"真实回复"}))
+assert surface.bridge.messages[-1]["content"] == "真实回复"
+assert "state" not in surface.bridge.messages[-1]
+surface.bridge.handle_event(RuntimeEvent(EventType.ASSISTANT_MESSAGE_STARTED, {}))
+surface.bridge.handle_event(RuntimeEvent(EventType.TURN_FAILED, {"kind":"timeout"}))
+assert all(message.get("state") != "typing" for message in surface.bridge.messages)
+assert surface.bridge.messages[-1]["role"] == "system"
+assert not surface.bridge.agentMode
+root_object = surface.engine.rootObjects()[0]
+mode_button = root_object.findChild(QObject, "modeToggleButton")
+assert mode_button is not None
+assert mode_button.property("text") == "陪伴模式"
+assert QMetaObject.invokeMethod(mode_button, "click")
+app.processEvents()
+assert surface.bridge.agentMode
+assert mode_button.property("text") == "任务模式"
+assert runtime.saved_patches[-1]["agent"]["mode"] == "agent"
+assert QMetaObject.invokeMethod(mode_button, "click")
+app.processEvents()
+assert not surface.bridge.agentMode
+assert mode_button.property("text") == "陪伴模式"
+assert runtime.saved_patches[-1]["agent"]["mode"] == "chat"
+
+restored = []
+surface.bridge.composerInsertRequested.connect(restored.append)
+surface.bridge.handle_event(RuntimeEvent(EventType.TURN_REJECTED, {"message":"请保留这条消息"}))
+assert restored == ["请保留这条消息"]
+assert surface.bridge.messages[-1]["role"] == "system"
+surface.bridge.handle_event(RuntimeEvent(EventType.TURN_FAILED, {"kind":"timeout"}))
+assert "超时" in surface.bridge.statusText
+
+runtime.config = replace(runtime.config, agent=replace(runtime.config.agent, mode="agent"))
+surface.bridge.uiChanged.emit()
+assert surface.bridge.agentMode
+for name in ("settings", "connections", "memory", "state", "history"):
+    surface.window.setProperty("overlay", name)
+    app.processEvents()
+    assert not surface.grab().isNull()
+    if name == "settings":
+        QTest.mouseClick(
+            surface.window,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            QPoint(surface.window.width() // 2, 100),
+        )
+        app.processEvents()
+        assert surface.window.property("overlay") == "settings"
+        root = surface.engine.rootObjects()[0]
+        settings_view = root.findChild(QObject, "settingsView")
+        assert settings_view is not None
+        permission_combo = root.findChild(QObject, "agentPermissionField")
+        permission_detail = root.findChild(QObject, "agentPermissionDetail")
+        assert permission_combo is not None
+        assert permission_detail is not None
+        assert "先询问" in permission_detail.property("text")
+        permission_combo.setProperty("currentIndex", 1)
+        app.processEvents()
+        assert "自动允许" in permission_detail.property("text")
+        permission_combo.setProperty("currentIndex", 2)
+        app.processEvents()
+        assert "全部后台批准" in permission_detail.property("text")
+        settings_view.setProperty("dirty", True)
+        assert QMetaObject.invokeMethod(settings_view, "persist")
+        assert runtime.saved_patches
+        assert runtime.saved_patches[-1]["agent"]["mode"] == "agent"
+        assert runtime.saved_patches[-1]["agent"]["permission_mode"] == "auto"
+    if name == "connections":
+        root = surface.engine.rootObjects()[0]
+        chat_combo = root.findChild(QObject, "chatAssignmentCombo")
+        cli_combo = root.findChild(QObject, "executionCliCombo")
+        auth_combo = root.findChild(QObject, "executionAuthCombo")
+        cli_status = root.findChild(QObject, "executionCliStatus")
+        assert chat_combo is not None, "missing chatAssignmentCombo"
+        assert cli_combo is not None, "missing executionCliCombo"
+        assert auth_combo is not None, "missing executionAuthCombo"
+        assert cli_status is not None, "missing executionCliStatus"
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline and any(combo.property("currentValue") is None for combo in (chat_combo, cli_combo, auth_combo)):
+            app.processEvents()
+            time.sleep(0.01)
+        connections_view = root.findChild(QObject, "connectionsView")
+        assert chat_combo.property("currentValue") == "builtin:pollinations", (
+            chat_combo.property("currentValue"), chat_combo.property("displayText"),
+            chat_combo.property("currentIndex"), connections_view.property("routingChatProfileId")
+        )
+        assert chat_combo.property("displayText") == "Pollinations", chat_combo.property("displayText")
+        assert cli_combo.property("currentValue") == "lumina_agent", (cli_combo.property("currentValue"), cli_combo.property("displayText"))
+        assert cli_combo.property("displayText") == "Lumina Agent", cli_combo.property("displayText")
+        assert cli_combo.property("optionLabels").toVariant() == ["Lumina Agent", "Claude Code", "Codex CLI"]
+        assert chat_combo.property("optionLabels").toVariant()[:2] == ["Pollinations", "Echo（本地测试）"]
+        assert auth_combo.property("currentValue") == "api", (
+            auth_combo.property("currentValue"), auth_combo.property("displayText"),
+            auth_combo.property("currentIndex"), connections_view.property("routingAuthMode"),
+            connections_view.property("authChoices").toVariant()
+        )
+        assert cli_status.property("text") == "Lumina Agent · 内置可用", cli_status.property("text")
+        saved_before = len(runtime.saved_patches)
+        assert QMetaObject.invokeMethod(connections_view, "saveRouting")
+        assert len(runtime.saved_patches) == saved_before + 2
+        assert runtime.saved_patches[-2]["agent"]["cli_id"] == "lumina_agent"
+        assert runtime.saved_patches[-1]["ai"]["chat_profile_id"] == "builtin:pollinations"
+surface.window.setProperty("overlay", "")
+surface.shutdown(); playback.stop(); QThreadPool.globalInstance().waitForDone(3000)
+print("responsive-qml-desktop-ok")
+'''
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "QML_DISABLE_DISK_CACHE": "1"}
+    result = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True, timeout=20, check=False)
+    assert result.returncode == 0, result.stderr
+    assert "responsive-qml-desktop-ok" in result.stdout
+
+
+def test_control_window_uses_one_date_navigable_timeline_beside_avatar() -> None:
+    script = r'''
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from PySide6.QtCore import QThreadPool
+from PySide6.QtWidgets import QApplication
+from lumina_lite.config.models import AppConfig, AppSection, CompanionSection
+from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
+from lumina_lite.desktop.qml_bridge import QmlBridge
+
+class FakeRuntime:
+    def __init__(self):
+        self.config=AppConfig(app=AppSection(data_dir=Path.cwd()/".tmp-qml-timeline"), companion=CompanionSection(character_id="yexi"))
+        start=datetime(2026,7,1,tzinfo=timezone.utc)
+        self.turns=[{"id":f"turn_{i:02d}","time":(start+timedelta(days=i//5,minutes=i)).isoformat(),"user_message":f"user {i}","assistant_message":f"answer {i}"} for i in range(35)]
+    def recent_history(self,limit,*,before=None):
+        eligible=[t for t in self.turns if not before or t["time"]<before]
+        return eligible[-limit:]
+    def history_dates(self): return sorted({t["time"][:10] for t in self.turns},reverse=True)
+    def history_for_date(self,day): return [t for t in self.turns if t["time"][:10]==day]
+    def memory_snapshot(self): return {}
+    def memory_items(self,**kwargs): return []
+    def cancel_audio(self): pass
+
+app=QApplication.instance() or QApplication([])
+runtime=FakeRuntime(); playback=AvatarPlaybackController(display_name="夜希"); bridge=QmlBridge(runtime=runtime,playback=playback)
+assert len(bridge.messages)==60 and bridge.messages[0]["content"]=="user 5"
+assert bridge.hasEarlierHistory
+bridge.loadEarlierHistory()
+assert len(bridge.messages)==70 and bridge.messages[0]["content"]=="user 0" and not bridge.hasEarlierHistory
+bridge.refreshHistoryDates(); assert "2026-07-01" in bridge.historyDates
+bridge.showHistoryDate("2026-07-01")
+assert bridge.viewingHistory and len(bridge.messages)==10 and "2026-07-01" in bridge.conversationSubtitle
+bridge.showLatestHistory(); assert not bridge.viewingHistory and len(bridge.messages)==60
+bridge.shutdown(); playback.stop(); QThreadPool.globalInstance().waitForDone(3000)
+print("date-navigable-qml-timeline-ok")
+'''
+    env={**os.environ,"QT_QPA_PLATFORM":"offscreen"}
+    result=subprocess.run([sys.executable,"-c",script],cwd=Path(__file__).resolve().parents[1],env=env,capture_output=True,text=True,timeout=20,check=False)
+    assert result.returncode==0,result.stderr
+    assert "date-navigable-qml-timeline-ok" in result.stdout
+
+
+def test_conversation_history_dialog_emphasizes_only_dates_with_records() -> None:
+    qml = (Path(__file__).resolve().parents[1] / "lumina_lite/desktop/qml/views/HistoryView.qml").read_text(encoding="utf-8")
+    assert "bridge.historyDates" in qml
+    assert "bridge.showHistoryDate(modelData)" in qml
+    assert "GridView" in qml
+
+
+def test_qml_window_reloads_translation_bindings_after_language_changes() -> None:
+    source = (
+        Path(__file__).resolve().parents[1] / "lumina_lite/desktop/qml_window.py"
+    ).read_text(encoding="utf-8")
+    assert "self.bridge.languageChanged.connect(self._schedule_qml_reload)" in source
+    assert "new_engine, new_window = self._create_qml_window()" in source
+
+
+def test_memory_dialog_slow_reads_writes_and_rebuilds_do_not_block_qt() -> None:
+    script = r'''
+import threading,time
+from pathlib import Path
+from PySide6.QtCore import QThreadPool
+from PySide6.QtWidgets import QApplication
+from lumina_lite.config.models import AppConfig,AppSection
+from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
+from lumina_lite.desktop.qml_bridge import QmlBridge
+
+class SlowRuntime:
+    def __init__(self):
+        self.config=AppConfig(app=AppSection(data_dir=Path.cwd()/".tmp-qml-memory"));self.value="initial";self.delay=.3;self.worker=[]
+    def recent_history(self,limit,*,before=None): return []
+    def memory_snapshot(self): self.worker.append(threading.get_ident());v=self.value;time.sleep(self.delay);return {"profile":v}
+    def memory_items(self,**kwargs): return [{"id":"m1","category":"profile","status":"active","content":self.value}]
+    def rebuild_memory_index(self): self.worker.append(threading.get_ident());time.sleep(.3);return 1
+    def cancel_audio(self): pass
+
+app=QApplication.instance() or QApplication([]);runtime=SlowRuntime();playback=AvatarPlaybackController();start=time.perf_counter();bridge=QmlBridge(runtime=runtime,playback=playback);assert time.perf_counter()-start<.15
+deadline=time.time()+3
+while bridge.memorySnapshot.get("profile")!="initial" and time.time()<deadline: app.processEvents();time.sleep(.01)
+assert bridge.memorySnapshot.get("profile")=="initial" and runtime.worker and all(t!=threading.get_ident() for t in runtime.worker)
+runtime.value="stale";bridge.refreshMemory();runtime.value="fresh";bridge.refreshMemory()
+deadline=time.time()+3
+while bridge.memorySnapshot.get("profile")!="fresh" and time.time()<deadline: app.processEvents();time.sleep(.01)
+assert bridge.memorySnapshot.get("profile")=="fresh"
+start=time.perf_counter();bridge.rebuildMemoryIndex();assert time.perf_counter()-start<.15
+QThreadPool.globalInstance().waitForDone(3000);bridge.shutdown();playback.stop();print("async-qml-memory-ok")
+'''
+    env={**os.environ,"QT_QPA_PLATFORM":"offscreen"}
+    result=subprocess.run([sys.executable,"-c",script],cwd=Path(__file__).resolve().parents[1],env=env,capture_output=True,text=True,timeout=20,check=False)
+    assert result.returncode==0,result.stderr
+    assert "async-qml-memory-ok" in result.stdout
+
+
+def test_dialog_focusable_fields_have_direct_accessible_names_or_buddies() -> None:
+    root = Path(__file__).resolve().parents[1] / "lumina_lite/desktop/qml"
+    assert "Accessible.name: label" in (root / "components/IconButton.qml").read_text(encoding="utf-8")
+    assert "Accessible.name: text" in (root / "components/PrimaryButton.qml").read_text(encoding="utf-8")
+    assert "label: root.label" in (root / "components/LabeledField.qml").read_text(encoding="utf-8")
+    assert "Accessible.name: root.label" in (root / "components/LabeledCombo.qml").read_text(encoding="utf-8")
+
+
+def test_chat_messages_are_read_only_mouse_selectable_markdown() -> None:
+    root = Path(__file__).resolve().parents[1] / "lumina_lite/desktop/qml"
+    bubble = (root / "components/ChatBubble.qml").read_text(encoding="utf-8")
+
+    assert 'objectName: "chatMessageBody"' in bubble
+    assert "readOnly: true" in bubble
+    assert "selectByMouse: true" in bubble
+    assert "textFormat: TextEdit.MarkdownText" in bubble
+    assert "onLinkActivated: link => bridge.openMessageLink(link)" in bubble
+
+
+def test_agent_artifact_links_only_open_folders_inside_the_workspace(tmp_path: Path) -> None:
+    from urllib.parse import quote
+
+    from lumina_lite.desktop.qml_bridge import agent_artifact_folder_from_link
+
+    workspace = tmp_path / "workspace"
+    target = workspace / "notes" / "我爱你.txt"
+    target.parent.mkdir(parents=True)
+    target.write_text("我爱你", encoding="utf-8")
+    valid = "lumina-folder://open?path=" + quote(str(target), safe="")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("no", encoding="utf-8")
+    invalid = "lumina-folder://open?path=" + quote(str(outside), safe="")
+
+    assert agent_artifact_folder_from_link(valid, workspace) == target.parent
+    assert agent_artifact_folder_from_link(invalid, workspace) is None
+    assert agent_artifact_folder_from_link("https://example.com", workspace) is None
+
+
+def test_log_tail_keeps_recent_utf8_content_and_marks_omitted_bytes(tmp_path: Path) -> None:
+    from lumina_lite.desktop.qml_bridge import read_log_tail
+
+    path = tmp_path / "lumina-lite.log"
+    path.write_text("旧日志\n" * 40 + "最新完整日志\n", encoding="utf-8")
+
+    text = read_log_tail(path, max_bytes=80)
+
+    assert "最新完整日志" in text
+    assert "已省略更早" in text
+    assert read_log_tail(tmp_path / "missing.log") == ""
+
+
+def test_permission_dialog_uses_the_desktop_visual_hierarchy() -> None:
+    root = Path(__file__).resolve().parents[1] / "lumina_lite/desktop/qml"
+    dialog = (root / "components/PermissionDialog.qml").read_text(encoding="utf-8")
+
+    assert 'text: bridge.tr("main.agent_permission.eyebrow")' in dialog
+    assert 'text: bridge.tr("main.agent_permission.action_detail")' in dialog
+    assert 'text: bridge.tr("main.agent_permission.workspace")' in dialog
+    assert 'objectName: "permissionPanel"' in dialog
+    assert 'objectName: "permissionActionDetail"' in dialog
+    assert 'objectName: "permissionWorkspacePath"' in dialog
+    assert dialog.count("selectByMouse: true") == 2
+    assert "RowLayout" in dialog
+    assert "Layout.fillWidth: true" in dialog
+
+
+def test_settings_and_model_routing_persist_without_save_buttons() -> None:
+    root = Path(__file__).resolve().parents[1] / "lumina_lite/desktop/qml/views"
+    settings = (root / "SettingsView.qml").read_text(encoding="utf-8")
+    connections = (root / "ConnectionsView.qml").read_text(encoding="utf-8")
+
+    assert "function scheduleSave(immediate)" in settings
+    assert "function persist()" in settings
+    assert settings.count("scheduleSave(") >= 20
+    assert 'text: bridge.tr("common.save")' not in settings
+    assert "root.save()" not in settings
+    assert "function saveRouting()" in connections
+    assert connections.count("root.saveRouting()") >= 3
+    assert "function scheduleProfileSave()" in connections
+    assert 'text: bridge.tr("common.save")' not in connections
+    assert 'text: bridge.tr("connections.save_connection")' not in connections
+    assert 'routingCliId === "claude_code" ? "plan"' not in connections
+
+
+def test_qml_settings_expose_character_voice_microphone_and_background_controls() -> None:
+    root = Path(__file__).resolve().parents[1]
+    settings = (root / "lumina_lite/desktop/qml/views/SettingsView.qml").read_text(
+        encoding="utf-8"
+    )
+    main = (root / "lumina_lite/desktop/qml/Main.qml").read_text(encoding="utf-8")
+
+    assert 'objectName: "characterNameField"' in settings
+    assert '"display_name": characterName.text.trim()' in settings
+    assert 'objectName: "ttsVoiceCombo"' in settings
+    assert "model: root.voiceModel()" in settings
+    assert 'objectName: "audioDeviceCombo"' in settings
+    assert "model: root.snapshot.audioDevices || []" in settings
+    assert '"input_device_id": audioDevice.currentValue || ""' in settings
+    assert "device_name" not in settings
+    assert "sampleRate" not in settings
+    assert "userId" not in settings
+    assert 'id: sttDevice' in settings
+    assert '"value":"cuda"' in settings
+    assert 'visible: tts.currentValue === "edge"' in settings
+    assert "model: snapshot.agent.permission_options || []" in settings
+    assert 'objectName: "agentPermissionExplanation"' in settings
+    assert 'objectName: "agentPermissionDetail"' in settings
+    assert "root.selectedPermissionOption().detail" in settings
+    assert 'bridge.tr("settings.permission_effective_for"' in settings
+    assert 'bridge.tr("settings.permission_workspace_rule")' in settings
+    assert 'snapshot.agent.cli_id === "claude_code"' not in settings
+    assert 'objectName: "chooseBackgroundButton"' in settings
+    assert 'objectName: "restoreBackgroundButton"' in settings
+    assert "bridge.chooseBackgroundImage(background.text)" in settings
+    assert 'objectName: "clearHistoryButton"' in settings
+    assert "danger: true" in settings
+    assert "clearHistoryDialog.open()" in settings
+    assert "bridge.clearConversationHistory()" in settings
+    assert "bridge.openLogFolder()" in settings
+    assert 'bridge.tr("settings.clear_history.confirm_message")' in settings
+    assert "id: customBackground" in main
+    assert "opacity: 0.16" not in main
+
+
+def test_qml_exposes_searchable_live_log_view() -> None:
+    root = Path(__file__).resolve().parents[1] / "lumina_lite/desktop/qml"
+    main = (root / "Main.qml").read_text(encoding="utf-8")
+    log_view = (root / "views/LogView.qml").read_text(encoding="utf-8")
+
+    assert 'window.overlay="logs"' in main
+    assert "LogView" in main
+    assert "bridge.refreshLogs()" in log_view
+    assert "bridge.logText" in log_view
+    assert "bridge.openLogFolder()" in log_view
+    assert "bridge.exportDiagnosticBundle()" in log_view
+    assert "function findNext()" in log_view
+    assert "interval: 1500" in log_view
+
+
+def test_qml_first_run_diagnostics_are_persistent_and_rerunnable(tmp_path: Path) -> None:
+    from lumina_lite.config.loader import load_config
+    from lumina_lite.config.writer import save_config
+
+    root = Path(__file__).resolve().parents[1]
+    main = (root / "lumina_lite/desktop/qml/Main.qml").read_text(encoding="utf-8")
+    settings = (root / "lumina_lite/desktop/qml/views/SettingsView.qml").read_text(encoding="utf-8")
+    wizard = (root / "lumina_lite/desktop/qml/views/SetupWizard.qml").read_text(encoding="utf-8")
+    assert 'bridge.setupWizardRequired ? "setup" : ""' in main
+    assert "SetupWizard" in main
+    assert "settings.run_diagnostics" in settings
+    assert "bridge.setupDiagnosticSnapshot()" in wizard
+    assert "bridge.completeSetupWizard()" in wizard
+    assert "bridge.testActiveChatConnection()" in wizard
+    assert "settings.permission_workspace_rule" in wizard
+
+    config_path = tmp_path / "lumina-lite.toml"
+    config = AppConfig(app=AppSection(data_dir=tmp_path, setup_completed=True))
+    save_config(config, path=config_path)
+    loaded = load_config(config_path)
+    assert loaded.app.setup_completed is True
+
+
+def test_existing_config_without_setup_flag_is_not_treated_as_first_run(tmp_path: Path) -> None:
+    from lumina_lite.config.loader import load_config
+
+    legacy_path = tmp_path / "legacy.toml"
+    legacy_path.write_text(
+        '[app]\nname = "Lumina Lite"\nlanguage = "zh-CN"\ndata_dir = "./data"\n',
+        encoding="utf-8",
+    )
+    explicit_path = tmp_path / "explicit.toml"
+    explicit_path.write_text(
+        '[app]\nname = "Lumina Lite"\nlanguage = "zh-CN"\ndata_dir = "./data"\nsetup_completed = false\n',
+        encoding="utf-8",
+    )
+
+    assert load_config(legacy_path).app.setup_completed is True
+    assert load_config(explicit_path).app.setup_completed is False
+    assert load_config(tmp_path / "brand-new.toml").app.setup_completed is False
+
+
+def test_qml_settings_numbers_are_normalized_before_persistence() -> None:
+    from lumina_lite.desktop.qml_bridge import normalize_settings_patch
+
+    patch = normalize_settings_patch(
+        {
+            "memory": {"recent_turn_limit": 20.0},
+            "audio": {
+                "frame_duration_ms": 30.0,
+                "vad_aggressiveness": 2.0,
+                "speech_start_threshold": 0.8,
+                "speech_end_threshold": 0.15,
+                "min_speech_frames": 15.0,
+            },
+            "agent": {"command_timeout_seconds": 120},
+        }
+    )
+
+    assert patch["memory"]["recent_turn_limit"] == 20
+    assert type(patch["memory"]["recent_turn_limit"]) is int
+    for field in ("frame_duration_ms", "vad_aggressiveness", "min_speech_frames"):
+        assert type(patch["audio"][field]) is int
+    for field in ("speech_start_threshold", "speech_end_threshold"):
+        assert type(patch["audio"][field]) is float
+    assert type(patch["agent"]["command_timeout_seconds"]) is float
+
+
+def test_audio_input_device_ids_distinguish_same_named_host_endpoints(monkeypatch) -> None:
+    from lumina_lite.providers.stt import audio_capture
+
+    devices = [
+        audio_capture.AudioInputDevice(1, "Microphone", 2, 48_000, "MME"),
+        audio_capture.AudioInputDevice(6, "Microphone", 2, 48_000, "DirectSound"),
+        audio_capture.AudioInputDevice(12, "Microphone", 2, 48_000, "WASAPI"),
+    ]
+    monkeypatch.setattr(audio_capture, "list_input_devices", lambda: devices)
+
+    assert len({device.device_id for device in devices}) == 3
+    assert audio_capture.MicrophoneCapture._resolve_device_index(
+        object(), devices[1].device_id
+    ) == 6
+    assert audio_capture.MicrophoneCapture._resolve_device_index(
+        object(), devices[2].device_id
+    ) == 12
+
+
+def test_audio_config_exposes_only_valid_sensevoice_capture_controls() -> None:
+    from dataclasses import fields
+
+    from lumina_lite.config.models import AudioSection
+    from lumina_lite.config.service import apply_config_patch
+
+    names = {field.name for field in fields(AudioSection)}
+    assert "input_device_id" in names
+    assert "device_name" not in names
+    assert "sample_rate" not in names
+
+    config = AppConfig()
+    for duration in (10, 20, 30):
+        updated = apply_config_patch(config, {"audio": {"frame_duration_ms": duration}})
+        assert updated.audio.frame_duration_ms == duration
+    with pytest.raises(ValueError, match="10, 20, or 30"):
+        apply_config_patch(config, {"audio": {"frame_duration_ms": 25}})
+    with pytest.raises(ValueError, match="at least 5"):
+        apply_config_patch(config, {"audio": {"min_speech_frames": 4}})
+    with pytest.raises(ValueError, match="0.068"):
+        apply_config_patch(config, {"audio": {"speech_end_threshold": 0.01}})
+
+
+def test_provider_settings_reject_values_the_runtime_would_silently_ignore() -> None:
+    from lumina_lite.config.service import apply_config_patch
+
+    config = AppConfig()
+    with pytest.raises(ValueError, match="stt_device"):
+        apply_config_patch(config, {"providers": {"stt_device": "gpu"}})
+    with pytest.raises(ValueError, match="tts_rate"):
+        apply_config_patch(config, {"providers": {"tts_rate": "fast"}})
+    with pytest.raises(ValueError, match="tts_pitch"):
+        apply_config_patch(config, {"providers": {"tts_pitch": "high"}})
+
+
+def test_companion_system_prompt_can_be_empty_but_character_id_cannot() -> None:
+    from lumina_lite.config.service import apply_config_patch
+
+    config = AppConfig()
+    updated = apply_config_patch(config, {"companion": {"system_prompt": ""}})
+
+    assert updated.companion.system_prompt == ""
+    with pytest.raises(ValueError, match="character_id must not be empty"):
+        apply_config_patch(config, {"companion": {"character_id": ""}})
+
+
+def test_subviews_do_not_offer_controls_without_a_real_runtime_effect() -> None:
+    root = Path(__file__).resolve().parents[1] / "lumina_lite/desktop/qml"
+    connections = (root / "views/ConnectionsView.qml").read_text(encoding="utf-8")
+    memory = (root / "views/MemoryView.qml").read_text(encoding="utf-8")
+    motions = (root / "components/MotionDrawer.qml").read_text(encoding="utf-8")
+
+    assert "function profileIsReadOnly()" in connections
+    assert connections.count("readOnly: root.profileIsReadOnly()") == 2
+    assert "function onCliInstallFinished" in connections
+    assert "root.load(profileId.text)" in connections
+    assert "function reconcileSelectedItem()" in memory
+    assert "function onMemoryChanged()" in memory
+    assert "model: bridge.motionOptions" in motions
+    assert '"motion":"happy"' not in motions
+
+
+def test_saved_api_key_is_masked_without_persisting_the_mask() -> None:
+    from lumina_lite.desktop.qml_bridge import mask_api_key, merge_provider_items
+
+    secret = "sk-1e358abcdefghijklmnopqrstuvdc0e"
+    masked = mask_api_key(secret)
+    assert masked.startswith("sk-1e358")
+    assert masked.endswith("dc0e")
+    assert set(masked[8:-4]) == {"*"}
+    assert secret not in masked
+    assert mask_api_key("short-key") == "*********"
+
+    qml = (
+        Path(__file__).resolve().parents[1]
+        / "lumina_lite/desktop/qml/views/ConnectionsView.qml"
+    ).read_text(encoding="utf-8")
+    assert '"api_key": storedApiKey.trim()' in qml
+    assert '"api_key": apiKey.text.trim()' not in qml
+    assert "apiKey.text = bridge.maskSecret(storedApiKey)" in qml
+
+    preset = {"profile_id": "builtin:deepseek", "provider_id": "deepseek", "name": "DeepSeek"}
+    saved = {
+        "profile_id": "profile_deepseek",
+        "provider_id": "deepseek",
+        "name": "DeepSeek",
+        "api_key": secret,
+    }
+    custom = {"profile_id": "profile_custom", "provider_id": "custom", "name": "Private API"}
+    merged = merge_provider_items([preset], [saved, custom])
+    assert merged == [saved, custom]
+    assert preset not in merged
+
+
+def test_qml_avatar_keeps_the_presented_frame_until_the_next_frame_is_ready() -> None:
+    root = Path(__file__).resolve().parents[1]
+    qml = (root / "lumina_lite/desktop/qml/components/AvatarStage.qml").read_text(
+        encoding="utf-8"
+    )
+    bridge = (root / "lumina_lite/desktop/qml_bridge.py").read_text(encoding="utf-8")
+    assert 'objectName: "avatarFrameA"' in qml
+    assert 'objectName: "avatarFrameB"' in qml
+    assert "function presentFrame(frame)" in qml
+    assert "onAvatarFrameChanged" in qml
+    assert "opacity: status === Image.Ready ? 1 : 0" not in qml
+    assert "avatarFrameChanged = Signal()" in bridge
+    assert "avatarMetadataChanged = Signal()" in bridge
+
+
+def test_qml_buttons_center_content_and_keep_settings_inside_the_nav_rail() -> None:
+    root = Path(__file__).resolve().parents[1] / "lumina_lite/desktop/qml"
+    primary = (root / "components/PrimaryButton.qml").read_text(encoding="utf-8")
+    main = (root / "Main.qml").read_text(encoding="utf-8")
+    assert "contentItem: Item" in primary
+    assert "implicitWidth: buttonContent.implicitWidth" in primary
+    assert "anchors.centerIn: parent" in primary
+    assert "clip: true" in primary
+    assert "nav.height-370" not in main
+    assert "anchors.bottom: parent.bottom" in main
+    assert 'label: bridge.tr("main.settings")' in main

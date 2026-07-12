@@ -47,7 +47,7 @@ Lite 主线不做 Vision 和 embedding。视觉、多模态理解、向量库和
 - `CompanionTurnAssessment`：每轮对话的意图、情绪、亲近度、记忆动作、角色动作和回复风格判断。
 - `AvatarWindow`：透明角色窗口基座。
 - `avatar registry`：扫描 `assets/characters/*/avatar.json`，支持用户切换人物形象。
-- `ControlWindow`：聊天控制台基座。
+- `QmlControlWindow`：Qt Quick/QML 聊天控制台，设置、连接、记忆、历史与回合状态共用同一套主题和组件。
 - `MarkdownMemoryStore`：Markdown 记忆真源。
 - `OpenAICompatibleLLMProvider`：由已绑定聊天连接驱动的远程 LLM provider。
 - `none` STT/TTS provider：语音能力关闭时的正式降级边界。
@@ -63,7 +63,7 @@ Lite 主线不做 Vision 和 embedding。视觉、多模态理解、向量库和
 ```text
 lumina_lite/
   main.py
-  desktop/      PySide6 桌面窗口、托盘、设置和记忆面板
+  desktop/      PySide6 桌面壳、Python/QML 桥接、Qt Quick 界面与托盘
   companion/    CompanionRuntime、TurnService、Agent 任务、事件
   avatar/       图片帧角色基座
   memory/       Markdown 记忆、结构化检索
@@ -140,35 +140,31 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_lite_env.ps1
 
 Lumina Lite 不是只负责闲聊的聊天窗口。当前和后续的能力重点都是 Agent 级任务执行：理解用户目标、拆解步骤、调用本地工具、读写项目文件、执行脚本、整理结果，并把稳定偏好和任务事实沉淀到 Markdown 记忆。
 
-Agent 能力必须进入同一个 `CompanionRuntime`，不能新增第二套聊天入口。runtime 只连接 `AgentRuntimeService`，具体执行由 backend 承接：第三方 CLI 优先接入 `claude_code` / `codex_cli`，现有本地工具执行收口为 `local_tools` backend。详细边界见 [docs/agent-cli-architecture.md](docs/agent-cli-architecture.md)。
+Agent 能力必须进入同一个 `CompanionRuntime`，不能新增第二套聊天入口。runtime 只连接统一的 CLI 执行服务；`lumina_agent`、`claude_code`、`codex_cli` 都由 CLI 注册表管理。详细边界见 [docs/agent-cli-architecture.md](docs/agent-cli-architecture.md)。
 
-### 聊天模式与 Agent 模式
+### 陪伴模式与任务模式
 
-Lumina Lite 默认运行在普通聊天模式。普通聊天模式只负责对话、记忆和语音交互，不读写用户项目文件，不执行本地命令，也不尝试替用户修改文件。
+Lumina Lite 默认运行在陪伴模式。陪伴模式只负责对话、记忆和语音交互，不读写用户项目文件，不执行本地命令，也不尝试替用户修改文件。
 
-Agent 模式必须由用户明确开启。开启后，用户仍然从同一个聊天入口输入需求，但 runtime 要先判断这句话应该直接回复，还是需要进入 Agent 任务。能用普通回复解决的问题，仍然直接回复；只有需要查文件、改文件、运行脚本或整理本地结果时，才进入 Agent 任务。
+任务模式必须由用户明确开启。开启后，用户仍然从同一个聊天入口输入需求，但 runtime 会先判断这句话是普通聊天，还是需要调用执行 CLI。能用普通回复解决的问题仍然直接回复；只有需要查文件、改文件、运行脚本或整理本地结果时，才进入任务执行。
 
-这个判断不是靠另一套聊天入口，也不是只靠快捷命令。Agent 模式会先让 LLM 输出结构化决策：`reply` 表示直接回复用户，`agent` 表示把目标交给 `AgentRuntimeService`。结构化决策无法解析时，回落到普通聊天，不直接执行本地操作。
+这个判断不是靠另一套聊天入口。普通聊天意图继续交给聊天模型；明确的本地任务直接交给所选执行 CLI，不再让聊天模型承担 Agent 规划。产品级 `/read`、`/write` 等快捷命令会附带结构化动作，其它任务由 CLI 自行规划。
 
-Planner 对 `local_tools` 和第三方 CLI 的要求不同：`local_tools` 必须带结构化 `actions`；`claude_code` / `codex_cli` 可以只带 `goal`，由 CLI 根据原始用户消息自行规划执行。
+任务模式需要一个明确的授权文件夹。执行 CLI 只能修改这个文件夹里面的内容；写入、删除、移动、生成文件、运行会产生文件变化的命令，都必须限制在这个授权文件夹内。授权文件夹外的内容不能被修改。
 
-Agent 模式需要一个明确的授权文件夹。Agent 只能修改这个文件夹里面的内容；写入、删除、移动、生成文件、运行会产生文件变化的命令，都必须限制在这个授权文件夹内。授权文件夹外的内容不能被 Agent 修改。授权文件夹内部则视为用户给 Agent 的工作区，允许 Agent 自由创建、改写、删除和重组文件。
+所有执行 CLI 必须以授权文件夹作为工作目录，并通过 Lumina 的统一事件和结果格式回到同一轮对话。内置能力已经外置成 `lumina_lite.agent_cli` 子进程；Claude Code 使用 stream-json 的 `control_request/control_response`，Codex 使用 `codex app-server --stdio` JSON-RPC。stdout JSON、stderr、文本增量和真实工具权限请求会先归一成 Lumina 事件；桌面 UI 收到权限请求后，会通过 `CompanionRuntime.answer_agent_permission()` 把用户选择写回 CLI 协议。
 
-面向用户的 `local_tools` backend 只提供授权文件夹内的读写、列目录、移动和删除能力，不注册 shell/命令执行工具。第三方 CLI backend 必须以授权文件夹作为工作目录，并通过 Lumina 的统一事件和结果格式回到同一轮对话。当前第三方入口已经拆成 `ClaudeCodeBackend` 和 `CodexCliBackend`，前者默认使用 `claude --output-format stream-json --input-format stream-json --print`，后者默认使用 `codex exec -`。stdout JSON、stderr、文本增量和工具权限问题会先归一成 Lumina 事件；桌面 UI 收到权限请求后，会通过 `CompanionRuntime.answer_agent_permission()` 把用户选择写回 CLI stdin。
+Agent CLI 可用性通过 `CompanionRuntime.capability_snapshot()["agent"]` 暴露。程序按注册表自动检测路径；UI 不接受 CLI 路径或任意启动参数。未安装的外部 CLI 会显示安装入口。
 
-Agent CLI 可用性通过 `CompanionRuntime.capability_snapshot()["agent"]` 暴露。设置页展示当前引擎的默认命令与覆盖规则；窗口启动只检查当前模式真正需要的聊天连接、Agent CLI、Agent 连接和授权文件夹，不再无差别检查 Node、Git、Claude 与 Codex。
+模型服务商资料统一保存在 `[ai]`：内置定义提供协议端点和默认模型，用户资料只保存 API Key 与必要的模型覆盖。聊天绑定和执行绑定分别引用 profile ID。执行绑定再选择 CLI 与 `account` / `api` 模型来源；各 CLI 适配器负责把同一份服务商资料翻译成自己的环境变量和参数，这些桥接细节不进入 UI。
 
-AI 连接统一保存在 `[ai]`：内置模板只提供默认值，用户连接保存密钥和聊天、Claude Code、Codex 各自的协议面；聊天与 Agent 只保存连接 ID，可以共用，也可以分别绑定。Claude Code backend 会把解析后的连接注入为 `ANTHROPIC_*`、`--model`、`--permission-mode`、`--allowedTools` 和 `--settings {"env": ...}`；Codex backend 会注入 `--model`、`OPENAI_*`、本次执行的 `-c model_providers.*`、`--sandbox` 和 `--ask-for-approval`。这些桥接细节不进入 UI。
-
-聊天输入支持少量产品级 slash 命令：`/chat` 切回普通聊天，`/agent` 切到 Agent 模式，`/permission plan|edit` 切换第三方 CLI 权限模式，`/help` 查看命令。任务型快捷命令是 `/read`、`/write`、`/list`、`/delete`、`/move`，都进入同一个 `CompanionRuntime` 和授权文件夹边界；不提供面向用户的 shell 快捷入口。附件按钮会把用户选中的文件复制到授权文件夹的 `uploads/` 下，并把相对路径注入输入框，供本地工具或第三方 CLI 读取。
+聊天输入支持少量产品级 slash 命令：`/chat` 切回陪伴模式，`/agent` 或 `/task` 切到任务模式，`/permission plan|edit|auto` 切换 CLI 权限模式，`/help` 查看命令。任务型快捷命令是 `/read`、`/write`、`/list`、`/delete`、`/move`，都进入同一个 `CompanionRuntime`。读取可以访问授权文件夹外的参考文件；创建、修改、移动、删除和命令执行只能留在授权文件夹内。
 
 Agent 失败后的下一步建议由 `AgentTaskService` 统一生成，最终聊天回复和 Markdown 任务记忆共用同一套文案。第三方 CLI 的依赖缺失、配置缺失、权限等待、CLI 错误和中断会给出对应修复方向。
 
 这条规则是产品边界，不是安全营销。它的目的很简单：用户平时得到的是普通聊天体验；需要 AI 做事时，用户能清楚知道 AI 可以动哪里、不能动哪里。
 
-当前已建立项目自动化迭代检查入口：`CompanionRuntime.run_project_iteration_checks()`。默认检查包括工作区快照、Python 编译、Lite runtime 测试、Qt offscreen 桌面烟测、旧 Vision/embedding 运行时残留扫描、文档边界扫描，以及 PyInstaller 打包检查。检查过程固定通过内部 `local_tools` runtime 执行；这套内部 runtime 可以运行项目定义好的检查命令，但不会暴露给普通 Agent turn。结果会写入 Markdown 记忆，作为后续迭代上下文。
-
-项目迭代检查固定走内部 `local_tools` runtime，不受用户当前选择的 `claude_code` / `codex_cli` 影响；第三方 CLI 只用于普通 Agent turn。
+当前已建立项目自动化迭代检查入口：`CompanionRuntime.run_project_iteration_checks()`。默认检查包括工作区快照、Python 编译、Lite runtime 测试、Qt offscreen 桌面烟测、旧 Vision/embedding 运行时残留扫描、文档边界扫描，以及 PyInstaller 打包检查。检查也通过当前统一 CLI 执行边界逐项运行，不再保留第二套内部工具 runtime。结果会写入 Markdown 记忆，作为后续迭代上下文。
 
 `npm run iterate` 是主入口：它会顺序生成检查报告、下一轮任务、当前 active task 和工作区稳定化报告。`next_task.json` 会记录 source report 路径、生成时间和 digest；`active_task.json` 和 `stabilization_report.json` 会继续记录上游 task/report digest。生成完成后会自动校验 `artifact_chain_ok`。`npm run continue` 只用于在已有 `next_task.json` 的基础上重新生成 active task 和稳定化报告；如果 `next_task.json` 落后于 `latest.json`、指向另一份 report，或 digest 对不上，它会拒绝继续，避免基于过期交接文件推进。
 
@@ -233,11 +229,11 @@ data_dir = "./data"
 
 [agent]
 mode = "chat"
-engine = "local_tools"
+cli_id = "lumina_agent"
+auth_mode = "api"
 permission_mode = "plan"
 workspace_root = "agent-workspace"
 command_timeout_seconds = 120
-cli_executable = ""
 
 [memory]
 path = "memory"
@@ -246,13 +242,13 @@ path = "memory"
 stt_model_dir = "models/sense-voice"
 
 [ai]
-chat_connection_id = "builtin:pollinations"
-agent_connection_id = ""
+chat_profile_id = "builtin:pollinations"
+execution_profile_id = ""
 ```
 
 `data_dir` 的相对路径以应用根目录解析：开发运行时是项目根目录，打包后是可执行文件所在目录。`memory.path`、`agent.workspace_root` 和 `providers.stt_model_dir` 的相对路径再以解析后的 `data_dir` 为基准；只有显式绝对路径才会覆盖这套规则。因此上面的实际目录分别是 `./data/memory`、`./data/agent-workspace` 和 `./data/models/sense-voice`，不会随进程当前工作目录漂移。
 
-`mode = "chat"` 表示普通聊天模式，也是默认值。切到 Agent 模式后，`workspace_root` 就是授权文件夹；Agent 只能修改这个文件夹里面的内容。`engine` 可选 `local_tools`、`claude_code`、`codex_cli`；持久化的 `permission_mode` 只允许 `plan`、`accept_edits`，不存在绕过审批和沙箱的模式。Codex 的 `accept_edits` 固定映射到 `workspace-write`；Claude Code 因无法在所有目标系统上证明进程级目录沙箱，当前强制使用只读 `plan`。`cli_executable` 最多只替换经过引擎校验的可执行文件路径；用户不能持久化任何额外 argv。Claude/Codex 的协议、模型、连接、工具、工作目录、沙箱和输出参数全部由 Lumina 根据类型化配置重建，其中 Codex 强制忽略用户级配置并只把授权文件夹作为进程工作根。聊天与 Agent 使用哪个模型连接由 `[ai]` 的两个连接 ID 决定。
+`mode = "chat"` 表示陪伴模式，也是默认值。切到任务模式后，`workspace_root` 就是授权文件夹。`cli_id` 来自 CLI 注册表；`auth_mode = "account"` 使用 CLI 当前登录账号，`api` 使用 `execution_profile_id` 指向的 API 资料。持久化的 `permission_mode` 只允许 `plan`、`accept_edits`、`auto`。CLI 路径、协议、环境变量、工具、工作目录、沙箱和输出参数全部由 Lumina 重建，不能由用户填写。
 
 设置页保存后通过同一个配置服务原子写盘，并立即更新当前 `CompanionRuntime`；聊天 provider、人物、语音、记忆和 Agent 设置都不需要重启。
 

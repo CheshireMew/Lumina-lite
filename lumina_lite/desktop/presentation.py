@@ -328,7 +328,7 @@ def agent_boundary_text(payload: dict[str, object], tr: Translator) -> str:
     reason = str(payload.get("reason") or "")
     intent = str(payload.get("intent") or "chat")
     reason_key = {
-        "ordinary_chat_skipped_agent_planner": "main.agent_boundary.reason.ordinary_chat",
+        "ordinary_chat_not_sent_to_execution_cli": "main.agent_boundary.reason.ordinary_chat",
     }.get(reason, "main.agent_boundary.reason.unknown")
     return "\n".join(
         [
@@ -467,6 +467,32 @@ def assistant_finished_status_text(payload: dict[str, object], tr: Translator) -
     if relationship_role == "long_term_companion":
         return tr.t("main.companion_state.long_term", mode=mode)
     return tr.t("main.companion_state.basic", mode=mode)
+
+
+def turn_failure_text(payload: dict[str, object], tr: Translator) -> str:
+    kind = str(payload.get("kind") or "unexpected")
+    key = {
+        "timeout": "main.turn_failed.timeout",
+        "authentication": "main.turn_failed.authentication",
+        "rate_limit": "main.turn_failed.rate_limit",
+        "unavailable": "main.turn_failed.unavailable",
+        "network": "main.turn_failed.network",
+        "invalid_response": "main.turn_failed.invalid_response",
+        "request": "main.turn_failed.request",
+    }.get(kind, "main.turn_failed.unexpected")
+    return tr.t(key)
+
+
+def turn_failure_status_text(payload: dict[str, object], tr: Translator) -> str:
+    kind = str(payload.get("kind") or "unexpected")
+    key = {
+        "timeout": "main.turn_failed.status.timeout",
+        "authentication": "main.turn_failed.status.authentication",
+        "rate_limit": "main.turn_failed.status.rate_limit",
+        "unavailable": "main.turn_failed.status.unavailable",
+        "network": "main.turn_failed.status.network",
+    }.get(kind, "main.turn_failed.status.default")
+    return tr.t(key)
 
 
 def response_strategy_status_label(value: object, tr: Translator) -> str:

@@ -44,17 +44,18 @@ def _memory(events: EventBus, root: Path) -> MemoryService:
 def _agent_runtime(
     tmp_path: Path,
     *,
-    engine: str,
+    cli_id: str,
     allow_shell: bool,
 ) -> AgentRuntimeService:
     events = EventBus()
     return AgentRuntimeService(
-        engine=engine,
+        cli_id=cli_id,
         events=events,
         memory=_memory(events, tmp_path / "memory"),
         workspace_root=tmp_path / "workspace",
         allow_shell=allow_shell,
         command_timeout_seconds=10,
+        permission_mode="accept_edits",
     )
 
 
@@ -62,8 +63,8 @@ def _override_test_cli_process(runtime: AgentRuntimeService, command: list[str])
     runtime._backend._command = lambda: list(command)  # type: ignore[method-assign]
 
 
-def test_local_tools_cancel_between_prepare_and_run_does_not_write(tmp_path: Path) -> None:
-    runtime = _agent_runtime(tmp_path, engine="local_tools", allow_shell=False)
+def test_lumina_cli_cancel_between_prepare_and_run_does_not_write(tmp_path: Path) -> None:
+    runtime = _agent_runtime(tmp_path, cli_id="lumina_agent", allow_shell=False)
     request = AgentExecutionRequest(
         goal="write",
         actions=[AgentAction("write_text", {"path": "cancelled.txt", "content": "no"})],
@@ -114,12 +115,12 @@ def test_external_cancel_between_prepare_and_run_has_no_side_effects(
 ) -> None:
     script = tmp_path / "success_cli.py"
     script.write_text(
-        "import json, sys\nsys.stdin.read()\nprint(json.dumps({'type': 'task_complete', 'summary': 'ok'}), flush=True)\n",
+        "import json, sys\nsys.stdin.read()\nprint(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'ok'}), flush=True)\n",
         encoding="utf-8",
     )
     runtime = _agent_runtime(
         tmp_path,
-        engine="codex_cli",
+        cli_id="claude_code",
         allow_shell=False,
     )
     _override_test_cli_process(runtime, [sys.executable, str(script)])
@@ -156,7 +157,7 @@ def test_external_cancel_after_popen_terminates_and_next_run_starts(
                 "import time",
                 "prompt = sys.stdin.read()",
                 "if 'Goal: fresh run' in prompt:",
-                "    print(json.dumps({'type': 'task_complete', 'summary': 'fresh ok'}), flush=True)",
+                    "    print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'fresh ok'}), flush=True)",
                 "else:",
                 "    time.sleep(30)",
             ]
@@ -165,7 +166,7 @@ def test_external_cancel_after_popen_terminates_and_next_run_starts(
     )
     runtime = _agent_runtime(
         tmp_path,
-        engine="codex_cli",
+        cli_id="claude_code",
         allow_shell=False,
     )
     _override_test_cli_process(runtime, [sys.executable, str(script)])
@@ -210,9 +211,9 @@ def test_companion_interrupt_between_agent_prepare_and_run_records_no_completion
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
-        agent=AgentSection(mode="agent", engine="local_tools", workspace_root=workspace),
+        agent=AgentSection(mode="agent", cli_id="lumina_agent", workspace_root=workspace, permission_mode="accept_edits"),
     )
     events = EventBus()
     seen: list[EventType] = []
@@ -276,9 +277,9 @@ def test_companion_interrupt_after_agent_return_records_no_assistant_turn(
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
-        agent=AgentSection(mode="agent", engine="local_tools", workspace_root=workspace),
+        agent=AgentSection(mode="agent", cli_id="lumina_agent", workspace_root=workspace, permission_mode="accept_edits"),
     )
     events = EventBus()
     seen: list[EventType] = []

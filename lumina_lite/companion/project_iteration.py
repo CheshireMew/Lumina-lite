@@ -68,11 +68,17 @@ class ProjectIterationService:
     def run_checks(self, checks: list[IterationCheck] | None = None) -> ProjectIterationResult:
         selected = checks or default_lite_checks()
         goal = "Run Lumina Lite automated iteration checks"
-        actions = [check.action for check in selected]
+        results: list[ActionResult] = []
+        for check in selected:
+            task = self._agent_runtime.run_actions(
+                goal=f"{goal}: {check.name}",
+                actions=[check.action],
+            )
+            results.extend(task.results)
         return ProjectIterationResult(
             goal=goal,
             checks=selected,
-            task_result=self._agent_runtime.run_actions(goal=goal, actions=actions),
+            task_result=AgentTaskResult(goal=goal, results=results),
         )
 
 

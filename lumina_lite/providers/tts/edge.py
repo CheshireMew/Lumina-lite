@@ -10,6 +10,8 @@ from pathlib import Path
 from PySide6.QtCore import QEventLoop, QTimer, QUrl
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
+from lumina_lite.config.voice_settings import combine_tts_adjustment
+
 try:
     import edge_tts
 except ModuleNotFoundError:  # pragma: no cover - optional runtime dependency.
@@ -151,12 +153,14 @@ def _voice_tuning_for_style(
     default_pitch: str = "+0Hz",
 ) -> tuple[str, str]:
     value = style.strip().lower()
-    if value == "soft":
-        return "-8%", "-10Hz"
-    if value == "bright":
-        return "+8%", "+20Hz"
-    if value == "quiet":
-        return "-14%", "-20Hz"
-    if value == "clear":
-        return "+0%", "+0Hz"
-    return default_rate or "+0%", default_pitch or "+0Hz"
+    offsets = {
+        "soft": (-8, -10),
+        "bright": (8, 20),
+        "quiet": (-14, -20),
+        "clear": (0, 0),
+    }
+    rate_offset, pitch_offset = offsets.get(value, (0, 0))
+    return (
+        combine_tts_adjustment(default_rate or "+0%", rate_offset, "%"),
+        combine_tts_adjustment(default_pitch or "+0Hz", pitch_offset, "Hz"),
+    )

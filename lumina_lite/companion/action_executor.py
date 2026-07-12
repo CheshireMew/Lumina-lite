@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import logging
 import os
-import re
 import shutil
 import subprocess
 import threading
@@ -10,7 +10,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from lumina_lite.companion.workspace_policy import (
+    absolute_path_candidates,
+    contains_parent_path_segment,
+)
+
 DEFAULT_OUTPUT_LIMIT = 20_000
+logger = logging.getLogger("lumina_lite.action_executor")
 
 
 @dataclass(frozen=True)
@@ -121,7 +127,7 @@ class ActionExecutor:
         if isinstance(output_limit, str):
             return ActionResult(tool="read_text", ok=False, error=output_limit, error_type="invalid_arguments")
         try:
-            path = self._resolve_workspace_path(str(arguments.get("path") or ""))
+            path = self._resolve_read_path(str(arguments.get("path") or ""))
             output = _limit_output(path.read_text(encoding="utf-8"), output_limit)
             return ActionResult(tool="read_text", ok=True, output=output)
         except Exception as exc:
@@ -137,7 +143,7 @@ class ActionExecutor:
                 error_type="invalid_arguments",
             )
         try:
-            path = self._resolve_workspace_path(str(arguments.get("path") or ""))
+            path = self._resolve_mutation_path(str(arguments.get("path") or ""))
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8", newline="\n")
             relative = path.relative_to(self._workspace_root)
@@ -147,7 +153,7 @@ class ActionExecutor:
 
     def _delete_path(self, arguments: dict[str, Any]) -> ActionResult:
         try:
-            path = self._resolve_workspace_path(str(arguments.get("path") or ""))
+            path = self._resolve_mutation_path(str(arguments.get("path") or ""))
             if path == self._workspace_root:
                 return ActionResult(
                     tool="delete_path",
@@ -174,8 +180,8 @@ class ActionExecutor:
 
     def _move_path(self, arguments: dict[str, Any]) -> ActionResult:
         try:
-            source = self._resolve_workspace_path(str(arguments.get("source") or ""))
-            target = self._resolve_workspace_path(str(arguments.get("target") or ""))
+            source = self._resolve_mutation_path(str(arguments.get("source") or ""))
+            target = self._resolve_mutation_path(str(arguments.get("target") or ""))
             if source == self._workspace_root:
                 return ActionResult(
                     tool="move_path",
@@ -200,7 +206,7 @@ class ActionExecutor:
         if isinstance(output_limit, str):
             return ActionResult(tool="list_dir", ok=False, error=output_limit, error_type="invalid_arguments")
         try:
-            path = self._resolve_workspace_path(str(arguments.get("path") or "."))
+            path = self._resolve_read_path(str(arguments.get("path") or "."))
             entries = sorted(item.name + ("/" if item.is_dir() else "") for item in path.iterdir())
             output = _limit_output("\n".join(entries), output_limit)
             return ActionResult(tool="list_dir", ok=True, output=output)
@@ -261,7 +267,7 @@ class ActionExecutor:
         process: subprocess.Popen[str] | None = None
         reader: threading.Thread | None = None
         try:
-            cwd = self._resolve_workspace_path(str(arguments.get("cwd") or "."))
+            cwd = self._resolve_mutation_path(str(arguments.get("cwd") or "."))
             env = None
             if environment:
                 env = {**os.environ, **environment}
@@ -343,19 +349,27 @@ class ActionExecutor:
             error_type="" if process.returncode in success_codes else _classify_command_failure(command, output),
         )
 
-    def _resolve_workspace_path(self, value: str) -> Path:
+    def _resolve_read_path(self, value: str) -> Path:
+        raw = Path(value or ".").expanduser()
+        path = raw if raw.is_absolute() else self._workspace_root / raw
+        return path.resolve()
+
+    def _resolve_mutation_path(self, value: str) -> Path:
         raw = Path(value or ".")
         path = raw if raw.is_absolute() else self._workspace_root / raw
         resolved = path.resolve()
         if resolved != self._workspace_root and self._workspace_root not in resolved.parents:
-            raise ValueError(f"Path escapes agent workspace: {value}")
+            raise ValueError(
+                f"Path escapes agent workspace: {value}. "
+                f"Create, modify, move, and delete only inside {self._workspace_root}."
+            )
         return resolved
 
     def _validate_command_paths(self, command: list[str]) -> str:
         for part in command:
-            if _contains_parent_path_segment(part):
+            if contains_parent_path_segment(part):
                 return f"Command path escapes agent workspace: {part}"
-            for candidate in _absolute_path_candidates(part):
+            for candidate in absolute_path_candidates(part):
                 try:
                     resolved = Path(candidate).resolve()
                 except OSError:
@@ -378,6 +392,12 @@ def _parse_success_exit_codes(value: Any) -> set[int] | str:
 
 
 def _failure(tool: str, exc: Exception) -> ActionResult:
+    logger.warning(
+        "AGENT ACTION FAILED | tool=%s | exception_type=%s",
+        tool,
+        type(exc).__name__,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
     return ActionResult(tool=tool, ok=False, error=str(exc), error_type=_classify_exception(exc))
 
 
@@ -593,15 +613,3 @@ def _terminate_process_tree(process: subprocess.Popen[Any]) -> None:
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait(timeout=2)
-
-
-def _contains_parent_path_segment(value: str) -> bool:
-    normalized = value.replace("\\", "/")
-    return normalized == ".." or normalized.startswith("../") or "/../" in normalized or normalized.endswith("/..")
-
-
-def _absolute_path_candidates(value: str) -> list[str]:
-    candidates = re.findall(r"[A-Za-z]:[\\/][^\s\"']+", value)
-    candidates.extend(re.findall(r"\\\\[^\s\"']+", value))
-    candidates.extend(re.findall(r"(?<![\w:])/[^\s\"']+", value))
-    return candidates

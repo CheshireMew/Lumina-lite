@@ -3,14 +3,14 @@ from __future__ import annotations
 from tests.runtime_test_support import *  # noqa: F403
 
 
-def test_runtime_uses_project_companion_goal_relationship_on_later_echo_turn(tmp_path: Path) -> None:
+def test_runtime_uses_existing_curated_project_relationship_on_later_echo_turn(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         desktop=DesktopSection(),
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
     )
     events = EventBus()
@@ -36,10 +36,9 @@ def test_runtime_uses_project_companion_goal_relationship_on_later_echo_turn(tmp
         providers=ProviderRegistry(config),
         avatar_director=AvatarDirector(events),
     )
-
-    runtime.submit_user_text(
-        "我们这个项目追求的方向不只是强大的功能，"
-        "最终目标应该是构建一个有记忆、有温度的 AI 虚拟伴侣。"
+    runtime.create_memory_item(
+        category="relationship",
+        content="共同目标：用户正在把 Lumina Lite 建成有记忆、有温度的 AI 虚拟伴侣。\n相处约定：功能服务于长期陪伴，不把用户当成工单；主动利用已记录记忆，但不要编造未记录事实。",
     )
     runtime.submit_user_text("你还记得这个项目的方向吗？")
 
@@ -52,7 +51,7 @@ def test_runtime_uses_project_companion_goal_relationship_on_later_echo_turn(tmp
     assert "功能服务于长期陪伴，不把用户当成工单" in replies[-1]
     assert "主动利用已记录记忆，但不要编造未记录事实" in replies[-1]
 
-def test_runtime_runs_project_iteration_checks_and_records_result(tmp_path: Path) -> None:
+def test_runtime_runs_project_iteration_checks_without_polluting_memory(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path / "data"),
         desktop=DesktopSection(),
@@ -60,7 +59,7 @@ def test_runtime_runs_project_iteration_checks_and_records_result(tmp_path: Path
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
         providers=ProvidersSection(stt="none", tts="none"),
-        agent=AgentSection(workspace_root=tmp_path),
+        agent=AgentSection(workspace_root=tmp_path, permission_mode="accept_edits"),
     )
     events = EventBus()
     seen: list[EventType] = []
@@ -98,10 +97,11 @@ def test_runtime_runs_project_iteration_checks_and_records_result(tmp_path: Path
     )
 
     assert result.ok is True
-    assert [item.exit_code for item in result.results] == [0, 1]
+    assert all(item.ok for item in result.results)
     assert "iteration-ok" in result.results[0].output
     assert EventType.AGENT_TASK_FINISHED in seen
-    assert "Run Lumina Lite automated iteration checks" in memory.build_context("Run")
+    assert memory.build_context("Run") == ""
+    assert memory.list_memory_items() == []
 
     json_path, markdown_path = write_iteration_reports(result, output_dir=tmp_path / "reports")
     report = json.loads(json_path.read_text(encoding="utf-8"))
@@ -135,7 +135,7 @@ def test_runtime_runs_project_iteration_checks_and_records_result(tmp_path: Path
     assert artifacts["iteration_status"]["ok"] is True
     assert artifacts["iteration_status"]["skipped_checks"] == []
 
-def test_project_iteration_checks_use_local_tools_when_user_agent_engine_is_cli(tmp_path: Path) -> None:
+def test_project_iteration_checks_use_selected_execution_cli(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path / "data"),
         desktop=DesktopSection(),
@@ -145,9 +145,9 @@ def test_project_iteration_checks_use_local_tools_when_user_agent_engine_is_cli(
         providers=ProvidersSection(stt="none", tts="none"),
         agent=AgentSection(
             mode="agent",
-            engine="codex_cli",
+            cli_id="lumina_agent",
             workspace_root=tmp_path,
-            cli_executable=str(tmp_path / "codex.cmd"),
+            permission_mode="accept_edits",
         ),
     )
     events = EventBus()
@@ -173,14 +173,14 @@ def test_project_iteration_checks_use_local_tools_when_user_agent_engine_is_cli(
         ]
     )
 
-    assert runtime.config.agent.engine == "codex_cli"
-    assert runtime.available_agent_tools() == ["codex_cli"]
+    assert runtime.config.agent.cli_id == "lumina_agent"
+    assert runtime.available_agent_tools() == ["lumina_agent"]
     assert result.ok is True
-    assert result.results[0].tool == "run_command"
+    assert result.results[0].tool == "lumina_agent"
     assert "local-check" in result.results[0].output
     assert "999" not in result.results[0].output
 
-def test_project_iteration_report_keeps_skipped_checks_after_failure(tmp_path: Path) -> None:
+def test_project_iteration_report_keeps_running_checks_after_failure(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path / "data"),
         desktop=DesktopSection(),
@@ -188,7 +188,7 @@ def test_project_iteration_report_keeps_skipped_checks_after_failure(tmp_path: P
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
         providers=ProvidersSection(stt="none", tts="none"),
-        agent=AgentSection(workspace_root=tmp_path),
+        agent=AgentSection(workspace_root=tmp_path, permission_mode="accept_edits"),
     )
     events = EventBus()
     memory = MemoryService(
@@ -224,21 +224,21 @@ def test_project_iteration_report_keeps_skipped_checks_after_failure(tmp_path: P
     assert [check["name"] for check in report["checks"]] == ["first_failure", "should_be_skipped"]
     assert report["checks"][0]["ok"] is False
     assert report["checks"][0]["skipped"] is False
-    assert report["checks"][1]["ok"] is False
-    assert report["checks"][1]["skipped"] is True
-    assert report["checks"][1]["error"] == "Skipped because an earlier iteration check failed."
+    assert report["checks"][1]["ok"] is True
+    assert report["checks"][1]["skipped"] is False
+    assert "not-run" in report["checks"][1]["output"]
     assert report["diagnosis"]["failed_checks"] == ["first_failure"]
-    assert report["diagnosis"]["skipped_checks"] == ["should_be_skipped"]
+    assert report["diagnosis"]["skipped_checks"] == []
     assert "### should_be_skipped" in markdown
-    assert "- status: skipped" in markdown
+    assert "not-run" in markdown
 
     artifacts = write_project_iteration_artifacts(result, output_dir=tmp_path / "artifacts", base_dir=tmp_path)
     status = artifacts["iteration_status"]
 
     assert status["ok"] is True
     assert status["failed_checks"] == ["first_failure"]
-    assert status["skipped_checks"] == ["should_be_skipped"]
-    assert status["check_statuses"][1]["skipped"] is True
+    assert status["skipped_checks"] == []
+    assert status["check_statuses"][1]["skipped"] is False
 
 def test_project_iteration_action_result_status_labels_skipped() -> None:
     skipped = ActionResult(
@@ -1214,9 +1214,7 @@ def test_iteration_controller_groups_dirty_paths_and_writes_stabilization_report
     assert "source_task_digest" in markdown
     assert "### companion_agent" in markdown
 
-def test_memory_captures_project_companion_goal_as_relationship(tmp_path: Path) -> None:
-    from lumina_lite.companion.assessment import assess_companion_turn
-
+def test_memory_service_does_not_extract_keywords_without_llm_curator(tmp_path: Path) -> None:
     memory = MemoryService(
         store=MarkdownMemoryStore(tmp_path / "memory"),
         event_bus=EventBus(),
@@ -1227,19 +1225,15 @@ def test_memory_captures_project_companion_goal_as_relationship(tmp_path: Path) 
         "最终目标应该是构建一个有记忆、有温度的 AI 虚拟伴侣。"
     )
 
-    captures = memory.capture_companion_turn_memory(
+    context = CompanionContext("tester", "Tester", "yexi", "session")
+    memory.record_turn(
+        context=context,
         user_message=message,
         assistant_message="我会把这个产品方向放在前面。",
-        assessment=assess_companion_turn(message, agent_enabled=False),
     )
-    pack = memory.build_memory_context_pack("虚拟伴侣")
 
-    assert [item.category for item in captures] == ["profile", "relationship"]
-    assert "独立开发者" in captures[0].content
-    assert "有记忆、有温度" in captures[1].content
-    assert "独立开发者" in pack.profile
-    assert "有记忆、有温度" in pack.relationship
-    assert "虚拟伴侣" in pack.relationship
+    assert memory.list_memory_items() == []
+    assert memory.build_memory_context_pack("虚拟伴侣").full_text() == ""
 
 def test_package_scripts_route_to_lite_iteration_commands() -> None:
     package = json.loads(Path("package.json").read_text(encoding="utf-8"))

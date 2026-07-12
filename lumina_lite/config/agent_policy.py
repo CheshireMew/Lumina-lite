@@ -1,15 +1,9 @@
 from __future__ import annotations
 
 
-def agent_cli_executable_matches_engine(engine: str, executable: str) -> bool:
-    value = executable.strip()
-    if not value:
-        return True
-    if engine == "local_tools":
-        return False
-    executable_name = value.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    allowed = {
-        "claude_code": {"claude", "claude.exe", "claude.cmd", "claude.bat"},
-        "codex_cli": {"codex", "codex.exe", "codex.cmd", "codex.bat"},
-    }
-    return executable_name in allowed.get(engine, set())
+def effective_permission_mode(cli_id: str, requested: str) -> str:
+    del cli_id
+    normalized = str(requested or "").strip().lower().replace("-", "_")
+    if normalized in {"auto", "automatic", "full_auto", "workspace_auto"}:
+        return "auto"
+    return "accept_edits" if normalized == "accept_edits" else "plan"

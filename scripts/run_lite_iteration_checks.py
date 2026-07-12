@@ -40,7 +40,6 @@ def main() -> int:
         store=MarkdownMemoryStore(config.memory.path),
         event_bus=events,
         recent_turn_limit=config.memory.recent_turn_limit,
-        overflow_strategy=config.memory.overflow_strategy,
     )
     runtime = CompanionRuntime(
         config_service=ConfigService.in_memory(config),

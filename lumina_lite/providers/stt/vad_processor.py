@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast
@@ -18,6 +19,9 @@ except ModuleNotFoundError:  # pragma: no cover - optional runtime dependency.
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
+
+
+logger = logging.getLogger("lumina_lite.stt.vad")
 
 
 class _VoiceActivityDetector(Protocol):
@@ -67,6 +71,7 @@ class VADProcessor:
         self.noise_rms = 0.0025
         self.silence_frames = 0
         self.end_silence_frames = max(6, int(360 / frame_duration_ms))
+        self._vad_error_logged = False
 
     def process_frame(self, frame: object) -> VADResult:
         array = cast(
@@ -82,6 +87,9 @@ class VADProcessor:
             try:
                 raw_speech = self.vad.is_speech(pcm, self.sample_rate)
             except Exception:
+                if not self._vad_error_logged:
+                    logger.exception("WEBRTCVAD PROCESSING FAILED; using conservative silence result")
+                    self._vad_error_logged = True
                 raw_speech = False
             is_speech = raw_speech and self._looks_like_voice(array, rms, peak)
 

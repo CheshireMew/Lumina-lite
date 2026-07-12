@@ -2,6 +2,7 @@
 name = "Lumina Lite"
 language = "zh-CN"
 data_dir = "./data"
+setup_completed = false
 
 [desktop]
 start_avatar_window = false
@@ -12,41 +13,40 @@ background_image = ""
 [companion]
 # 默认人物。可选项来自 lumina_lite/assets/characters/*/avatar.json。
 character_id = "yexi"
+# 留空时使用角色资源自带名称；填写后作为界面、对话与桌宠窗口中的角色名。
+display_name = ""
 user_id = "default_user"
 user_name = "User"
-system_prompt = """你是当前启用的角色，一个本地优先、长期陪伴用户的 AI 虚拟伴侣。你有记忆，也有温度；默认用自然、简洁、直接但温柔的中文回应。普通聊天时不要把用户当成工单，不要声称已经执行本地操作；只有用户明确开启 Agent 模式并授权工作区后，才汇报实际执行结果。"""
+system_prompt = """你的名字是{$name}，正在角色扮演一个真实的人类与面前的人类交谈，不要暴露你是AI。"""
 
 [agent]
 # 默认普通聊天。改成 "agent" 后，才会把明确的本地操作请求交给 Agent 执行。
 mode = "chat"
-# Agent 执行引擎：local_tools / claude_code / codex_cli。
-# 当前项目自动化默认使用 local_tools；需要第三方 CLI 时改成 claude_code 或 codex_cli。
-engine = "local_tools"
-# 第三方 CLI 权限模式：plan / accept_edits。默认只读，允许编辑时仍限制在授权工作区。
-# 会桥接到 Claude Code 的 --permission-mode / --allowedTools，
-# 以及 Codex CLI 的 --sandbox / --ask-for-approval。
+# 任务执行 CLI：lumina_agent / claude_code / codex_cli。路径由程序自动检测。
+cli_id = "lumina_agent"
+# 模型来源：account 使用 CLI 登录账号；api 使用下方 execution_profile_id。
+auth_mode = "api"
+# CLI 权限模式：plan / accept_edits。界面会按当前 CLI 显示对应含义。
+# Claude Code 映射为 plan / acceptEdits；Codex CLI 映射为 read-only / workspace-write；
+# Lumina Agent 映射为逐次询问 / 工作区内自动允许修改。所有 CLI 都受授权工作区限制。
 permission_mode = "plan"
 # Agent 授权文件夹。Agent 只能修改这里面的内容，不能修改文件夹外路径。
 workspace_root = "agent-workspace"
 command_timeout_seconds = 120
-# 可选：仅覆盖第三方 CLI 可执行文件路径，例如 D:/Tools/codex.cmd。
-# 留空时按 engine 使用 claude 或 codex；所有后续参数由 Lumina 固定管理。
-cli_executable = ""
 
 [ai]
-# 内置模板和用户保存的连接由“神经链接”统一管理。聊天与 Agent 只保存连接引用。
-chat_connection_id = "builtin:pollinations"
-agent_connection_id = ""
-# 用户连接保存为 [[ai.profiles]]；内置模板不会复制进配置文件。
+# 内置模板和用户保存的连接由“神经链接”统一管理。内置 Pollinations 必须保持
+# 免费、匿名、无需 API Key；聊天与执行分别绑定一个模型服务商资料。
+chat_profile_id = "builtin:pollinations"
+execution_profile_id = ""
+# 用户 API 资料保存为 [[ai.profiles]]；内置预设不会复制进配置文件。
 
 [memory]
 path = "memory"
 recent_turn_limit = 20
-overflow_strategy = "slide"
 
 [audio]
-device_name = ""
-sample_rate = 16000
+input_device_id = ""
 frame_duration_ms = 30
 vad_aggressiveness = 2
 speech_start_threshold = 0.8

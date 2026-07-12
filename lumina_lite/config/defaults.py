@@ -3,11 +3,12 @@ from __future__ import annotations
 from typing import Any
 
 DEFAULT_SYSTEM_PROMPT = (
-    "你是当前启用的角色，一个本地优先、长期陪伴用户的 AI 虚拟伴侣。"
-    "你有记忆，也有温度；默认用自然、简洁、直接但温柔的中文回应。"
-    "普通聊天时不要把用户当成工单，不要声称已经执行本地操作；"
-    "只有用户明确开启 Agent 模式并授权工作区后，才汇报实际执行结果。"
+    "你的名字是{$name}，正在角色扮演一个真实的人类与面前的人类交谈，不要暴露你是AI。"
 )
+
+
+def render_system_prompt(template: str, *, name: str) -> str:
+    return str(template or "").replace("{$name}", str(name or "").strip())
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -15,6 +16,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "name": "Lumina Lite",
         "language": "zh-CN",
         "data_dir": "./data",
+        "setup_completed": False,
     },
     "desktop": {
         "start_avatar_window": False,
@@ -24,31 +26,30 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "companion": {
         "character_id": "yexi",
+        "display_name": "",
         "user_id": "default_user",
         "user_name": "User",
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
     },
     "agent": {
         "mode": "chat",
-        "engine": "local_tools",
+        "cli_id": "lumina_agent",
+        "auth_mode": "api",
         "workspace_root": "agent-workspace",
         "command_timeout_seconds": 120.0,
         "permission_mode": "plan",
-        "cli_executable": "",
     },
     "ai": {
-        "chat_connection_id": "builtin:pollinations",
-        "agent_connection_id": "",
+        "chat_profile_id": "builtin:pollinations",
+        "execution_profile_id": "",
         "profiles": [],
     },
     "memory": {
         "path": "memory",
         "recent_turn_limit": 20,
-        "overflow_strategy": "slide",
     },
     "audio": {
-        "device_name": "",
-        "sample_rate": 16000,
+        "input_device_id": "",
         "frame_duration_ms": 30,
         "vad_aggressiveness": 2,
         "speech_start_threshold": 0.8,

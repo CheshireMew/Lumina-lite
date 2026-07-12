@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 
 from tests.runtime_test_support import *  # noqa: F403
 
@@ -154,64 +155,95 @@ def test_control_window_formats_agent_boundary_reason_for_chat_panel() -> None:
             "source": "agent_boundary",
             "mode": "chat",
             "intent": "chat",
-            "reason": "ordinary_chat_skipped_agent_planner",
+            "reason": "ordinary_chat_not_sent_to_execution_cli",
         },
         translator("zh-CN"),
     )
 
-    assert "Agent 没有执行本地工具" in text
-    assert "普通聊天处理" in text
-    assert "明确本地任务" in text
-    assert agent_boundary_text({"source": "agent_planner"}, translator("zh-CN")) == ""
+    assert "任务模式没有调用执行 CLI" in text
+    assert "按聊天处理" in text
+    assert "明确任务" in text
+    assert agent_boundary_text({"source": "execution_cli"}, translator("zh-CN")) == ""
 
 def test_settings_dialog_agent_cli_default_executable_hint() -> None:
-    from lumina_lite.companion.agent_runtime import _augment_codex_command
-    from lumina_lite.desktop.i18n import translator
-    from lumina_lite.desktop.widgets.settings_dialog import (
-        _agent_cli_default_executable,
-        _agent_cli_executable_hint,
-    )
+    from lumina_lite.companion.agent_runtime import _codex_app_server_command
+    from lumina_lite.config.cli_catalog import cli_definitions, get_cli_definition
 
     claude_default = default_agent_cli_argv("claude_code")
     codex_default = default_agent_cli_argv("codex_cli")
     assert claude_default[0] == "claude"
-    assert {"--safe-mode", "--no-session-persistence", "--disable-slash-commands"} <= set(
-        claude_default
-    )
+    assert {
+        "--verbose",
+        "--safe-mode",
+        "--no-session-persistence",
+        "--disable-slash-commands",
+    } <= set(claude_default)
     assert codex_default[0] == "codex"
-    assert codex_default[codex_default.index("--ask-for-approval") + 1] == "never"
-    assert codex_default.index("--ask-for-approval") < codex_default.index("exec")
-    assert {"--ignore-user-config", "--ephemeral", "--ignore-rules"} <= set(codex_default)
-    assert default_agent_cli_argv("local_tools") == ()
-    assert _agent_cli_default_executable("claude_code") == "claude"
-    assert "codex" in _agent_cli_executable_hint("codex_cli", translator("zh-CN"))
-    assert "后续启动参数由 Lumina 固定管理" in _agent_cli_executable_hint(
-        "codex_cli", translator("zh-CN")
-    )
-    assert "不需要外部 CLI" in _agent_cli_executable_hint("local_tools", translator("zh-CN"))
-    command = _augment_codex_command(
+    assert codex_default[1:] == ("app-server", "--stdio")
+    assert default_agent_cli_argv("lumina_agent")
+    assert {item.cli_id for item in cli_definitions()} == {"lumina_agent", "claude_code", "codex_cli"}
+    assert get_cli_definition("codex_cli").executable == "codex"
+    assert get_cli_definition("lumina_agent").bundled is True
+    for cli_id in ("lumina_agent", "claude_code", "codex_cli"):
+        definition = get_cli_definition(cli_id)
+        assert definition is not None
+        assert [item.mode for item in definition.permission_modes] == ["plan", "accept_edits", "auto"]
+    command = _codex_app_server_command(
         ["codex", "exec", "-"],
-        AgentCliConfig(base_url="https://agent.example/v1", model="gpt-task"),
+        CliProviderConfig(base_url="https://agent.example/v1", model="gpt-task"),
     )
-    assert command[-1] == "-"
-    assert command[command.index("--model") + 1] == "gpt-task"
+    assert command[1:3] == ["app-server", "--stdio"]
     assert 'model_provider="lumina_agent"' in command
-    windows_command = _augment_codex_command(
+    assert 'model_providers.lumina_agent.wire_api="chat"' in command
+    windows_command = _codex_app_server_command(
         [r"D:\Tools\codex.cmd", "exec", "-"],
-        AgentCliConfig(model="gpt-task"),
+        CliProviderConfig(model="gpt-task"),
     )
-    assert windows_command[-1] == "-"
-    assert windows_command[windows_command.index("--model") + 1] == "gpt-task"
-    command_with_other_config = _augment_codex_command(
+    assert windows_command[1:3] == ["app-server", "--stdio"]
+    command_with_other_config = _codex_app_server_command(
         ["codex", "exec", "-c", "sandbox_mode=\"workspace-write\"", "-"],
-        AgentCliConfig(base_url="https://agent.example/v1", model="gpt-task"),
+        CliProviderConfig(base_url="https://agent.example/v1", model="gpt-task"),
     )
     assert "sandbox_mode=\"workspace-write\"" not in command_with_other_config
-    assert command_with_other_config[command_with_other_config.index("--sandbox") + 1] == "read-only"
+    assert command_with_other_config[1:3] == ["app-server", "--stdio"]
     assert 'model_provider="lumina_agent"' in command_with_other_config
 
+
+def test_cli_catalog_discovers_custom_npm_prefix_without_process_path(tmp_path: Path, monkeypatch) -> None:
+    from lumina_lite.config.cli_catalog import get_cli_definition, resolve_cli_executable
+
+    prefix = tmp_path / "npm-global"
+    prefix.mkdir()
+    executable = prefix / ("codex.CMD" if os.name == "nt" else "codex")
+    executable.write_text("@echo off\n" if os.name == "nt" else "#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setenv("NPM_CONFIG_PREFIX", str(prefix))
+    monkeypatch.setattr("lumina_lite.config.cli_catalog.shutil.which", lambda _name: None)
+
+    definition = get_cli_definition("codex_cli")
+    assert definition is not None
+    assert Path(resolve_cli_executable(definition)) == executable
+
+
+def test_cli_account_diagnostics_check_real_login_state(monkeypatch) -> None:
+    from lumina_lite.config.cli_catalog import cli_auth_snapshot
+
+    monkeypatch.setattr(
+        "lumina_lite.config.cli_catalog.resolve_cli_executable",
+        lambda definition: f"{definition.executable}.exe",
+    )
+
+    def fake_run(command, **_kwargs):
+        if "claude.exe" in command[0]:
+            return SimpleNamespace(returncode=0, stdout='{"loggedIn": false, "authMethod": "none"}', stderr="")
+        return SimpleNamespace(returncode=0, stdout="Logged in using ChatGPT", stderr="")
+
+    monkeypatch.setattr("lumina_lite.config.cli_catalog.subprocess.run", fake_run)
+
+    assert cli_auth_snapshot("claude_code")["authenticated"] is False
+    assert cli_auth_snapshot("codex_cli")["authenticated"] is True
+
 def test_agent_cli_fixed_argv_injects_model_provider_and_permission_modes() -> None:
-    from lumina_lite.companion.agent_runtime import _augment_claude_command, _augment_codex_command
+    from lumina_lite.companion.agent_runtime import _augment_claude_command, _codex_app_server_command
 
     claude_command = _augment_claude_command(
         [
@@ -222,8 +254,7 @@ def test_agent_cli_fixed_argv_injects_model_provider_and_permission_modes() -> N
             "--allowedTools=Write,Bash",
             "--dangerously-skip-permissions",
         ],
-        AgentCliConfig(model="claude-sonnet", effort_level="high"),
-        {"ANTHROPIC_API_KEY": "secret"},
+        CliProviderConfig(model="claude-sonnet", effort_level="high"),
         permission_mode="accept_edits",
         session_id="00000000-0000-0000-0000-000000000001",
     )
@@ -232,16 +263,23 @@ def test_agent_cli_fixed_argv_injects_model_provider_and_permission_modes() -> N
     assert "--session-id" in claude_command
     assert "00000000-0000-0000-0000-000000000001" in claude_command
     assert claude_command[claude_command.index("--model") + 1] == "claude-sonnet"
-    assert claude_command[claude_command.index("--permission-mode") + 1] == "plan"
+    assert claude_command[claude_command.index("--permission-mode") + 1] == "manual"
+    assert claude_command[claude_command.index("--permission-prompt-tool") + 1] == "stdio"
+    assert {"Edit", "Write", "Bash"} <= set(
+        claude_command[claude_command.index("--tools") + 1].split(",")
+    )
     assert "Write" not in claude_command[claude_command.index("--allowedTools") + 1]
     assert "Bash" not in claude_command[claude_command.index("--allowedTools") + 1]
     assert "--dangerously-skip-permissions" not in claude_command
-    assert {"--safe-mode", "--no-session-persistence", "--disable-slash-commands"} <= set(
-        claude_command
-    )
-    assert "ANTHROPIC_API_KEY" in claude_command[claude_command.index("--settings") + 1]
+    assert {
+        "--verbose",
+        "--safe-mode",
+        "--no-session-persistence",
+        "--disable-slash-commands",
+    } <= set(claude_command)
+    assert "--settings" not in claude_command
 
-    codex_command = _augment_codex_command(
+    codex_command = _codex_app_server_command(
         [
             "codex",
             "exec",
@@ -253,24 +291,43 @@ def test_agent_cli_fixed_argv_injects_model_provider_and_permission_modes() -> N
             'sandbox_mode="danger-full-access"',
             "-",
         ],
-        AgentCliConfig(base_url="https://agent.example/v1", model="gpt-task"),
-        permission_mode="plan",
+        CliProviderConfig(base_url="https://agent.example/v1", model="gpt-task"),
     )
 
-    assert codex_command[-1] == "-"
-    assert codex_command[codex_command.index("--model") + 1] == "gpt-task"
-    assert codex_command[codex_command.index("--sandbox") + 1] == "read-only"
-    assert codex_command[codex_command.index("--ask-for-approval") + 1] == "never"
-    assert codex_command.index("--ask-for-approval") < codex_command.index("exec")
-    assert codex_command.count("--sandbox") == 1
+    assert codex_command[1:3] == ["app-server", "--stdio"]
     assert "danger-full-access" not in codex_command
     assert "--dangerously-bypass-approvals-and-sandbox" not in codex_command
     assert not any("sandbox_mode" in part for part in codex_command)
     assert 'model_provider="lumina_agent"' in codex_command
 
 
+def test_agent_cli_log_display_redacts_inline_secrets_without_hiding_arguments() -> None:
+    from lumina_lite.companion.agent_runtime import _redact_command_display
+
+    displayed = _redact_command_display(
+        ["claude", "--model", "deepseek-v4-pro", "api_key=secret-value"]
+    )
+
+    assert displayed == ["claude", "--model", "deepseek-v4-pro", "api_key=[redacted]"]
+
+
+def test_permission_mode_catalog_uses_cli_specific_labels_and_shared_values() -> None:
+    from lumina_lite.config.cli_catalog import permission_mode_options
+
+    lumina = permission_mode_options("lumina_agent")
+    claude = permission_mode_options("claude_code")
+    codex = permission_mode_options("codex_cli")
+
+    assert [item["value"] for item in lumina] == ["plan", "accept_edits", "auto"]
+    assert [item["value"] for item in claude] == ["plan", "accept_edits", "auto"]
+    assert [item["value"] for item in codex] == ["plan", "accept_edits", "auto"]
+    assert "每次修改询问" in lumina[0]["label"]
+    assert "交互批准" in claude[1]["label"]
+    assert "Workspace write" in codex[1]["label"]
+
+
 def test_agent_cli_argv_is_rebuilt_from_executable_and_typed_config_only() -> None:
-    from lumina_lite.companion.agent_runtime import _augment_claude_command, _augment_codex_command
+    from lumina_lite.companion.agent_runtime import _augment_claude_command, _codex_app_server_command
 
     outside = "D:/outside"
     claude = _augment_claude_command(
@@ -293,12 +350,11 @@ def test_agent_cli_argv_is_rebuilt_from_executable_and_typed_config_only() -> No
             "--allow-dangerously-skip-permissions",
             "--future-unknown-escape=1",
         ],
-        AgentCliConfig(model="typed-claude"),
-        {},
+        CliProviderConfig(model="typed-claude"),
         permission_mode="plan",
         session_id="00000000-0000-0000-0000-000000000002",
     )
-    codex = _augment_codex_command(
+    codex = _codex_app_server_command(
         [
             "codex",
             "exec",
@@ -318,8 +374,7 @@ def test_agent_cli_argv_is_rebuilt_from_executable_and_typed_config_only() -> No
             "--future-unknown-escape=1",
             "-",
         ],
-        AgentCliConfig(model="typed-codex"),
-        permission_mode="accept_edits",
+        CliProviderConfig(model="typed-codex"),
     )
 
     assert claude[0] == "claude"
@@ -330,14 +385,9 @@ def test_agent_cli_argv_is_rebuilt_from_executable_and_typed_config_only() -> No
     assert claude[claude.index("--model") + 1] == "typed-claude"
     assert claude[claude.index("--permission-mode") + 1] == "plan"
     assert claude[claude.index("--tools") + 1] == "Read,Grep,Glob,LS"
-    assert codex[codex.index("--model") + 1] == "typed-codex"
-    assert codex[codex.index("--sandbox") + 1] == "workspace-write"
-    assert codex[codex.index("--ask-for-approval") + 1] == "on-request"
-    assert codex.index("--ask-for-approval") < codex.index("exec")
-    assert "--ignore-user-config" in codex
+    assert codex[1:3] == ["app-server", "--stdio"]
 
 def test_runtime_slash_commands_update_agent_control_plane(tmp_path: Path) -> None:
-    missing_codex = tmp_path / "missing-bin" / "codex.cmd"
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         desktop=DesktopSection(),
@@ -348,8 +398,8 @@ def test_runtime_slash_commands_update_agent_control_plane(tmp_path: Path) -> No
         agent=AgentSection(
             workspace_root=tmp_path,
             mode="chat",
-            engine="codex_cli",
-            cli_executable=str(missing_codex),
+            cli_id="codex_cli",
+            auth_mode="account",
         ),
     )
     events = EventBus()
@@ -376,13 +426,13 @@ def test_runtime_slash_commands_update_agent_control_plane(tmp_path: Path) -> No
     runtime.submit_user_text("/permission auto")
 
     assert runtime.config.agent.mode == "agent"
-    assert runtime.config.agent.permission_mode == "accept_edits"
-    assert any("已切到 Agent 模式" in reply for reply in replies)
+    assert runtime.config.agent.permission_mode == "auto"
+    assert any("已切到任务模式" in reply for reply in replies)
     assert any("权限模式已切到 允许编辑" in reply for reply in replies)
-    assert any("权限模式不认识。可用：plan、edit。" in reply for reply in replies)
+    assert any("权限模式已切到 工作区内自动执行" in reply for reply in replies)
 
 
-def test_runtime_permission_command_does_not_change_local_or_claude_policy(
+def test_runtime_permission_command_updates_lumina_and_claude_policy(
     tmp_path: Path,
 ) -> None:
     config = AppConfig(
@@ -415,19 +465,18 @@ def test_runtime_permission_command_does_not_change_local_or_claude_policy(
 
     try:
         runtime.submit_user_text("/permission edit")
-        assert runtime.config.agent.permission_mode == "plan"
-        assert "权限由授权文件夹边界固定" in replies[-1]
+        assert runtime.config.agent.permission_mode == "accept_edits"
+        assert "允许编辑" in replies[-1]
 
-        missing_claude = tmp_path / "missing-bin" / "claude.cmd"
         runtime.update_agent_settings(
-            engine="claude_code",
+            cli_id="claude_code",
+            auth_mode="account",
             permission_mode="plan",
-            cli_executable=str(missing_claude),
         )
         runtime.submit_user_text("/permission edit")
 
-        assert runtime.config.agent.permission_mode == "plan"
-        assert "Claude Code 固定使用只读计划模式" in replies[-1]
+        assert runtime.config.agent.permission_mode == "accept_edits"
+        assert "允许编辑" in replies[-1]
     finally:
         runtime.shutdown()
 
@@ -443,7 +492,7 @@ def test_user_agent_commands_do_not_expose_shell_execution() -> None:
     assert agent_operation_from_message("运行 python -V") is None
     help_text = runtime_command_help_text()
     assert "/run" not in help_text
-    assert "/permission plan|edit" in help_text
+    assert "/permission plan|edit|auto" in help_text
     assert assess_companion_turn("/run python -V", agent_enabled=True).intent == "chat"
 
 def test_runtime_setup_snapshot_creates_default_agent_workspace(tmp_path: Path) -> None:
@@ -458,6 +507,7 @@ def test_runtime_setup_snapshot_creates_default_agent_workspace(tmp_path: Path) 
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
         providers=ProvidersSection(stt="none", tts="none"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         agent=AgentSection(workspace_root=workspace, mode="chat"),
     )
     events = EventBus()
@@ -481,19 +531,18 @@ def test_runtime_setup_snapshot_creates_default_agent_workspace(tmp_path: Path) 
     assert snapshot["tools"] == {}
     assert setup_check_text(snapshot, translator("zh-CN")) == ""
 
-    missing_codex = tmp_path / "missing-bin" / "codex.cmd"
     runtime.update_agent_settings(
         mode="agent",
-        engine="codex_cli",
-        cli_executable=str(missing_codex),
+        cli_id="codex_cli",
+        auth_mode="account",
     )
     agent_snapshot = runtime.setup_snapshot()
 
     assert agent_snapshot["workspace_required"] is True
-    assert set(agent_snapshot["tools"]) == {str(missing_codex)}
-    assert agent_snapshot["tools"][str(missing_codex)]["available"] is False
-    assert agent_snapshot["agent_connection"]["required"] is True
-    assert agent_snapshot["agent_connection"]["configured"] is False
+    assert set(agent_snapshot["tools"]) == {"codex"}
+    assert isinstance(agent_snapshot["tools"]["codex"]["available"], bool)
+    assert agent_snapshot["execution"]["required"] is True
+    assert agent_snapshot["execution"]["configured"] is True
 
 def test_control_window_formats_agent_decisions_in_turn_state_history() -> None:
     from lumina_lite.desktop.i18n import translator
@@ -508,7 +557,7 @@ def test_control_window_formats_agent_decisions_in_turn_state_history() -> None:
                 {
                     "source": "agent_boundary",
                     "mode": "chat",
-                    "reason": "ordinary_chat_skipped_agent_planner",
+                    "reason": "ordinary_chat_not_sent_to_execution_cli",
                     "action_count": 0,
                     "tools": [],
                 }
@@ -519,7 +568,7 @@ def test_control_window_formats_agent_decisions_in_turn_state_history() -> None:
             "assessment": {"intent": "agent_request", "response_strategy": {"priority": "authorized_task"}},
             "agent_decisions": [
                 {
-                    "source": "agent_planner",
+                    "source": "execution_cli",
                     "mode": "agent",
                     "goal": "创建计划文件",
                     "action_count": 1,
@@ -532,7 +581,7 @@ def test_control_window_formats_agent_decisions_in_turn_state_history() -> None:
             "assessment": {"intent": "agent_request"},
             "agent_decisions": [
                 {
-                    "source": "agent_planner",
+                    "source": "execution_cli",
                     "mode": "fallback_chat",
                     "failure_type": "planner_parse_failed",
                     "raw_preview": "这不是 JSON",
@@ -547,7 +596,7 @@ def test_control_window_formats_agent_decisions_in_turn_state_history() -> None:
 
     assert "Agent 决策" in text
     assert "来源: agent_boundary" in text
-    assert "原因: ordinary_chat_skipped_agent_planner" in text
+    assert "原因: ordinary_chat_not_sent_to_execution_cli" in text
     assert "目标: 创建计划文件" in text
     assert "工具: write_text" in text
     assert "动作数量：1" in text
@@ -562,289 +611,93 @@ def test_settings_copy_explains_memory_and_agent_boundaries_plainly() -> None:
 
     assert "管理角色记住的内容" in tr.t("settings.memory_boundary.detail")
     assert "确认后生效" in tr.t("settings.memory_boundary.detail")
-    assert "聊天模式只陪你聊，不会读写本地文件" in tr.t("settings.behavior.detail")
-    assert "普通闲聊仍然按聊天处理" in tr.t("settings.behavior.detail")
+    assert "陪伴模式只聊天，不会读写本地文件" in tr.t("settings.behavior.detail")
+    assert "只有明确任务才会调用执行 CLI" in tr.t("settings.behavior.detail")
     assert "授权文件夹" in tr.t("settings.agent_boundary.detail")
     assert "执行前会显示计划" in tr.t("settings.agent_boundary.detail")
     assert tr.t("settings.config_recovery") == "配置恢复"
     assert tr.t("settings.open_config_location") == "打开配置位置"
 
-def test_agent_task_reply_uses_companion_voice_and_limits_details() -> None:
-    long_output = "x" * 720
-    reply = format_agent_task_reply(
-        AgentTaskResult(
-            goal="检查本地文件",
-            results=[ActionResult(tool="read_text", ok=True, output=long_output)],
-        )
+def test_agent_result_handoff_is_bounded_and_fallback_hides_raw_cli_output() -> None:
+    from lumina_lite.companion.agent_control import (
+        agent_result_handoff_prompt,
+        format_agent_companion_fallback,
     )
 
-    assert reply.startswith("我已经处理好了：检查本地文件。")
-    assert "1. read_text: 完成" in reply
-    assert "...(已截断)" in reply
-    assert len(reply) < len(long_output) + 80
-
-def test_agent_task_reply_labels_failure_type() -> None:
-    reply = format_agent_task_reply(
-        AgentTaskResult(
-            goal="写入越界文件",
-            results=[
-                ActionResult(
-                    tool="write_text",
-                    ok=False,
-                    error="Path escapes agent workspace: ../outside.txt",
-                    error_type="workspace_boundary",
-                )
-            ],
-        )
-    )
-
-    assert reply.startswith("我没能完成：写入越界文件。")
-    assert "1. write_text: 失败（超出授权文件夹）" in reply
-    assert "Path escapes agent workspace" in reply
-    assert "下一步：先把目标限制在授权文件夹内" in reply
-
-def test_agent_task_reply_labels_test_and_dependency_failures() -> None:
-    reply = format_agent_task_reply(
-        AgentTaskResult(
-            goal="运行检查",
-            results=[
-                ActionResult(
-                    tool="run_command",
-                    ok=False,
-                    error="FAILED tests/test_example.py::test_case",
-                    exit_code=1,
-                    error_type="test_failed",
-                ),
-                ActionResult(
-                    tool="run_command",
-                    ok=False,
-                    error="ModuleNotFoundError: No module named 'missing_pkg'",
-                    exit_code=1,
-                    error_type="dependency_missing",
-                ),
-            ],
-        )
-    )
-
-    assert "1. run_command: 失败（测试失败）" in reply
-    assert "2. run_command: 失败（依赖缺失）" in reply
-
-def test_agent_task_reply_labels_packaging_config_and_provider_failures() -> None:
-    reply = format_agent_task_reply(
-        AgentTaskResult(
-            goal="打包并检查配置",
-            results=[
-                ActionResult(
-                    tool="run_command",
-                    ok=False,
-                    error="PyInstaller build failed: missing hook",
-                    exit_code=1,
-                    error_type="packaging_failed",
-                ),
-                ActionResult(
-                    tool="run_command",
-                    ok=False,
-                    error="config file not found: config/lumina-lite.toml",
-                    exit_code=1,
-                    error_type="config_missing",
-                ),
-                ActionResult(
-                    tool="run_command",
-                    ok=False,
-                    error="LLM provider unavailable: missing API key",
-                    exit_code=1,
-                    error_type="provider_unavailable",
-                ),
-            ],
-        )
-    )
-
-    assert "1. run_command: 失败（打包失败）" in reply
-    assert "2. run_command: 失败（配置缺失）" in reply
-    assert "3. run_command: 失败（Provider 不可用）" in reply
-
-def test_agent_task_memory_summary_is_structured_and_limits_details() -> None:
-    long_output = "ok-line\n" + ("x" * 900)
-    summary = _summarize_task_result(
-        AgentTaskResult(
-            goal="整理项目状态",
-            results=[
-                ActionResult(tool="read_text", ok=True, output=long_output),
-                ActionResult(
-                    tool="run_command",
-                    ok=False,
-                    error="pytest failed at test_example",
-                    exit_code=1,
-                    error_type="command_failed",
-                ),
-            ],
-        )
-    )
-
-    assert summary.startswith("共同任务摘要:")
-    assert "- 完成了什么: 整理项目状态" in summary
-    assert "- 结果状态: 未完成" in summary
-    assert "- 关键步骤: read_text 完成；run_command 失败" in summary
-    assert "- 遇到什么: run_command 失败（命令执行失败）" in summary
-    assert "- 下一步: 先查看命令输出中的具体失败点，修正后再重新运行。" in summary
-    assert "Task memory summary:" in summary
-    assert "- Goal: 整理项目状态" in summary
-    assert "- Status: failed" in summary
-    assert "1. read_text: ok" in summary
-    assert "2. run_command: failed" in summary
-    assert "exit_code: 1" in summary
-    assert "failure_type: command_failed" in summary
-    assert "pytest failed at test_example" in summary
-    assert "Next: 先查看命令输出中的具体失败点，修正后再重新运行。" in summary
-    assert "...[task detail truncated" in summary
-    assert len(summary) < 900
-
-def test_agent_task_memory_summary_guides_test_and_dependency_failures() -> None:
-    test_summary = _summarize_task_result(
-        AgentTaskResult(
-            goal="跑测试",
-            results=[
-                ActionResult(
-                    tool="run_command",
-                    ok=False,
-                    error="FAILED tests/test_example.py::test_case",
-                    exit_code=1,
-                    error_type="test_failed",
-                    summary="运行命令 pytest",
-                )
-            ],
-        )
-    )
-    dependency_summary = _summarize_task_result(
-        AgentTaskResult(
-            goal="启动工具",
-            results=[
-                ActionResult(
-                    tool="run_command",
-                    ok=False,
-                    error="ModuleNotFoundError: No module named 'missing_pkg'",
-                    exit_code=1,
-                    error_type="dependency_missing",
-                    summary="运行命令 python -m missing_pkg",
-                )
-            ],
-        )
-    )
-
-    assert "- 遇到什么: run_command 失败（测试失败）" in test_summary
-    assert "- 下一步: 先看失败测试和断言位置，修正行为后再重新跑测试。" in test_summary
-    assert "failure_type: test_failed" in test_summary
-    assert "- 遇到什么: run_command 失败（依赖缺失）" in dependency_summary
-    assert "- 下一步: 先安装或配置缺失依赖，再重新执行这个步骤。" in dependency_summary
-    assert "failure_type: dependency_missing" in dependency_summary
-
-def test_agent_task_memory_summary_guides_packaging_config_and_provider_failures() -> None:
-    cases = [
-        (
-            "打包应用",
-            "PyInstaller build failed: missing hook",
-            "packaging_failed",
-            "打包失败",
-            "先查看打包输出里的缺失资源、hook 或 spec 配置，再重新打包。",
-        ),
-        (
-            "加载配置",
-            "config file not found: config/lumina-lite.toml",
-            "config_missing",
-            "配置缺失",
-            "先补齐或修复缺失配置，再重新执行这个步骤。",
-        ),
-        (
-            "调用模型",
-            "LLM provider unavailable: missing API key",
-            "provider_unavailable",
-            "Provider 不可用",
-            "先确认 provider 是否启用、凭据是否配置，再重新执行。",
-        ),
-    ]
-
-    for goal, error, error_type, label, next_step in cases:
-        summary = _summarize_task_result(
-            AgentTaskResult(
-                goal=goal,
-                results=[
-                    ActionResult(
-                        tool="run_command",
-                        ok=False,
-                        error=error,
-                        exit_code=1,
-                        error_type=error_type,
-                        summary=f"运行命令 {goal}",
-                    )
-                ],
+    result = AgentTaskResult(
+        goal="写入越界文件",
+        results=[
+            ActionResult(
+                tool="claude_code",
+                ok=False,
+                error="Path escapes agent workspace: " + "x" * 1600,
+                error_type="workspace_boundary",
             )
-        )
-
-        assert f"- 遇到什么: run_command 失败（{label}）" in summary
-        assert f"- 下一步: {next_step}" in summary
-        assert f"failure_type: {error_type}" in summary
-
-def test_agent_task_reply_and_memory_summary_guide_cli_failures() -> None:
-    reply = format_agent_task_reply(
-        AgentTaskResult(
-            goal="运行 Claude Code",
-            results=[
-                ActionResult(
-                    tool="claude_code",
-                    ok=False,
-                    error="claude: command not found",
-                    error_type="dependency_missing",
-                )
-            ],
-        )
-    )
-    summary = _summarize_task_result(
-        AgentTaskResult(
-            goal="运行 Codex",
-            results=[
-                ActionResult(
-                    tool="codex_cli",
-                    ok=False,
-                    error="not logged in",
-                    error_type="config_missing",
-                )
-            ],
-        )
-    )
-    permission_summary = _summarize_task_result(
-        AgentTaskResult(
-            goal="等待权限",
-            results=[
-                ActionResult(
-                    tool="claude_code",
-                    ok=False,
-                    error="CLI requires permission: Write",
-                    error_type="permission_required",
-                )
-            ],
-        )
-    )
-    interrupted_summary = _summarize_task_result(
-        AgentTaskResult(
-            goal="中断 Codex",
-            results=[
-                ActionResult(
-                    tool="codex_cli",
-                    ok=False,
-                    error="codex_cli was interrupted.",
-                    error_type="interrupted",
-                )
-            ],
-        )
+        ],
     )
 
-    assert "1. claude_code: 失败（依赖缺失）" in reply
-    assert "下一步：先安装或修复 Claude Code CLI，并确认它能从当前环境启动。" in reply
-    assert "- 遇到什么: codex_cli 失败（配置缺失）" in summary
-    assert "- 下一步: 先完成 Codex 的登录、API Key 或配置，再重新执行这个 Agent 任务。" in summary
-    assert "Next: 先完成 Codex 的登录、API Key 或配置，再重新执行这个 Agent 任务。" in summary
-    assert "- 下一步: 先在 Lumina 的 Agent 权限提示里确认或拒绝这一步，确认后任务会继续写回 CLI。" in permission_summary
-    assert "- 下一步: 任务已中断，后台 CLI 进程已停止；需要时可以重新发起。" in interrupted_summary
+    handoff = agent_result_handoff_prompt("写文件", result)
+    fallback = format_agent_companion_fallback(result)
+
+    assert "执行状态：失败" in handoff
+    assert "Path escapes agent workspace" in handoff
+    assert len(handoff) < 1600
+    assert fallback.startswith("这次没能完成，卡在超出授权文件夹。")
+    assert "Path escapes agent workspace" not in fallback
+
+
+def test_agent_artifact_links_are_appended_once_with_absolute_path(tmp_path: Path) -> None:
+    from lumina_lite.companion.agent_control import append_agent_artifact_links
+
+    target = tmp_path / "我爱你.txt"
+    result = AgentTaskResult(
+        goal="创建文件",
+        results=[ActionResult(tool="claude_code", ok=True, output="done")],
+        artifacts=(
+            AgentArtifact(path=str(target), relative_path=target.name, change="created"),
+        ),
+    )
+
+    reply = append_agent_artifact_links("放好啦。", result)
+
+    assert reply.count(str(target)) == 1
+    assert reply.count("lumina-folder://open?path=") == 1
+    assert "点击打开所在文件夹" in reply
+
+
+def test_agent_artifact_evidence_records_hashes_and_deleted_files(tmp_path: Path) -> None:
+    from lumina_lite.companion.agent_task_service import (
+        WorkspaceFileEvidence,
+        snapshot_workspace_files,
+        workspace_artifacts_since,
+    )
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    modified = workspace / "modified.txt"
+    modified.write_text("before", encoding="utf-8")
+    before = snapshot_workspace_files(workspace)
+    before["deleted.txt"] = WorkspaceFileEvidence(
+        mtime_ns=1,
+        size=9,
+        sha256="deleted-before-hash",
+    )
+
+    modified.write_text("after", encoding="utf-8")
+    created = workspace / "created.txt"
+    created.write_text("new", encoding="utf-8")
+
+    artifacts = {item.relative_path: item for item in workspace_artifacts_since(workspace, before)}
+
+    assert set(artifacts) == {"created.txt", "deleted.txt", "modified.txt"}
+    assert artifacts["created.txt"].change == "created"
+    assert artifacts["created.txt"].after_sha256
+    assert artifacts["created.txt"].before_sha256 == ""
+    assert artifacts["modified.txt"].change == "modified"
+    assert artifacts["modified.txt"].before_sha256 != artifacts["modified.txt"].after_sha256
+    assert artifacts["deleted.txt"].change == "deleted"
+    assert artifacts["deleted.txt"].before_sha256
+    assert artifacts["deleted.txt"].after_sha256 == ""
 
 def test_action_executor_classifies_packaging_config_and_provider_command_failures() -> None:
     from lumina_lite.companion.action_executor import _classify_command_failure
@@ -862,27 +715,8 @@ def test_action_executor_classifies_packaging_config_and_provider_command_failur
         "LLM provider unavailable: missing API key",
     ) == "provider_unavailable"
 
-def test_agent_task_memory_summary_records_completed_task_as_shared_episode() -> None:
-    summary = _summarize_task_result(
-        AgentTaskResult(
-            goal="检查本地文件",
-            results=[
-                ActionResult(tool="read_text", ok=True, output="agent-ready"),
-                ActionResult(tool="run_command", ok=True, output="tests passed"),
-            ],
-        )
-    )
-
-    assert summary.startswith("共同任务摘要:")
-    assert "- 完成了什么: 检查本地文件" in summary
-    assert "- 结果状态: 已完成" in summary
-    assert "- 关键步骤: read_text 完成；run_command 完成" in summary
-    assert "- 遇到什么: 没有阻塞" in summary
-    assert "- 下一步: 可以基于这个结果继续推进。" in summary
-    assert "Task memory summary:" in summary
-    assert "- Status: ok" in summary
-
 def test_runtime_runs_agent_task_through_single_runtime_boundary(tmp_path: Path) -> None:
+    from lumina_lite.observability import current_observability_context
     (tmp_path / "notes.txt").write_text("agent-ready", encoding="utf-8")
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
@@ -900,11 +734,13 @@ def test_runtime_runs_agent_task_through_single_runtime_boundary(tmp_path: Path)
     started_steps: list[dict[str, object]] = []
     finished_steps: list[dict[str, object]] = []
     finished_payloads: list[dict[str, object]] = []
+    trace_contexts = []
 
     def capture(event) -> None:
         seen.append(event.type)
         if event.type is EventType.AGENT_TASK_STARTED:
             started_payloads.append(event.payload)
+            trace_contexts.append(current_observability_context())
         if event.type is EventType.AGENT_TASK_PLAN_CREATED:
             plan_payloads.append(event.payload)
         if event.type is EventType.AGENT_STEP_STARTED:
@@ -934,14 +770,8 @@ def test_runtime_runs_agent_task_through_single_runtime_boundary(tmp_path: Path)
     )
 
     assert result.ok is True
-    assert result.results[0].output == "agent-ready"
-    assert runtime.available_agent_tools() == [
-        "delete_path",
-        "list_dir",
-        "move_path",
-        "read_text",
-        "write_text",
-    ]
+    assert "agent-ready" in result.results[0].output
+    assert runtime.available_agent_tools() == ["lumina_agent"]
     assert EventType.AGENT_TASK_STARTED in seen
     assert EventType.AGENT_TASK_PLAN_CREATED in seen
     assert EventType.AGENT_STEP_STARTED in seen
@@ -953,28 +783,23 @@ def test_runtime_runs_agent_task_through_single_runtime_boundary(tmp_path: Path)
     assert started_steps[-1]["task_id"] == started_payloads[-1]["task_id"]
     assert finished_steps[-1]["task_id"] == started_payloads[-1]["task_id"]
     assert finished_payloads[-1]["task_id"] == started_payloads[-1]["task_id"]
+    assert result.task_id == started_payloads[-1]["task_id"]
+    assert trace_contexts[-1].trace_id.startswith("trace_agent_")
+    assert trace_contexts[-1].task_id == started_payloads[-1]["task_id"]
     assert finished_payloads[-1]["status"] == "completed"
     assert finished_payloads[-1]["completed_steps"] == 1
     assert finished_payloads[-1]["failed_steps"] == 0
     assert plan_payloads[-1]["goal"] == "检查本地文件"
     assert plan_payloads[-1]["step_count"] == 1
-    assert plan_payloads[-1]["steps"][0]["tool"] == "read_text"
-    assert plan_payloads[-1]["steps"][0]["risk"] == "low"
+    assert plan_payloads[-1]["steps"][0]["tool"] == "lumina_agent"
+    assert plan_payloads[-1]["steps"][0]["risk"] == "medium"
     assert plan_payloads[-1]["steps"][0]["known"] is True
-    assert plan_payloads[-1]["steps"][0]["summary"] == "读取 notes.txt"
-    assert plan_payloads[-1]["steps"][0]["arguments"] == {"path": "notes.txt"}
-    assert started_steps[-1]["summary"] == "读取 notes.txt"
-    assert finished_steps[-1]["summary"] == "读取 notes.txt"
-    task_context = memory.build_context("检查")
-    assert "共同任务摘要:" in task_context
-    assert "- 完成了什么: 检查本地文件" in task_context
-    assert "- 结果状态: 已完成" in task_context
-    assert "- 关键步骤: 读取 notes.txt 完成" in task_context
-    assert "- 下一步: 可以基于这个结果继续推进。" in task_context
-    assert "Task memory summary:" in task_context
-    assert "- Goal: 检查本地文件" in task_context
-    assert "- Status: ok" in task_context
-    assert "agent-ready" in task_context
+    assert plan_payloads[-1]["steps"][0]["summary"] == "通过 lumina_agent 执行 Agent 任务"
+    assert "workspace_root" in plan_payloads[-1]["steps"][0]["arguments"]
+    assert started_steps[-1]["summary"] == "通过 lumina_agent 执行 Agent 任务"
+    assert finished_steps[-1]["summary"] == "通过 lumina_agent 执行 Agent 任务"
+    assert memory.build_context("检查") == ""
+    assert memory.list_memory_items() == []
 
 def test_runtime_rejects_empty_agent_task(tmp_path: Path) -> None:
     config = AppConfig(
@@ -1018,32 +843,24 @@ def test_runtime_rejects_empty_agent_task(tmp_path: Path) -> None:
     result = runtime.run_agent_task(goal="空任务", actions=[])
 
     assert result.ok is False
-    assert result.results[0].tool == "agent_task"
-    assert result.results[0].error_type == "invalid_arguments"
-    assert "at least one action" in result.results[0].error
+    assert result.results[0].tool == "lumina_agent"
+    assert result.results[0].error_type == "config_missing"
+    assert "execution API configuration is incomplete" in result.results[0].error
     assert EventType.AGENT_TASK_STARTED in seen
     assert EventType.AGENT_TASK_PLAN_CREATED in seen
-    assert EventType.AGENT_STEP_STARTED not in seen
+    assert EventType.AGENT_STEP_STARTED in seen
     assert EventType.AGENT_TASK_FINISHED in seen
     assert started_payloads[-1]["task_id"]
     assert started_payloads[-1]["status"] == "running"
-    assert plan_payloads[-1] == {
-        "task_id": started_payloads[-1]["task_id"],
-        "goal": "空任务",
-        "step_count": 0,
-        "steps": [],
-    }
+    assert plan_payloads[-1]["goal"] == "空任务"
+    assert plan_payloads[-1]["step_count"] == 1
+    assert plan_payloads[-1]["steps"][0]["tool"] == "lumina_agent"
     assert finished_payloads[-1]["task_id"] == started_payloads[-1]["task_id"]
     assert finished_payloads[-1]["status"] == "failed"
     assert finished_payloads[-1]["completed_steps"] == 0
     assert finished_payloads[-1]["failed_steps"] == 1
-    empty_context = memory.build_context("空任务")
-    assert "共同任务摘要:" in empty_context
-    assert "- 结果状态: 未完成" in empty_context
-    assert "- 遇到什么: agent_task 失败（参数不完整）" in empty_context
-    assert "- 下一步: 先补齐 agent_task 需要的参数，再继续推进。" in empty_context
-    assert "- Status: failed" in empty_context
-    assert "failure_type: invalid_arguments" in empty_context
+    assert memory.build_context("空任务") == ""
+    assert memory.list_memory_items() == []
 
 def test_agent_runtime_can_execute_third_party_cli_backend(tmp_path: Path) -> None:
     events = EventBus()
@@ -1055,7 +872,7 @@ def test_agent_runtime_can_execute_third_party_cli_backend(tmp_path: Path) -> No
         recent_turn_limit=20,
     )
     agent_runtime = AgentRuntimeService(
-        engine="claude_code",
+        cli_id="claude_code",
         events=events,
         memory=memory,
         workspace_root=tmp_path / "workspace",
@@ -1067,7 +884,7 @@ def test_agent_runtime_can_execute_third_party_cli_backend(tmp_path: Path) -> No
         [
             sys.executable,
             "-c",
-            "import sys; data=sys.stdin.read(); print('CLI saw goal=' + data.split('Goal: ', 1)[1].splitlines()[0])",
+            "from pathlib import Path; import sys; data=sys.stdin.read(); Path('created.txt').write_text('done', encoding='utf-8'); print('CLI saw goal=' + data.split('Goal: ', 1)[1].splitlines()[0])",
         ],
     )
 
@@ -1084,12 +901,16 @@ def test_agent_runtime_can_execute_third_party_cli_backend(tmp_path: Path) -> No
     assert result.ok is True
     assert result.results[0].tool == "claude_code"
     assert "CLI saw goal=检查 CLI adapter" in result.results[0].output
+    assert [(item.relative_path, item.change) for item in result.artifacts] == [
+        ("created.txt", "created")
+    ]
+    assert Path(result.artifacts[0].path).read_text(encoding="utf-8") == "done"
     assert EventType.AGENT_TASK_STARTED in seen
     assert EventType.AGENT_TASK_PLAN_CREATED in seen
     assert EventType.AGENT_STEP_STARTED in seen
     assert EventType.AGENT_STEP_FINISHED in seen
     assert EventType.AGENT_TASK_FINISHED in seen
-    assert "检查 CLI adapter" in memory.build_context("CLI")
+    assert memory.build_context("CLI") == ""
 
 def test_agent_runtime_builds_specific_third_party_cli_backends(tmp_path: Path) -> None:
     events = EventBus()
@@ -1100,7 +921,7 @@ def test_agent_runtime_builds_specific_third_party_cli_backends(tmp_path: Path) 
     )
 
     claude_backend = build_agent_backend(
-        engine="claude_code",
+        cli_id="claude_code",
         events=events,
         memory=memory,
         workspace_root=tmp_path / "workspace",
@@ -1108,7 +929,7 @@ def test_agent_runtime_builds_specific_third_party_cli_backends(tmp_path: Path) 
         command_timeout_seconds=10,
     )
     codex_backend = build_agent_backend(
-        engine="codex_cli",
+        cli_id="codex_cli",
         events=events,
         memory=memory,
         workspace_root=tmp_path / "workspace",
@@ -1121,6 +942,50 @@ def test_agent_runtime_builds_specific_third_party_cli_backends(tmp_path: Path) 
     assert claude_backend.available_tools() == ["claude_code"]
     assert codex_backend.available_tools() == ["codex_cli"]
 
+
+def test_lumina_agent_cli_runs_natural_task_with_execution_api_tools(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from lumina_lite import agent_cli
+
+    responses = iter(
+        [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "write_text",
+                            "arguments": '{"path":"notes/result.txt","content":"done"}',
+                        },
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "已经写好了。"},
+        ]
+    )
+    monkeypatch.setattr(agent_cli, "_chat_completion", lambda *args, **kwargs: next(responses))
+
+    summary = agent_cli._run_task(
+        {
+            "prompt": "创建结果文件",
+            "workspace": str(tmp_path),
+            "permission_mode": "accept_edits",
+            "provider": {
+                "base_url": "https://api.example/v1",
+                "api_key": "secret",
+                "model": "task-model",
+            },
+        }
+    )
+
+    assert summary == "已经写好了。"
+    assert (tmp_path / "notes" / "result.txt").read_text(encoding="utf-8") == "done"
+
 def test_agent_runtime_reports_cli_capability_status(tmp_path: Path, monkeypatch) -> None:
     events = EventBus()
     memory = MemoryService(
@@ -1129,37 +994,42 @@ def test_agent_runtime_reports_cli_capability_status(tmp_path: Path, monkeypatch
         recent_turn_limit=20,
     )
     custom_runtime = AgentRuntimeService(
-        engine="codex_cli",
+        cli_id="codex_cli",
         events=events,
         memory=memory,
         workspace_root=tmp_path / "workspace",
         allow_shell=False,
         command_timeout_seconds=10,
-        cli_executable="codex",
     )
     invalid_runtime = AgentRuntimeService(
-        engine="claude_code",
+        cli_id="claude_code",
         events=events,
         memory=memory,
         workspace_root=tmp_path / "workspace",
         allow_shell=False,
         command_timeout_seconds=10,
-        cli_executable=str(tmp_path / "missing-bin" / "claude.cmd"),
     )
 
+    codex_path = tmp_path / "codex.cmd"
+    codex_path.write_text("@echo off\n", encoding="utf-8")
     monkeypatch.setattr(
-        "lumina_lite.companion.agent_runtime.shutil.which",
-        lambda executable: "D:/Tools/codex.cmd" if executable == "codex" else None,
+        "lumina_lite.companion.agent_runtime.resolve_cli_executable",
+        lambda definition: str(codex_path) if definition.cli_id == "codex_cli" else "",
+    )
+    monkeypatch.setattr("lumina_lite.companion.agent_runtime.shutil.which", lambda _name: None)
+    monkeypatch.setattr(
+        CodexCliBackend,
+        "_probe_command",
+        lambda self, executable: {"available": True, "reason": "", "version": "codex test"},
     )
     custom_status = custom_runtime.capability_status()
     invalid_status = invalid_runtime.capability_status()
 
     assert custom_status["engine"] == "codex_cli"
     assert custom_status["available"] is True
-    assert custom_status["command_source"] == "custom_executable"
-    assert custom_status["reason"] == "custom_executable_not_probed"
-    assert str(custom_status["command"]).startswith("codex --ask-for-approval never exec")
-    assert "--ignore-user-config" in str(custom_status["command"])
+    assert custom_status["command_source"] == "registry"
+    assert custom_status["reason"] == ""
+    assert str(custom_status["command"]).startswith(f"{codex_path} app-server --stdio")
     assert invalid_status["engine"] == "claude_code"
     assert invalid_status["available"] is False
     assert invalid_status["reason"] == "not_found"
@@ -1173,9 +1043,8 @@ def test_companion_runtime_capability_snapshot_includes_agent_status(tmp_path: P
         audio=AudioSection(),
         providers=ProvidersSection(stt="none", tts="none"),
         agent=AgentSection(
-            engine="claude_code",
+            cli_id="lumina_agent",
             workspace_root=tmp_path / "workspace",
-            cli_executable=str(tmp_path / "missing-bin" / "claude.cmd"),
         ),
     )
     events = EventBus()
@@ -1194,9 +1063,9 @@ def test_companion_runtime_capability_snapshot_includes_agent_status(tmp_path: P
     status = runtime.capability_snapshot()
 
     assert status["llm"]["provider"] == "builtin:pollinations"
-    assert status["agent"]["engine"] == "claude_code"
+    assert status["agent"]["engine"] == "lumina_agent"
     assert status["agent"]["available"] is False
-    assert status["agent"]["reason"] == "not_found"
+    assert status["agent"]["reason"] == "config_missing"
 
 def test_agent_runtime_parses_claude_stream_json_backend(tmp_path: Path) -> None:
     script = tmp_path / "fake_claude.py"
@@ -1230,7 +1099,7 @@ def test_agent_runtime_parses_claude_stream_json_backend(tmp_path: Path) -> None
         recent_turn_limit=20,
     )
     agent_runtime = AgentRuntimeService(
-        engine="claude_code",
+        cli_id="claude_code",
         events=events,
         memory=memory,
         workspace_root=tmp_path / "workspace",
@@ -1252,6 +1121,34 @@ def test_agent_runtime_parses_claude_stream_json_backend(tmp_path: Path) -> None
     assert EventType.AGENT_CLI_JSON in seen
     assert EventType.AGENT_CLI_OUTPUT_DELTA in seen
 
+
+def test_claude_final_result_does_not_duplicate_the_same_assistant_text() -> None:
+    from lumina_lite.companion.agent_runtime import CliRunState
+
+    state = CliRunState()
+    state.append_output("已经帮你创建好啦！ 💕")
+    state.set_result("已经帮你创建好啦！   💕")
+
+    assert state.output == "已经帮你创建好啦！   💕"
+    assert state.output.count("已经帮你创建好啦") == 1
+
+
+def test_cli_metadata_collects_reported_model_and_usage_for_postmortem() -> None:
+    from lumina_lite.companion.agent_runtime import CliRunState, _collect_cli_metadata
+
+    state = CliRunState()
+    _collect_cli_metadata(
+        {
+            "type": "result",
+            "model": "deepseek-v4-pro",
+            "usage": {"input_tokens": 120, "output_tokens": 30},
+        },
+        state,
+    )
+
+    assert state.reported_models == ["deepseek-v4-pro"]
+    assert state.usage_records == [{"input_tokens": 120, "output_tokens": 30}]
+
 def test_agent_runtime_parses_codex_json_backend(tmp_path: Path) -> None:
     script = tmp_path / "fake_codex.py"
     script.write_text(
@@ -1259,10 +1156,20 @@ def test_agent_runtime_parses_codex_json_backend(tmp_path: Path) -> None:
             [
                 "import json",
                 "import sys",
-                "prompt = sys.stdin.read()",
-                "assert 'Goal: codex json task' in prompt",
-                "print(json.dumps({'type': 'agent_message', 'message': 'codex working'}), flush=True)",
-                "print(json.dumps({'type': 'task_complete', 'summary': 'codex finished'}), flush=True)",
+                "for line in sys.stdin:",
+                "    message = json.loads(line)",
+                "    method = message.get('method')",
+                "    if method == 'initialize':",
+                "        print(json.dumps({'id': message['id'], 'result': {'userAgent': 'fake'}}), flush=True)",
+                "    elif method == 'thread/start':",
+                "        assert message['params']['sandbox'] == 'read-only'",
+                "        print(json.dumps({'id': message['id'], 'result': {'thread': {'id': 'thread-1'}}}), flush=True)",
+                "    elif method == 'turn/start':",
+                "        assert 'Goal: codex json task' in message['params']['input'][0]['text']",
+                "        print(json.dumps({'id': message['id'], 'result': {'turn': {'id': 'turn-1'}}}), flush=True)",
+                "        print(json.dumps({'method': 'item/agentMessage/delta', 'params': {'delta': 'codex working'}}), flush=True)",
+                "        print(json.dumps({'method': 'item/agentMessage/delta', 'params': {'delta': ' codex finished'}}), flush=True)",
+                "        print(json.dumps({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}}), flush=True)",
             ]
         ),
         encoding="utf-8",
@@ -1283,7 +1190,7 @@ def test_agent_runtime_parses_codex_json_backend(tmp_path: Path) -> None:
         recent_turn_limit=20,
     )
     agent_runtime = AgentRuntimeService(
-        engine="codex_cli",
+        cli_id="codex_cli",
         events=events,
         memory=memory,
         workspace_root=tmp_path / "workspace",
@@ -1298,9 +1205,160 @@ def test_agent_runtime_parses_codex_json_backend(tmp_path: Path) -> None:
     assert result.results[0].tool == "codex_cli"
     assert "codex working" in result.results[0].output
     assert "codex finished" in result.results[0].output
-    assert deltas == ["codex working"]
+    assert deltas == ["codex working", " codex finished"]
     assert EventType.AGENT_CLI_JSON in seen
     assert EventType.AGENT_CLI_OUTPUT_DELTA in seen
+
+
+def test_codex_app_server_relays_real_approval_request_to_ui(tmp_path: Path) -> None:
+    script = tmp_path / "fake_codex_approval.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "import sys",
+                "for line in sys.stdin:",
+                "    message = json.loads(line)",
+                "    method = message.get('method')",
+                "    if method == 'initialize':",
+                "        print(json.dumps({'id': message['id'], 'result': {}}), flush=True)",
+                "    elif method == 'thread/start':",
+                "        assert message['params']['approvalPolicy'] == 'on-request'",
+                "        assert message['params']['sandbox'] == 'workspace-write'",
+                "        print(json.dumps({'id': message['id'], 'result': {'thread': {'id': 'thread-1'}}}), flush=True)",
+                "    elif method == 'turn/start':",
+                "        print(json.dumps({'id': message['id'], 'result': {'turn': {'id': 'turn-1'}}}), flush=True)",
+                "        print(json.dumps({'id': 'approval-1', 'method': 'item/commandExecution/requestApproval', 'params': {'command': ['python', '-V'], 'cwd': '.', 'reason': 'check Python'}}), flush=True)",
+                "    elif message.get('id') == 'approval-1':",
+                "        decision = message['result']['decision']",
+                "        print(json.dumps({'method': 'item/agentMessage/delta', 'params': {'delta': 'decision=' + decision}}), flush=True)",
+                "        print(json.dumps({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}}), flush=True)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    events = EventBus()
+    permission_events: list[dict] = []
+    memory = MemoryService(
+        store=MarkdownMemoryStore(tmp_path / "memory"),
+        event_bus=events,
+        recent_turn_limit=20,
+    )
+    runtime = AgentRuntimeService(
+        cli_id="codex_cli",
+        events=events,
+        memory=memory,
+        workspace_root=tmp_path / "workspace",
+        allow_shell=False,
+        command_timeout_seconds=10,
+        permission_mode="accept_edits",
+    )
+
+    def capture(event) -> None:
+        if event.type is EventType.AGENT_CLI_PERMISSION_REQUIRED:
+            permission_events.append(event.payload)
+            assert runtime.answer_permission(str(event.payload["question_id"]), "yes")
+
+    events.subscribe(capture)
+    _override_test_cli_process(runtime, [sys.executable, str(script)])
+
+    result = runtime.run(AgentExecutionRequest(goal="approval relay"))
+
+    assert result.ok is True
+    assert "decision=accept" in result.results[0].output
+    assert permission_events[0]["tool"] == "CommandExecution"
+    assert "check Python" in permission_events[0]["detail"]
+
+
+def test_auto_permission_checks_workspace_before_background_reply(tmp_path: Path) -> None:
+    from lumina_lite.companion.agent_runtime import CliPermissionQuestion
+
+    events = EventBus()
+    runtime = AgentRuntimeService(
+        cli_id="claude_code",
+        events=events,
+        memory=MemoryService(
+            store=MarkdownMemoryStore(tmp_path / "memory"),
+            event_bus=events,
+            recent_turn_limit=20,
+        ),
+        workspace_root=tmp_path / "workspace",
+        allow_shell=False,
+        command_timeout_seconds=10,
+        permission_mode="auto",
+    )
+    inside = CliPermissionQuestion(
+        text="inside",
+        tool="Write",
+        tool_input={"file_path": "notes/a.txt"},
+        protocol="claude_control",
+    )
+    outside = CliPermissionQuestion(
+        text="outside",
+        tool="Write",
+        tool_input={"file_path": str(tmp_path.parent / "outside.txt")},
+        protocol="claude_control",
+    )
+    escaped_command = CliPermissionQuestion(
+        text="escaped command",
+        tool="Bash",
+        tool_input={"command": "python ../outside.py", "cwd": str(tmp_path / "workspace")},
+        protocol="claude_control",
+    )
+    outside_read = CliPermissionQuestion(
+        text="outside read",
+        tool="Read",
+        tool_input={"file_path": str(tmp_path.parent / "reference.txt")},
+        protocol="claude_control",
+    )
+
+    assert runtime._backend._automatic_permission_answer(inside) == "yes"
+    assert runtime._backend._automatic_permission_answer(outside) == "no"
+    assert runtime._backend._automatic_permission_answer(escaped_command) == "no"
+    assert runtime._backend._automatic_permission_answer(outside_read) == "yes"
+    assert "允许读取工作区外文件" in outside.tool_input["lumina_denial_reason"]
+
+
+def test_claude_assistant_tool_use_is_not_misclassified_as_permission(tmp_path: Path) -> None:
+    script = tmp_path / "fake_claude_tool_use.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "import sys",
+                "sys.stdin.readline()",
+                "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Write', 'input': {'file_path': 'inside.txt'}}]}}), flush=True)",
+                "print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'normal tool event'}), flush=True)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    events = EventBus()
+    permission_events: list[dict] = []
+    events.subscribe(
+        lambda event: permission_events.append(event.payload)
+        if event.type is EventType.AGENT_CLI_PERMISSION_REQUIRED
+        else None
+    )
+    runtime = AgentRuntimeService(
+        cli_id="claude_code",
+        events=events,
+        memory=MemoryService(
+            store=MarkdownMemoryStore(tmp_path / "memory"),
+            event_bus=events,
+            recent_turn_limit=20,
+        ),
+        workspace_root=tmp_path / "workspace",
+        allow_shell=False,
+        command_timeout_seconds=10,
+        permission_mode="accept_edits",
+    )
+    _override_test_cli_process(runtime, [sys.executable, str(script), "--input-format", "stream-json"])
+
+    result = runtime.run(AgentExecutionRequest(goal="normal tool event"))
+
+    assert result.ok is True
+    assert permission_events == []
 
 def test_agent_runtime_injects_claude_connection_config(tmp_path: Path) -> None:
     script = tmp_path / "fake_claude_api.py"
@@ -1321,8 +1379,7 @@ def test_agent_runtime_injects_claude_connection_config(tmp_path: Path) -> None:
                 "assert os.environ['CLAUDE_CODE_EFFORT_LEVEL'] == 'high'",
                 "assert '--model' in sys.argv and sys.argv[sys.argv.index('--model') + 1] == 'agent-main'",
                 "assert '--effort' in sys.argv and sys.argv[sys.argv.index('--effort') + 1] == 'high'",
-                "settings = json.loads(sys.argv[sys.argv.index('--settings') + 1])",
-                "assert settings['env']['ANTHROPIC_BASE_URL'] == 'https://agent.example/anthropic'",
+                "assert '--settings' not in sys.argv",
                 "sys.stdin.readline()",
                 "print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'claude api injected'}), flush=True)",
             ]
@@ -1342,13 +1399,13 @@ def test_agent_runtime_injects_claude_connection_config(tmp_path: Path) -> None:
         recent_turn_limit=20,
     )
     agent_runtime = AgentRuntimeService(
-        engine="claude_code",
+        cli_id="claude_code",
         events=events,
         memory=memory,
         workspace_root=tmp_path / "workspace",
         allow_shell=False,
         command_timeout_seconds=10,
-        cli_config=AgentCliConfig(
+        cli_config=CliProviderConfig(
             base_url="https://agent.example/anthropic",
             api_key="agent-key",
             model="agent-main",
@@ -1372,7 +1429,8 @@ def test_agent_runtime_injects_claude_connection_config(tmp_path: Path) -> None:
     assert plan_payloads
     displayed_command = str(plan_payloads[0]["steps"][0]["arguments"]["command"])
     assert "agent-key" not in displayed_command
-    assert "[redacted]" in displayed_command
+    assert "--settings" not in displayed_command
+    assert "--model agent-main" in displayed_command
 
 def test_agent_runtime_injects_codex_connection_config(tmp_path: Path) -> None:
     script = tmp_path / "fake_codex_api.py"
@@ -1384,12 +1442,21 @@ def test_agent_runtime_injects_codex_connection_config(tmp_path: Path) -> None:
                 "import sys",
                 "assert os.environ['OPENAI_API_KEY'] == 'codex-key'",
                 "assert os.environ['OPENAI_BASE_URL'] == 'https://agent.example/v1'",
-                "assert '--model' in sys.argv and sys.argv[sys.argv.index('--model') + 1] == 'codex-main'",
                 "assert '-c' in sys.argv",
                 "assert 'model_provider=\"lumina_agent\"' in sys.argv",
                 "assert 'model_providers.lumina_agent.base_url=\"https://agent.example/v1\"' in sys.argv",
-                "sys.stdin.read()",
-                "print(json.dumps({'type': 'task_complete', 'summary': 'codex api injected'}), flush=True)",
+                "for line in sys.stdin:",
+                "    message = json.loads(line)",
+                "    method = message.get('method')",
+                "    if method == 'initialize':",
+                "        print(json.dumps({'id': message['id'], 'result': {}}), flush=True)",
+                "    elif method == 'thread/start':",
+                "        assert message['params']['model'] == 'codex-main'",
+                "        print(json.dumps({'id': message['id'], 'result': {'thread': {'id': 'thread-1'}}}), flush=True)",
+                "    elif method == 'turn/start':",
+                "        print(json.dumps({'id': message['id'], 'result': {'turn': {'id': 'turn-1'}}}), flush=True)",
+                "        print(json.dumps({'method': 'item/agentMessage/delta', 'params': {'delta': 'codex api injected'}}), flush=True)",
+                "        print(json.dumps({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}}), flush=True)",
             ]
         ),
         encoding="utf-8",
@@ -1401,13 +1468,13 @@ def test_agent_runtime_injects_codex_connection_config(tmp_path: Path) -> None:
         recent_turn_limit=20,
     )
     agent_runtime = AgentRuntimeService(
-        engine="codex_cli",
+        cli_id="codex_cli",
         events=events,
         memory=memory,
         workspace_root=tmp_path / "workspace",
         allow_shell=False,
         command_timeout_seconds=10,
-        cli_config=AgentCliConfig(
+        cli_config=CliProviderConfig(
             base_url="https://agent.example/v1",
             api_key="codex-key",
             model="codex-main",
@@ -1432,9 +1499,11 @@ def test_agent_runtime_answers_cli_permission_request(tmp_path: Path) -> None:
                 "import json",
                 "import sys",
                 "sys.stdin.readline()",
-                "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Write'}]}}), flush=True)",
+                "print(json.dumps({'type': 'control_request', 'request_id': 'request-1', 'request': {'subtype': 'can_use_tool', 'tool_name': 'Write', 'input': {'file_path': 'inside.txt', 'content': 'ok'}, 'permission_suggestions': []}}), flush=True)",
                 "answer = json.loads(sys.stdin.readline())",
-                "print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'permission answer=' + answer['message']['content']}), flush=True)",
+                "assert answer['type'] == 'control_response'",
+                "assert answer['response']['request_id'] == 'request-1'",
+                "print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'permission behavior=' + answer['response']['response']['behavior']}), flush=True)",
             ]
         ),
         encoding="utf-8",
@@ -1457,12 +1526,13 @@ def test_agent_runtime_answers_cli_permission_request(tmp_path: Path) -> None:
         recent_turn_limit=20,
     )
     agent_runtime = AgentRuntimeService(
-        engine="claude_code",
+        cli_id="claude_code",
         events=events,
         memory=memory,
         workspace_root=tmp_path / "workspace",
         allow_shell=False,
         command_timeout_seconds=10,
+        permission_mode="accept_edits",
     )
     _override_test_cli_process(
         agent_runtime,
@@ -1473,7 +1543,7 @@ def test_agent_runtime_answers_cli_permission_request(tmp_path: Path) -> None:
 
     assert result.ok is True
     assert result.results[0].error_type == ""
-    assert "permission answer=yes" in result.results[0].output
+    assert "permission behavior=allow" in result.results[0].output
     assert permission_events
     assert permission_events[0]["tool"] == "Write"
     assert "question_id" in permission_events[0]
@@ -1488,7 +1558,7 @@ def test_agent_runtime_times_out_unanswered_cli_permission_request(tmp_path: Pat
                 "import json",
                 "import sys",
                 "sys.stdin.readline()",
-                "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Write'}]}}), flush=True)",
+                "print(json.dumps({'type': 'control_request', 'request_id': 'request-timeout', 'request': {'subtype': 'can_use_tool', 'tool_name': 'Write', 'input': {'file_path': 'inside.txt'}}}), flush=True)",
                 "sys.stdin.readline()",
             ]
         ),
@@ -1503,12 +1573,13 @@ def test_agent_runtime_times_out_unanswered_cli_permission_request(tmp_path: Pat
         recent_turn_limit=20,
     )
     agent_runtime = AgentRuntimeService(
-        engine="claude_code",
+        cli_id="claude_code",
         events=events,
         memory=memory,
         workspace_root=tmp_path / "workspace",
         allow_shell=False,
         command_timeout_seconds=0.2,
+        permission_mode="accept_edits",
     )
     _override_test_cli_process(
         agent_runtime,
@@ -1545,7 +1616,7 @@ def test_agent_runtime_cancels_running_cli_backend(tmp_path: Path) -> None:
         recent_turn_limit=20,
     )
     agent_runtime = AgentRuntimeService(
-        engine="codex_cli",
+        cli_id="claude_code",
         events=events,
         memory=memory,
         workspace_root=tmp_path / "workspace",
@@ -1584,7 +1655,7 @@ def test_chat_mode_does_not_execute_agent_operation_messages(tmp_path: Path) -> 
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
         agent=AgentSection(mode="chat", workspace_root=workspace),
     )
@@ -1610,6 +1681,124 @@ def test_chat_mode_does_not_execute_agent_operation_messages(tmp_path: Path) -> 
     assert EventType.AGENT_TASK_STARTED not in seen
     assert EventType.MEMORY_TURN_RECORDED in seen
 
+def test_agent_result_is_rephrased_once_by_chat_model_and_only_that_reply_is_spoken(
+    tmp_path: Path,
+) -> None:
+    from lumina_lite.observability import current_observability_context
+    workspace = tmp_path / "workspace"
+    target = workspace / "我爱你.txt"
+    config = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        desktop=DesktopSection(),
+        companion=CompanionSection(user_name="Tester"),
+        memory=MemorySection(path=tmp_path / "memory"),
+        audio=AudioSection(),
+        providers=ProvidersSection(stt="none", tts="none"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
+        agent=AgentSection(mode="agent", workspace_root=workspace, permission_mode="accept_edits"),
+    )
+    events = EventBus()
+    finished_payloads: list[dict[str, object]] = []
+    tts_trace_contexts = []
+
+    def capture(event) -> None:
+        if event.type is EventType.ASSISTANT_MESSAGE_FINISHED:
+            finished_payloads.append(event.payload)
+        if event.type is EventType.TTS_STARTED:
+            tts_trace_contexts.append(current_observability_context())
+
+    events.subscribe(capture)
+    memory = MemoryService(
+        store=MarkdownMemoryStore(config.memory.path),
+        event_bus=events,
+        recent_turn_limit=20,
+    )
+    providers = ProviderRegistry(config)
+
+    class NaturalResultProvider:
+        provider_id = "natural_agent_result"
+        context_window_tokens = 16_384
+        max_output_tokens = 2_048
+
+        def __init__(self) -> None:
+            self.result_packs = []
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def generate_reply(self, context, pack) -> str:
+            del context
+            if "长期记忆整理器" in pack.system_prompt:
+                return '{"operations":[]}'
+            self.result_packs.append(pack)
+            return "[happy]放好啦，打开下面的路径就能看到。💕"
+
+        def stream_reply(self, context, pack):
+            yield self.generate_reply(context, pack)
+
+    result_provider = NaturalResultProvider()
+    providers.llm = result_provider
+    providers.tts = FakeTTSProvider()
+    runtime = CompanionRuntime(
+        config_service=ConfigService.in_memory(config),
+        event_bus=events,
+        memory=memory,
+        providers=providers,
+        avatar_director=AvatarDirector(events),
+    )
+
+    def run_agent(request, *, execution_token):
+        del request, execution_token
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("我爱你", encoding="utf-8")
+        return AgentTaskResult(
+            goal="创建我爱你.txt",
+            results=[ActionResult(tool="claude_code", ok=True, output="RAW CLI SYSTEM RESULT")],
+            artifacts=(
+                AgentArtifact(
+                    path=str(target),
+                    relative_path=target.name,
+                    change="created",
+                ),
+            ),
+        )
+
+    runtime._agent_runtime.run = run_agent  # type: ignore[method-assign]
+
+    try:
+        runtime.submit_user_text('/write 我爱你.txt 我爱你')
+        deadline = time.time() + 2
+        while not providers.tts.spoken and time.time() < deadline:
+            time.sleep(0.01)
+
+        assert len(finished_payloads) == 1
+        reply = str(finished_payloads[0]["content"])
+        assert reply.count("放好啦") == 1
+        assert "RAW CLI SYSTEM RESULT" not in reply
+        assert "lumina-folder://open?path=" in reply
+        assert str(target) in reply
+        assert finished_payloads[0]["artifacts"] == [
+            {
+                "path": str(target),
+                "relative_path": target.name,
+                "change": "created",
+            }
+        ]
+        assert len(result_provider.result_packs) == 1
+        assert result_provider.result_packs[0].request_purpose == "agent_result_response"
+        assert "RAW CLI SYSTEM RESULT" in result_provider.result_packs[0].user_message
+        assert providers.tts.spoken == ["放好啦，打开下面的路径就能看到。"]
+        assert len(tts_trace_contexts) == 1
+        assert tts_trace_contexts[0].trace_id.startswith("trace_")
+        assert tts_trace_contexts[0].turn_id.startswith("turn_")
+        assert tts_trace_contexts[0].task_id.startswith("task_")
+    finally:
+        runtime.shutdown()
+
+
 def test_agent_mode_executes_clear_workspace_operation(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     config = AppConfig(
@@ -1619,7 +1808,8 @@ def test_agent_mode_executes_clear_workspace_operation(tmp_path: Path) -> None:
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
         providers=ProvidersSection(stt="none", tts="none"),
-        agent=AgentSection(mode="agent", workspace_root=workspace),
+        ai=AiSection(chat_profile_id="builtin:echo"),
+        agent=AgentSection(mode="agent", workspace_root=workspace, permission_mode="accept_edits"),
     )
     events = EventBus()
     seen: list[EventType] = []
@@ -1652,7 +1842,9 @@ def test_agent_mode_executes_clear_workspace_operation(tmp_path: Path) -> None:
     assert (workspace / "notes" / "plan.txt").read_text(encoding="utf-8") == "hello agent"
     assert EventType.AGENT_TASK_STARTED in seen
     assert EventType.AGENT_STEP_FINISHED in seen
-    assert replies[-1].startswith("我已经处理好了：写入 notes/plan.txt。")
+    assert replies[-1].startswith("已经弄好了，写入 notes/plan.txt。")
+    assert "lumina-folder://open?path=" in replies[-1]
+    assert str(workspace / "notes" / "plan.txt") in replies[-1]
     assert assessments[-1]["intent"] == "agent_request"
     assert assessments[-1]["response_style"] == "practical"
 
@@ -1666,7 +1858,8 @@ def test_agent_mode_rejects_operation_outside_workspace(tmp_path: Path) -> None:
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
         providers=ProvidersSection(stt="none", tts="none"),
-        agent=AgentSection(mode="agent", workspace_root=workspace),
+        ai=AiSection(chat_profile_id="builtin:echo"),
+        agent=AgentSection(mode="agent", workspace_root=workspace, permission_mode="accept_edits"),
     )
     events = EventBus()
     replies: list[str] = []
@@ -1695,12 +1888,12 @@ def test_agent_mode_rejects_operation_outside_workspace(tmp_path: Path) -> None:
     runtime.submit_user_text("/write ../outside.txt no")
 
     assert not outside.exists()
-    assert replies[-1].startswith("我没能完成：写入 ../outside.txt。")
-    assert "失败（超出授权文件夹）" in replies[-1]
-    assert "escapes agent workspace" in replies[-1]
+    assert replies[-1].startswith("这次没能完成，卡在超出授权文件夹。")
+    assert "授权文件夹" in replies[-1]
+    assert "escapes agent workspace" not in replies[-1]
     assert step_payloads[-1]["error_type"] == "workspace_boundary"
 
-def test_agent_mode_keeps_plain_chat_out_of_agent_planner(tmp_path: Path) -> None:
+def test_agent_mode_keeps_plain_chat_out_of_execution_cli(tmp_path: Path) -> None:
     from lumina_lite.desktop.i18n import translator
     from lumina_lite.desktop.presentation import agent_boundary_text
 
@@ -1740,7 +1933,7 @@ def test_agent_mode_keeps_plain_chat_out_of_agent_planner(tmp_path: Path) -> Non
         content="用户希望夜希像长期伙伴一样参与项目。",
     )
     providers = ProviderRegistry(config)
-    providers.llm = AgentPlannerLLMProvider('{"mode":"agent","goal":"不该执行","actions":[]}')
+    providers.llm = BoundaryChatLLMProvider('{"mode":"agent","goal":"不该执行","actions":[]}')
     runtime = CompanionRuntime(
         config_service=ConfigService.in_memory(config),
         event_bus=events,
@@ -1761,9 +1954,9 @@ def test_agent_mode_keeps_plain_chat_out_of_agent_planner(tmp_path: Path) -> Non
     assert agent_decisions[-1]["mode"] == "chat"
     assert agent_decisions[-1]["parse_ok"] is True
     assert agent_decisions[-1]["action_count"] == 0
-    assert agent_decisions[-1]["reason"] == "ordinary_chat_skipped_agent_planner"
+    assert agent_decisions[-1]["reason"] == "ordinary_chat_not_sent_to_execution_cli"
     assert agent_decisions[-1]["intent"] == "chat"
-    assert "普通聊天处理" in agent_boundary_text(agent_decisions[-1], translator("zh-CN"))
+    assert "按聊天处理" in agent_boundary_text(agent_decisions[-1], translator("zh-CN"))
     assert EventType.AGENT_TASK_STARTED not in seen
     assert providers.llm.planner_prompt_seen is False
     assert "长期伙伴" in providers.llm.last_relationship_context
@@ -1772,137 +1965,23 @@ def test_agent_mode_keeps_plain_chat_out_of_agent_planner(tmp_path: Path) -> Non
     assert "功能服务于长期陪伴，不把用户当成工单" in providers.llm.last_companion_state
     assert "默认作为普通陪伴聊天回应" in providers.llm.last_capability_boundary
 
-def test_agent_mode_uses_llm_planner_for_workspace_actions(tmp_path: Path) -> None:
+def test_agent_mode_routes_natural_tasks_to_execution_cli_without_chat_planning(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
-        desktop=DesktopSection(),
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
-        audio=AudioSection(),
         providers=ProvidersSection(stt="none", tts="none"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         agent=AgentSection(mode="agent", workspace_root=workspace),
     )
     events = EventBus()
-    seen: list[EventType] = []
-    finished_payloads: list[dict[str, object]] = []
-    agent_decisions: list[dict[str, object]] = []
-    plan_payloads: list[dict[str, object]] = []
-    started_steps: list[dict[str, object]] = []
-    finished_steps: list[dict[str, object]] = []
-
-    def capture(event) -> None:
-        seen.append(event.type)
-        if event.type is EventType.ASSISTANT_MESSAGE_FINISHED:
-            finished_payloads.append(event.payload)
-        if event.type is EventType.AGENT_DECISION_MADE:
-            agent_decisions.append(event.payload)
-        if event.type is EventType.AGENT_TASK_PLAN_CREATED:
-            plan_payloads.append(event.payload)
-        if event.type is EventType.AGENT_STEP_STARTED:
-            started_steps.append(event.payload)
-        if event.type is EventType.AGENT_STEP_FINISHED:
-            finished_steps.append(event.payload)
-
-    events.subscribe(capture)
-    memory = MemoryService(
-        store=MarkdownMemoryStore(config.memory.path),
-        event_bus=events,
-        recent_turn_limit=20,
+    decisions: list[dict[str, object]] = []
+    events.subscribe(
+        lambda event: decisions.append(event.payload)
+        if event.type is EventType.AGENT_DECISION_MADE
+        else None
     )
-    providers = ProviderRegistry(config)
-    providers.llm = AgentPlannerLLMProvider(
-        """
-        {"mode":"agent","goal":"创建计划文件","actions":[{"tool":"write_text","arguments":{"path":"plans/today.txt","content":"先整理需求。"}}]}
-        """
-    )
-    runtime = CompanionRuntime(
-        config_service=ConfigService.in_memory(config),
-        event_bus=events,
-        memory=memory,
-        providers=providers,
-        avatar_director=AvatarDirector(events),
-    )
-
-    runtime.submit_user_text("帮我在工作区里建一个今天计划文件")
-
-    assert (workspace / "plans" / "today.txt").read_text(encoding="utf-8") == "先整理需求。"
-    assert EventType.AGENT_TASK_STARTED in seen
-    assert plan_payloads[-1]["goal"] == "创建计划文件"
-    assert plan_payloads[-1]["steps"][0]["tool"] == "write_text"
-    assert plan_payloads[-1]["steps"][0]["risk"] == "medium"
-    assert plan_payloads[-1]["steps"][0]["summary"] == "写入 plans/today.txt（6 字）"
-    assert plan_payloads[-1]["steps"][0]["arguments"] == {
-        "content": {"chars": 6},
-        "path": "plans/today.txt",
-    }
-    assert started_steps[-1]["summary"] == "写入 plans/today.txt（6 字）"
-    assert finished_steps[-1]["summary"] == "写入 plans/today.txt（6 字）"
-    assert "先整理需求" not in str(plan_payloads[-1])
-    assert "先整理需求" not in str(started_steps[-1])
-    assert "先整理需求" not in str(finished_steps[-1])
-    assert providers.llm.planner_prompt_seen is True
-    assert agent_decisions[-1]["source"] == "agent_planner"
-    assert agent_decisions[-1]["mode"] == "agent"
-    assert agent_decisions[-1]["parse_ok"] is True
-    assert agent_decisions[-1]["goal"] == "创建计划文件"
-    assert agent_decisions[-1]["action_count"] == 1
-    assert agent_decisions[-1]["tools"] == ["write_text"]
-    assert "- 意图: agent_request" in providers.llm.last_companion_state
-    assert "授权边界" in providers.llm.last_companion_state
-    assert "默认作为普通陪伴聊天回应" in providers.llm.last_capability_boundary
-    assert finished_payloads[-1]["task_state"] == "agent_completed"
-    assert finished_payloads[-1]["avatar_motion"] == "thinking"
-    assert finished_payloads[-1]["tts_style"] == "clear"
-
-def test_agent_mode_third_party_cli_planner_can_omit_actions(tmp_path: Path) -> None:
-    workspace = tmp_path / "workspace"
-    script = tmp_path / "fake_codex_runtime.py"
-    script.write_text(
-        "\n".join(
-            [
-                "import json",
-                "import sys",
-                "prompt = sys.stdin.read()",
-                "assert 'Goal: codex runtime task' in prompt",
-                "assert 'User message:' in prompt",
-                "assert '帮我整理工作区里的 README' in prompt",
-                "print(json.dumps({'type': 'task_complete', 'summary': 'codex runtime finished'}), flush=True)",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    config = AppConfig(
-        app=AppSection(data_dir=tmp_path),
-        desktop=DesktopSection(),
-        companion=CompanionSection(user_name="Tester"),
-        memory=MemorySection(path=tmp_path / "memory"),
-        audio=AudioSection(),
-        providers=ProvidersSection(stt="none", tts="none"),
-        agent=AgentSection(
-            mode="agent",
-            engine="codex_cli",
-            workspace_root=workspace,
-        ),
-    )
-    events = EventBus()
-    seen: list[EventType] = []
-    finished_payloads: list[dict[str, object]] = []
-    agent_decisions: list[dict[str, object]] = []
-    plan_payloads: list[dict[str, object]] = []
-
-    def capture(event) -> None:
-        seen.append(event.type)
-        if event.type is EventType.ASSISTANT_MESSAGE_FINISHED:
-            finished_payloads.append(event.payload)
-        if event.type is EventType.AGENT_DECISION_MADE:
-            agent_decisions.append(event.payload)
-        if event.type is EventType.AGENT_TASK_PLAN_CREATED:
-            plan_payloads.append(event.payload)
-
-    events.subscribe(capture)
-    providers = ProviderRegistry(config)
-    providers.llm = AgentPlannerLLMProvider('{"mode":"agent","goal":"codex runtime task"}')
     runtime = CompanionRuntime(
         config_service=ConfigService.in_memory(config),
         event_bus=events,
@@ -1911,114 +1990,16 @@ def test_agent_mode_third_party_cli_planner_can_omit_actions(tmp_path: Path) -> 
             event_bus=events,
             recent_turn_limit=20,
         ),
-        providers=providers,
-        avatar_director=AvatarDirector(events),
-    )
-    _override_test_cli_process(runtime._agent_runtime, [sys.executable, str(script)])
-
-    runtime.submit_user_text("帮我整理工作区里的 README")
-
-    assert EventType.AGENT_TASK_STARTED in seen
-    assert agent_decisions[-1]["mode"] == "agent"
-    assert agent_decisions[-1]["parse_ok"] is True
-    assert agent_decisions[-1]["goal"] == "codex runtime task"
-    assert agent_decisions[-1]["action_count"] == 0
-    assert plan_payloads[-1]["steps"][0]["tool"] == "codex_cli"
-    assert "codex runtime finished" in finished_payloads[-1]["content"]
-    assert finished_payloads[-1]["task_state"] == "agent_completed"
-
-def test_agent_mode_local_tools_still_require_planner_actions(tmp_path: Path) -> None:
-    workspace = tmp_path / "workspace"
-    config = AppConfig(
-        app=AppSection(data_dir=tmp_path),
-        desktop=DesktopSection(),
-        companion=CompanionSection(user_name="Tester"),
-        memory=MemorySection(path=tmp_path / "memory"),
-        audio=AudioSection(),
-        providers=ProvidersSection(stt="none", tts="none"),
-        agent=AgentSection(mode="agent", engine="local_tools", workspace_root=workspace),
-    )
-    events = EventBus()
-    seen: list[EventType] = []
-    agent_decisions: list[dict[str, object]] = []
-
-    def capture(event) -> None:
-        seen.append(event.type)
-        if event.type is EventType.AGENT_DECISION_MADE:
-            agent_decisions.append(event.payload)
-
-    events.subscribe(capture)
-    providers = ProviderRegistry(config)
-    providers.llm = AgentPlannerLLMProvider('{"mode":"agent","goal":"missing actions"}')
-    runtime = CompanionRuntime(
-        config_service=ConfigService.in_memory(config),
-        event_bus=events,
-        memory=MemoryService(
-            store=MarkdownMemoryStore(config.memory.path),
-            event_bus=events,
-            recent_turn_limit=20,
-        ),
-        providers=providers,
+        providers=ProviderRegistry(config),
         avatar_director=AvatarDirector(events),
     )
 
-    runtime.submit_user_text("帮我在工作区里建一个文件")
+    runtime.submit_user_text("帮我整理工作区里的项目")
 
-    assert EventType.AGENT_TASK_STARTED not in seen
-    assert agent_decisions[-1]["mode"] == "fallback_chat"
-    assert agent_decisions[-1]["parse_ok"] is False
-    assert agent_decisions[-1]["failure_type"] == "planner_parse_failed"
+    assert decisions[-1]["source"] == "execution_cli"
+    assert decisions[-1]["goal"] == "帮我整理工作区里的项目"
+    assert decisions[-1]["action_count"] == 0
 
-def test_agent_mode_emits_fallback_decision_when_planner_output_is_invalid(tmp_path: Path) -> None:
-    workspace = tmp_path / "workspace"
-    config = AppConfig(
-        app=AppSection(data_dir=tmp_path),
-        desktop=DesktopSection(),
-        companion=CompanionSection(user_name="Tester"),
-        memory=MemorySection(path=tmp_path / "memory"),
-        audio=AudioSection(),
-        providers=ProvidersSection(stt="none", tts="none"),
-        agent=AgentSection(mode="agent", workspace_root=workspace),
-    )
-    events = EventBus()
-    seen: list[EventType] = []
-    replies: list[str] = []
-    agent_decisions: list[dict[str, object]] = []
-
-    def capture(event) -> None:
-        seen.append(event.type)
-        if event.type is EventType.ASSISTANT_MESSAGE_FINISHED:
-            replies.append(event.payload["content"])
-        if event.type is EventType.AGENT_DECISION_MADE:
-            agent_decisions.append(event.payload)
-
-    events.subscribe(capture)
-    memory = MemoryService(
-        store=MarkdownMemoryStore(config.memory.path),
-        event_bus=events,
-        recent_turn_limit=20,
-    )
-    providers = ProviderRegistry(config)
-    providers.llm = AgentPlannerLLMProvider("这不是 JSON")
-    runtime = CompanionRuntime(
-        config_service=ConfigService.in_memory(config),
-        event_bus=events,
-        memory=memory,
-        providers=providers,
-        avatar_director=AvatarDirector(events),
-    )
-
-    runtime.submit_user_text("帮我在工作区里新建 notes.txt")
-
-    assert EventType.AGENT_TASK_STARTED not in seen
-    assert replies == ["normal chat should not run"]
-    assert agent_decisions[-1]["source"] == "agent_planner"
-    assert agent_decisions[-1]["mode"] == "fallback_chat"
-    assert agent_decisions[-1]["parse_ok"] is False
-    assert agent_decisions[-1]["failure_type"] == "planner_parse_failed"
-    assert agent_decisions[-1]["action_count"] == 0
-    assert agent_decisions[-1]["tools"] == []
-    assert agent_decisions[-1]["raw_preview"] == "这不是 JSON"
 
 def test_runtime_updates_agent_settings_without_restart(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
@@ -2049,41 +2030,33 @@ def test_runtime_updates_agent_settings_without_restart(tmp_path: Path) -> None:
 
     runtime.update_agent_settings(
         mode="agent",
-        engine="local_tools",
+        cli_id="lumina_agent",
+        auth_mode="api",
         workspace_root=workspace,
-        cli_executable="",
     )
-    runtime.submit_user_text("/write live.txt now")
 
     assert runtime.config.agent.mode == "agent"
-    assert runtime.config.agent.engine == "local_tools"
+    assert runtime.config.agent.cli_id == "lumina_agent"
     assert runtime.config.agent.workspace_root == workspace
-    assert runtime.config.agent.cli_executable == ""
-    assert runtime.available_agent_tools() == [
-        "delete_path",
-        "list_dir",
-        "move_path",
-        "read_text",
-        "write_text",
-    ]
-    assert (workspace / "live.txt").read_text(encoding="utf-8") == "now"
-    assert EventType.AGENT_TASK_STARTED in seen
+    assert runtime.available_agent_tools() == ["lumina_agent"]
 
-def test_action_executor_rejects_paths_outside_workspace(tmp_path: Path) -> None:
+def test_action_executor_allows_outside_reads_but_rejects_outside_mutations(tmp_path: Path) -> None:
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+    outside.write_text("reference", encoding="utf-8")
+    relative_outside = f"../{outside.name}"
     executor = ActionExecutor(workspace_root=tmp_path)
 
-    result = executor.execute(AgentAction("read_text", {"path": "../outside.txt"}))
+    result = executor.execute(AgentAction("read_text", {"path": relative_outside}))
     write_result = executor.execute(
-        AgentAction("write_text", {"path": "../outside.txt", "content": "no"})
+        AgentAction("write_text", {"path": relative_outside, "content": "no"})
     )
-    delete_result = executor.execute(AgentAction("delete_path", {"path": "../outside.txt"}))
+    delete_result = executor.execute(AgentAction("delete_path", {"path": relative_outside}))
     move_result = executor.execute(
-        AgentAction("move_path", {"source": "inside.txt", "target": "../outside.txt"})
+        AgentAction("move_path", {"source": "inside.txt", "target": relative_outside})
     )
 
-    assert result.ok is False
-    assert result.error_type == "workspace_boundary"
-    assert "escapes agent workspace" in result.error
+    assert result.ok is True
+    assert result.output == "reference"
     assert write_result.ok is False
     assert write_result.error_type == "workspace_boundary"
     assert "escapes agent workspace" in write_result.error
@@ -2093,7 +2066,7 @@ def test_action_executor_rejects_paths_outside_workspace(tmp_path: Path) -> None
     assert move_result.ok is False
     assert move_result.error_type == "workspace_boundary"
     assert "escapes agent workspace" in move_result.error
-    assert not (tmp_path.parent / "outside.txt").exists()
+    assert outside.read_text(encoding="utf-8") == "reference"
 
 def test_action_executor_writes_text_inside_workspace(tmp_path: Path) -> None:
     executor = ActionExecutor(workspace_root=tmp_path)
@@ -2375,39 +2348,15 @@ def test_runtime_never_exposes_shell_agent_tool_to_user_tasks(tmp_path: Path) ->
         avatar_director=AvatarDirector(events),
     )
 
-    assert runtime.available_agent_tools() == [
-        "delete_path",
-        "list_dir",
-        "move_path",
-        "read_text",
-        "write_text",
-    ]
+    assert runtime.available_agent_tools() == ["lumina_agent"]
 
-    result = runtime.run_agent_task(
-        goal="should not run shell",
-        actions=[AgentAction("run_command", {"command": ["python", "-c", "print('no')"]})],
-    )
+    assert runtime.config.agent.permission_mode == "plan"
 
-    assert result.ok is False
-    assert "Unknown agent tool" in result.results[0].error
-
-def test_memory_records_agent_task_results_as_markdown_episodes(tmp_path: Path) -> None:
-    events = EventBus()
+def test_new_memory_service_starts_without_agent_generated_items(tmp_path: Path) -> None:
     memory = MemoryService(
         store=MarkdownMemoryStore(tmp_path / "memory"),
-        event_bus=events,
+        event_bus=EventBus(),
         recent_turn_limit=20,
     )
 
-    memory_id = memory.record_task_result(goal="检查项目", result="Status: ok\n1. compile: ok")
-    episode_files = list((tmp_path / "memory" / "items" / "task").glob("*.md"))
-
-    assert memory_id.startswith("mem_")
-    assert episode_files
-    content = "\n".join(path.read_text(encoding="utf-8") for path in episode_files)
-    assert '"category":"task"' in content
-    assert '"source":"agent_task"' in content
-    assert '"episode_type":"task_result"' in content
-    assert memory.list_memory_items()[0]["episode_type"] == "task_result"
-    assert "检查项目" in content
-    assert "Status: ok" in memory.build_context("检查项目")
+    assert memory.list_memory_items() == []

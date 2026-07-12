@@ -5,7 +5,7 @@ import os
 import re
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +19,9 @@ from lumina_lite.memory.indexer import (
 MEMORY_HEADER_PREFIX = "<!-- lumina-memory: "
 MEMORY_HEADER_SUFFIX = " -->"
 MEMORY_ENTRY_SEPARATOR = "\n\n---\n\n"
-MEMORY_CATEGORIES = {"profile", "relationship", "preference", "instruction", "episode", "task"}
+MEMORY_CATEGORIES = {"profile", "relationship", "preference", "instruction", "episode"}
 MEMORY_STATUSES = {"active", "pending", "archived"}
-EPISODE_TYPES = {"task_result", "common_experience", "phase_milestone"}
+EPISODE_TYPES = {"common_experience"}
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,8 @@ class MarkdownMemoryStore:
         self.items_dir = self.root / "items"
         self.history_dir = self.root / "history"
         self.index_dir = self.root / "index"
+        self.audit_dir = self.root / "audit"
+        self.audit_path = self.audit_dir / "memory_operations.jsonl"
         self._lock = threading.RLock()
         self._index = MarkdownMemoryIndex(self.root)
         self._snapshot: MarkdownMemorySnapshot | None = None
@@ -49,6 +51,30 @@ class MarkdownMemoryStore:
             self.items_dir.mkdir(parents=True, exist_ok=True)
             self.history_dir.mkdir(parents=True, exist_ok=True)
             self.index_dir.mkdir(parents=True, exist_ok=True)
+            self.audit_dir.mkdir(parents=True, exist_ok=True)
+
+    def append_memory_audit(self, record: dict[str, object]) -> None:
+        with self._lock:
+            self.audit_dir.mkdir(parents=True, exist_ok=True)
+            with self.audit_path.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+
+    def list_memory_audit(self) -> list[dict[str, object]]:
+        try:
+            lines = self.audit_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        records: list[dict[str, object]] = []
+        for line in lines:
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                records.append(value)
+        return records
 
     def read_snapshot(self) -> MarkdownMemorySnapshot:
         """Return one reusable item view, refreshing only when Markdown sources changed."""
@@ -93,19 +119,11 @@ class MarkdownMemoryStore:
             items = tuple(item for item in items if item.status == "active")
         return [_public_memory_item(item) for item in items]
 
-    def read_recent_turns(self, limit: int, *, since: datetime | None = None) -> str:
-        turns = self.list_history_turns(limit, since=since)
-        return "\n\n".join(
-            f"## {item.get('time', '')}\n\n### User\n\n{item.get('user_message', '')}\n\n"
-            f"### Assistant\n\n{item.get('assistant_message', '')}"
-            for item in turns
-        )
-
     def list_history_turns(
         self,
         limit: int,
         *,
-        since: datetime | None = None,
+        before: str | None = None,
     ) -> list[dict[str, Any]]:
         if limit <= 0:
             return []
@@ -115,17 +133,70 @@ class MarkdownMemoryStore:
                 if len(turns) >= limit:
                     break
                 day_turns: list[dict[str, Any]] = []
-                for line in path.read_text(encoding="utf-8").splitlines():
-                    if not line.strip():
-                        continue
-                    try:
-                        item = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(item, dict) and (since is None or _is_after(item.get("time"), since)):
+                for item in _read_history_file(path):
+                    if before is None or _is_before(item.get("time"), before):
                         day_turns.append(item)
                 turns.extend(reversed(day_turns[-(limit - len(turns)) :]))
         return list(reversed(turns[:limit]))
+
+    def list_history_dates(self) -> list[str]:
+        dates: set[str] = set()
+        with self._lock:
+            for path in self.history_dir.glob("*.jsonl"):
+                for item in _read_history_file(path):
+                    local_day = _local_history_day(item.get("time"))
+                    if local_day:
+                        dates.add(local_day)
+        return sorted(dates, reverse=True)
+
+    def list_history_turns_for_date(self, day: str) -> list[dict[str, Any]]:
+        try:
+            target = date.fromisoformat(day).isoformat()
+        except ValueError:
+            return []
+        turns: list[dict[str, Any]] = []
+        with self._lock:
+            for path in self.history_dir.glob("*.jsonl"):
+                turns.extend(
+                    item
+                    for item in _read_history_file(path)
+                    if _local_history_day(item.get("time")) == target
+                )
+        return sorted(turns, key=lambda item: str(item.get("time") or ""))
+
+    def list_history_turns_after(
+        self,
+        turn_id: str,
+        *,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            turns = [
+                item
+                for path in sorted(self.history_dir.glob("*.jsonl"))
+                for item in _read_history_file(path)
+            ]
+        cursor = turn_id.strip()
+        start = 0
+        if cursor:
+            for index, item in enumerate(turns):
+                if str(item.get("id") or "") == cursor:
+                    start = index + 1
+                    break
+        pending = turns[start:]
+        return pending if limit is None else pending[: max(0, limit)]
+
+    def clear_history(self) -> int:
+        """Atomically empty conversation logs while preserving long-term memory files."""
+        cleared_turns = 0
+        with self._lock:
+            self.history_dir.mkdir(parents=True, exist_ok=True)
+            for path in self.history_dir.glob("*.jsonl"):
+                cleared_turns += sum(1 for _item in _read_history_file(path))
+                temporary = path.with_suffix(path.suffix + ".clear.tmp")
+                temporary.write_text("", encoding="utf-8", newline="\n")
+                os.replace(temporary, path)
+        return cleared_turns
 
     def search_episodes(
         self,
@@ -141,7 +212,7 @@ class MarkdownMemoryStore:
         for item in (snapshot or self.read_snapshot()).items:
             if item.status != "active":
                 continue
-            if item.category not in {"episode", "task"}:
+            if item.category != "episode":
                 continue
             searchable = item.content.casefold()
             score = sum(1 for term in terms if term in searchable)
@@ -149,6 +220,26 @@ class MarkdownMemoryStore:
                 matches.append((score, item.created_at, item.content))
         matches.sort(key=lambda match: (match[0], match[1]), reverse=True)
         return MEMORY_ENTRY_SEPARATOR.join(content for _, _, content in matches[:limit])
+
+    def search_history_turns(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        terms = _search_terms(query)
+        if not terms or limit <= 0:
+            return []
+        matches: list[tuple[int, str, dict[str, Any]]] = []
+        with self._lock:
+            for path in sorted(self.history_dir.glob("*.jsonl"), reverse=True):
+                for item in _read_history_file(path):
+                    searchable = (
+                        str(item.get("user_message") or "")
+                        + "\n"
+                        + str(item.get("assistant_message") or "")
+                    ).casefold()
+                    score = sum(1 for term in terms if term in searchable)
+                    if score:
+                        matches.append((score, str(item.get("time") or ""), item))
+        matches.sort(key=lambda match: (match[0], match[1]), reverse=True)
+        selected = [item for _, _, item in matches[:limit]]
+        return sorted(selected, key=lambda item: str(item.get("time") or ""))
 
     def read_recent_episodes(
         self,
@@ -161,7 +252,7 @@ class MarkdownMemoryStore:
         episodes = [
             item.content
             for item in (snapshot or self.read_snapshot()).items
-            if item.status == "active" and item.category in {"episode", "task"}
+            if item.status == "active" and item.category == "episode"
         ]
         return MEMORY_ENTRY_SEPARATOR.join(episodes[-limit:])
 
@@ -174,7 +265,7 @@ class MarkdownMemoryStore:
         created_at: datetime,
     ) -> str:
         day = created_at.strftime("%Y-%m-%d")
-        turn_id = f"turn_{created_at.strftime('%Y%m%d_%H%M%S_%f')}"
+        turn_id = context.turn_id.strip() or f"turn_{created_at.strftime('%Y%m%d_%H%M%S_%f')}"
         path = self.history_dir / f"{day}.jsonl"
         entry = {
             "id": turn_id,
@@ -182,6 +273,8 @@ class MarkdownMemoryStore:
             "user_id": context.user_id,
             "character_id": context.character_id,
             "session_id": context.session_id,
+            "trace_id": context.trace_id,
+            "parent_trace_id": context.parent_trace_id,
             "user_message": user_message,
             "assistant_message": assistant_message,
         }
@@ -483,19 +576,46 @@ def _safe_episode_type(value: str) -> str:
 
 
 def _infer_episode_type(*, category: str, source: str, content: str) -> str:
-    if source == "task_phase_summary" or "阶段任务摘要：" in content:
-        return "phase_milestone"
-    if category == "task" or source == "agent_task":
-        return "task_result"
+    del source, content
     if category == "episode":
         return "common_experience"
     return ""
 
 
-def _is_after(value: object, cutoff: datetime) -> bool:
-    if not isinstance(value, str) or not value:
+def _is_before(value: object, cutoff: str) -> bool:
+    if not isinstance(value, str) or not value or not cutoff:
         return False
     try:
-        return datetime.fromisoformat(value) > cutoff
+        return datetime.fromisoformat(value) < datetime.fromisoformat(cutoff)
     except ValueError:
         return False
+
+
+def _local_history_day(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return ""
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return ""
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.astimezone()
+    return timestamp.date().isoformat()
+
+
+def _read_history_file(path: Path) -> list[dict[str, Any]]:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    items: list[dict[str, Any]] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            items.append(item)
+    return items

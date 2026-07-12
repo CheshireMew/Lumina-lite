@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -24,6 +25,9 @@ except ModuleNotFoundError:  # pragma: no cover - optional runtime dependency.
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
+
+
+logger = logging.getLogger("lumina_lite.stt.sensevoice")
 
 
 class _SenseVoiceResult(Protocol):
@@ -148,6 +152,7 @@ class SenseVoiceSTTProvider:
             self.active_provider = provider
         except Exception:
             if provider == "cuda":
+                logger.exception("SENSEVOICE CUDA INITIALIZATION FAILED; falling back to CPU")
                 self.recognizer = self._create_recognizer(model_path, tokens_path, "cpu")
                 self.active_provider = "cpu"
             else:

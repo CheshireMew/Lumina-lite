@@ -110,7 +110,7 @@ AvatarWindow
 
 ControlWindow
   完整聊天控制台。
-  类似现在的主界面。
+  宽屏时人物在左、连续聊天时间线在右；窄屏时上下排列。
   负责聊天记录、输入、语音按钮、功能按钮、设置、记忆查看。
 ```
 
@@ -624,7 +624,11 @@ lumina_lite/desktop/control_window.py
 
 职责：
 
-- 显示聊天记录。
+- 显示一条连续聊天时间线，不提供多会话入口。
+- 聊天滚动到顶部或在顶部继续向上滚轮时自动加载更早回合，并保留顶部“更早”按钮作为键盘和无滚轮场景的备用入口。
+- 顶部“历史”入口按本地日记日期跳转。
+- 回看旧日记录时允许一键回到现在。
+- 宽屏把聊天记录放在人物右侧，窄屏自动切为上下布局。
 - 提供输入框。
 - 提供语音按钮。
 - 提供设置入口。
@@ -653,7 +657,7 @@ lumina_lite/companion/runtime.py
 - 创建 `CompanionContext`。
 - 调用 `TurnService`。
 - 发布 RuntimeEvent。
-- 协调中断、重试、会话重置。
+- 协调中断和重试。
 
 不负责：
 
@@ -768,7 +772,22 @@ lumina_lite/companion/turn_service.py
 
 这是唯一允许调用 LLM chat/completion 的业务模块。
 
-### 6.10 MemoryService
+### 6.10 ContextAssembler
+
+文件：
+
+```text
+lumina_lite/companion/context_assembler.py
+```
+
+职责：
+
+- 根据当前连接的模型上下文上限和回复预留计算输入 token 预算。
+- 保留角色设定、能力边界、当前用户消息和最近原始回合。
+- 将更早或与当前消息相关的原始回合压缩成带 turn id 与时间的可追溯接续记录。
+- 只生成发给模型的临时投影，不修改原始对话历史和 Markdown 长期记忆。
+
+### 6.11 MemoryService
 
 文件：
 
@@ -780,8 +799,9 @@ lumina_lite/memory/memory_service.py
 
 - 对外提供唯一记忆读写 API。
 - 调用 MarkdownMemoryStore。
-- 构建 prompt 所需记忆上下文。
+- 提供 prompt 所需的长期记忆分区。
 - 记录原始对话流水。
+- 提供连续时间线分页、按本地日期读取和相关旧回合检索。
 - 记录重要任务结果。
 - 管理长期记忆提炼。
 - 管理索引刷新。
@@ -792,7 +812,7 @@ lumina_lite/memory/memory_service.py
 - 直接操作 UI。
 - 持有 provider 状态。
 
-### 6.11 MarkdownMemoryStore
+### 6.12 MarkdownMemoryStore
 
 文件：
 
@@ -813,7 +833,7 @@ lumina_lite/memory/markdown_store.py
 - 生成总结。
 - 做 embedding 或向量检索。
 
-### 6.12 ProviderRegistry
+### 6.13 ProviderRegistry
 
 文件：
 
@@ -1127,7 +1147,8 @@ system_prompt = """你是当前启用的角色，一个本地优先、长期陪�
 
 [agent]
 mode = "chat"
-engine = "local_tools"
+cli_id = "lumina_agent"
+auth_mode = "api"
 permission_mode = "plan"
 workspace_root = "agent-workspace"
 command_timeout_seconds = 120
@@ -1135,7 +1156,6 @@ command_timeout_seconds = 120
 [memory]
 path = "memory"
 recent_turn_limit = 20
-overflow_strategy = "slide"
 
 [audio]
 device_name = ""
@@ -1147,8 +1167,8 @@ speech_end_threshold = 0.15
 min_speech_frames = 15
 
 [ai]
-chat_connection_id = "builtin:pollinations"
-agent_connection_id = ""
+chat_profile_id = "builtin:pollinations"
+execution_profile_id = ""
 
 [providers]
 tts = "edge"
@@ -1183,11 +1203,11 @@ stt_model_dir = "models/sense-voice"
 - 修改设置必须通过 ConfigService。
 - 配置写入位置固定。
 - 默认 `agent.mode` 是 `chat`，不会自动执行本地操作。
-- `agent.mode = "agent"` 时，`CompanionRuntime` 必须先让 LLM 输出结构化决策：直接回复走同一轮对话，操作任务进入 `AgentTaskService`。
+- `agent.mode = "agent"` 时，普通聊天仍走聊天模型；明确操作任务直接进入所选执行 CLI，聊天模型不参与任务规划。
 - `agent.workspace_root` 是 Agent 授权文件夹；Agent 模式下所有修改都必须限制在这里。
-- 面向用户的 `local_tools` runtime 只注册授权文件夹内的文件工具，不注册 `run_command`；项目迭代检查固定使用另一套内部 runtime 执行预定义命令，二者不能由配置互相切换。
+- 内置能力通过 `lumina_agent` CLI 子进程执行；普通任务和项目检查共享同一 CLI 边界，不保留第二套内部 runtime。
 - `agent.permission_mode` 只允许 `plan` 和 `accept_edits`，不保留第三种模式或绕过审批/沙箱的分支。
-- 设置页保存 Agent 模式、引擎、权限和授权文件夹后，必须立即更新当前 `CompanionRuntime` 的 Agent 工具边界。
+- 设置页保存 Agent 模式、CLI、模型来源、权限和授权文件夹后，必须立即更新当前 `CompanionRuntime` 的执行边界。
 - Pollinations 默认走免 key 匿名接口；配置 key 后才切到带 Authorization 的兼容接口。
 
 失败处理：

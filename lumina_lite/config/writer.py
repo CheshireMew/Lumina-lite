@@ -29,6 +29,7 @@ def config_to_toml(config: AppConfig) -> str:
 name = {_toml_string(config.app.name)}
 language = {_toml_string(config.app.language)}
 data_dir = {_toml_string(str(config.app.data_dir))}
+setup_completed = {_toml_bool(config.app.setup_completed)}
 
 [desktop]
 start_avatar_window = {_toml_bool(config.desktop.start_avatar_window)}
@@ -38,32 +39,31 @@ background_image = {_toml_string(config.desktop.background_image)}
 
 [companion]
 character_id = {_toml_string(config.companion.character_id)}
+display_name = {_toml_string(config.companion.display_name)}
 user_id = {_toml_string(config.companion.user_id)}
 user_name = {_toml_string(config.companion.user_name)}
 system_prompt = {_toml_multiline_string(config.companion.system_prompt)}
 
 [agent]
 mode = {_toml_string(config.agent.mode)}
-engine = {_toml_string(config.agent.engine)}
+cli_id = {_toml_string(config.agent.cli_id)}
+auth_mode = {_toml_string(config.agent.auth_mode)}
 workspace_root = {_toml_string(workspace_root)}
 command_timeout_seconds = {config.agent.command_timeout_seconds}
 permission_mode = {_toml_string(config.agent.permission_mode)}
-cli_executable = {_toml_string(config.agent.cli_executable)}
 
 [ai]
-chat_connection_id = {_toml_string(config.ai.chat_connection_id)}
-agent_connection_id = {_toml_string(config.ai.agent_connection_id)}
+chat_profile_id = {_toml_string(config.ai.chat_profile_id)}
+execution_profile_id = {_toml_string(config.ai.execution_profile_id)}
 
 {_ai_profiles_toml(config)}
 
 [memory]
 path = {_toml_string(memory_path)}
 recent_turn_limit = {config.memory.recent_turn_limit}
-overflow_strategy = {_toml_string(config.memory.overflow_strategy)}
 
 [audio]
-device_name = {_toml_string(config.audio.device_name)}
-sample_rate = {config.audio.sample_rate}
+input_device_id = {_toml_string(config.audio.input_device_id)}
 frame_duration_ms = {config.audio.frame_duration_ms}
 vad_aggressiveness = {config.audio.vad_aggressiveness}
 speech_start_threshold = {config.audio.speech_start_threshold}
@@ -100,7 +100,11 @@ def _ai_profiles_toml(config: AppConfig) -> str:
     for profile in config.ai.profiles:
         lines = ["[[ai.profiles]]"]
         for field_name in profile.__dataclass_fields__:
-            lines.append(f"{field_name} = {_toml_string(str(getattr(profile, field_name)))}")
+            value = getattr(profile, field_name)
+            if field_name in {"context_window_tokens", "max_output_tokens"}:
+                lines.append(f"{field_name} = {int(value)}")
+            else:
+                lines.append(f"{field_name} = {_toml_string(str(value))}")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 

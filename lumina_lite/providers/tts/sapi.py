@@ -9,7 +9,8 @@ class SapiTTSProvider:
     provider_id = "sapi"
     available = os.name == "nt"
 
-    def __init__(self) -> None:
+    def __init__(self, *, voice: str = "") -> None:
+        self.voice = voice.strip()
         self._process: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -30,9 +31,19 @@ class SapiTTSProvider:
         script = (
             "$inputText = [Console]::In.ReadToEnd(); "
             "$voice = New-Object -ComObject SAPI.SpVoice; "
+            "$voiceName = [Environment]::GetEnvironmentVariable('LUMINA_LITE_SAPI_VOICE'); "
+            "if ($voiceName) { "
+            "$voices = $voice.GetVoices(); "
+            "for ($i = 0; $i -lt $voices.Count; $i++) { "
+            "$candidate = $voices.Item($i); "
+            "if ($candidate.GetDescription() -eq $voiceName) { $voice.Voice = $candidate; break } "
+            "} "
+            "} "
             f"$voice.Rate = {rate}; "
             "$voice.Speak($inputText) | Out-Null"
         )
+        environment = os.environ.copy()
+        environment["LUMINA_LITE_SAPI_VOICE"] = self.voice
         with self._lock:
             if self._stop_event.is_set():
                 return
@@ -42,6 +53,8 @@ class SapiTTSProvider:
                 text=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=environment,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             process = self._process
         try:

@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import json
-import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 from lumina_lite.companion.action_executor import AgentAction
 from lumina_lite.companion.agent_task_service import (
@@ -17,15 +16,18 @@ from lumina_lite.companion.context_pack import ContextPack
 from lumina_lite.config.models import AppConfig
 
 
+AGENT_RESULT_RESPONSE_PROTOCOL = (
+    "Agent 执行结果转述协议：本轮本地操作已经由 CompanionRuntime 执行完毕，下面提供的结果是真实边界。"
+    "请以角色本人身份，用自然、简洁、有生活感的话回应用户；先直接说结果，再在必要时说明一项关键细节或下一步。"
+    "不要照抄原始 CLI 输出，不要使用工具名、内部状态、编号式执行报告或‘我已经处理好了：’模板，"
+    "不要重复同一句话，也不要虚构结果中没有发生的操作。文件链接由程序追加，不要自行编造链接。"
+)
+
+
 @dataclass(frozen=True)
 class AgentOperationRequest:
     goal: str
     actions: list[AgentAction]
-
-
-@dataclass(frozen=True)
-class AgentDirectReply:
-    content: str
 
 
 @dataclass(frozen=True)
@@ -39,24 +41,20 @@ def agent_mode_enabled(config: AppConfig) -> bool:
     return normalize_agent_mode(config.agent.mode) == "agent"
 
 
-def runtime_command_from_message(message: str, *, engine: str) -> RuntimeCommand | None:
+def runtime_command_from_message(message: str, *, cli_id: str) -> RuntimeCommand | None:
     text = message.strip()
     lower = text.lower()
     if lower in {"/help", "/?"}:
-        return RuntimeCommand(runtime_command_help_text(engine=engine))
-    if lower in {"/agent", "/mode agent", "/模式 agent", "/模式 agent模式"}:
-        return RuntimeCommand("已切到 Agent 模式。明确的本地任务会进入授权文件夹内执行。", mode="agent")
-    if lower in {"/chat", "/mode chat", "/模式 chat", "/模式 聊天"}:
-        return RuntimeCommand("已切到普通聊天模式。后续只聊天，不会执行本地文件或命令任务。", mode="chat")
+        return RuntimeCommand(runtime_command_help_text(cli_id=cli_id))
+    if lower in {"/agent", "/task", "/mode agent", "/mode task", "/模式 agent", "/模式 agent模式", "/模式 任务", "/模式 任务模式"}:
+        return RuntimeCommand("已切到任务模式。普通聊天仍然聊天，明确任务才会调用执行 CLI。", mode="agent")
+    if lower in {"/chat", "/mode chat", "/模式 chat", "/模式 聊天", "/模式 陪伴", "/模式 陪伴模式"}:
+        return RuntimeCommand("已切到陪伴模式。后续只聊天，不会执行本地文件或命令任务。", mode="chat")
     if lower.startswith("/permission ") or lower.startswith("/权限 "):
         raw = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) == 2 else ""
         permission = _runtime_permission_alias(raw)
         if permission is None:
-            return RuntimeCommand("权限模式不认识。可用：plan、edit。")
-        if engine == "local_tools":
-            return RuntimeCommand("本地工具的权限由授权文件夹边界固定，不能用 /permission 切换。")
-        if engine == "claude_code":
-            return RuntimeCommand("Claude Code 固定使用只读计划模式，不能切换为允许编辑。")
+            return RuntimeCommand("权限模式不认识。可用：plan、edit、auto。")
         return RuntimeCommand(
             f"权限模式已切到 {_runtime_permission_label(permission)}。",
             permission_mode=permission,
@@ -76,6 +74,11 @@ def _runtime_permission_alias(value: str) -> str | None:
         "accept_edits": "accept_edits",
         "编辑": "accept_edits",
         "允许编辑": "accept_edits",
+        "auto": "auto",
+        "automatic": "auto",
+        "full_auto": "auto",
+        "自动": "auto",
+        "自动执行": "auto",
     }
     return mapping.get(normalized)
 
@@ -84,19 +87,18 @@ def _runtime_permission_label(permission_mode: str) -> str:
     return {
         "plan": "只读计划",
         "accept_edits": "允许编辑",
+        "auto": "工作区内自动执行",
     }.get(permission_mode, permission_mode)
 
 
-def runtime_command_help_text(*, engine: str = "codex_cli") -> str:
-    permission_help = {
-        "local_tools": "本地工具的权限由授权文件夹边界固定。",
-        "claude_code": "Claude Code 固定使用只读计划模式。",
-    }.get(engine, "/permission plan|edit：切换任务权限模式。")
+def runtime_command_help_text(*, cli_id: str = "codex_cli") -> str:
+    del cli_id
+    permission_help = "/permission plan|edit|auto：切换当前 CLI 的任务权限模式。"
     return "\n".join(
         [
             "可用命令：",
-            "/chat：切回普通聊天。",
-            "/agent：切到 Agent 模式。",
+            "/chat：切回陪伴模式。",
+            "/agent 或 /task：切到任务模式。",
             permission_help,
             "/read <path>、/write <path>: <content>、/list [path]、/delete <path>、/move <source> <target>：执行授权文件夹内任务。",
             "附件按钮会把文件复制到授权文件夹 uploads/ 下，再把相对路径放进输入框。",
@@ -133,42 +135,11 @@ def normalize_agent_mode(value: str) -> str:
     return "agent" if str(value).strip().lower() == "agent" else "chat"
 
 
-def agent_planner_prompt(*, tools: list[str], workspace_root: str, engine: str) -> str:
-    return f"""你是 Lumina Lite 的 Agent 模式路由器。你的任务不是闲聊，而是判断用户这句话应该直接回复，还是交给本地 Agent 工具执行。
-
-只输出 JSON，不要输出 Markdown，不要解释。
-
-当前 Agent 执行引擎：{engine}
-可用工具：{", ".join(tools)}
-授权文件夹：{workspace_root}
-
-规则：
-1. 默认选择直接回复。只有用户明确要求查看、创建、修改、删除、移动、整理文件，或运行本地命令时，才选择 agent。
-2. 所有路径必须是相对授权文件夹的相对路径。不要输出绝对路径，不要输出包含 .. 的路径。
-3. 如果用户只是提问、闲聊、解释概念、写普通文本建议，选择 reply。
-4. 如果用户要改文件但没有给清楚路径或内容，选择 reply，并简短追问缺失信息。
-5. 如果当前引擎是 local_tools，选择 agent 时 actions 只能使用可用工具。
-6. 如果当前引擎是第三方 CLI，仍输出 agent 目标；actions 可以为空，由 CLI 自行规划执行。
-
-JSON 结构只能是二选一：
-{{"mode":"reply","reply":"直接给用户的中文回复"}}
-{{"mode":"agent","goal":"简短目标","actions":[{{"tool":"write_text","arguments":{{"path":"notes/todo.txt","content":"内容"}}}}]}}
-
-工具参数：
-- list_dir: {{"path":"."}}
-- read_text: {{"path":"相对路径"}}
-- write_text: {{"path":"相对路径","content":"完整文件内容"}}
-- delete_path: {{"path":"相对路径"}}
-- move_path: {{"source":"旧相对路径","target":"新相对路径"}}
-- run_command: {{"command":["命令","参数"],"cwd":"."}}
-"""
-
-
 def agent_cli_context_prompt(pack: ContextPack, *, system_prompt: str) -> str:
     sections = [
         ("System prompt", system_prompt),
-        ("Memory", pack.memory_context),
-        ("Recent turns", pack.recent_turns),
+        ("Conversation continuity", pack.continuity_context),
+        ("Recent turns", pack.conversation_text()),
         ("Profile", pack.profile_context),
         ("Relationship", pack.relationship_context),
         ("Preferences", pack.preferences_context),
@@ -184,52 +155,53 @@ def agent_cli_context_prompt(pack: ContextPack, *, system_prompt: str) -> str:
     return "\n".join(lines).strip()
 
 
-def parse_agent_planner_decision(
-    raw: str,
-    *,
-    engine: str = "local_tools",
-) -> AgentOperationRequest | AgentDirectReply | None:
-    data = _parse_json_object(raw)
-    if not isinstance(data, dict):
-        return None
-    mode = str(data.get("mode") or "").strip().lower()
-    if mode == "reply":
-        reply = str(data.get("reply") or "").strip()
-        return AgentDirectReply(reply) if reply else None
-    if mode != "agent":
-        return None
-
-    raw_actions = data.get("actions")
-    if raw_actions is None and engine != "local_tools":
-        raw_actions = []
-    if not isinstance(raw_actions, list):
-        return None
-    actions: list[AgentAction] = []
-    for item in raw_actions:
-        if not isinstance(item, dict):
-            return None
-        tool = str(item.get("tool") or "").strip()
-        arguments = item.get("arguments") or {}
-        if not tool or not isinstance(arguments, dict):
-            return None
-        actions.append(AgentAction(tool, arguments))
-    goal = str(data.get("goal") or "Agent task").strip() or "Agent task"
-    return AgentOperationRequest(goal=goal, actions=actions)
+def agent_result_handoff_prompt(
+    user_message: str,
+    task_result: AgentTaskResult,
+) -> str:
+    lines = [
+        "请根据以下真实 Agent 执行结果，生成一句面向用户的自然回复。",
+        f"用户原始请求：{user_message.strip()}",
+        f"执行目标：{task_result.goal}",
+        f"执行状态：{'成功' if task_result.ok else '失败'}",
+        "执行结果：",
+    ]
+    for item in task_result.results:
+        lines.append(
+            f"- {item.tool}: {'成功' if item.ok else '失败'}"
+            + (f"；步骤：{item.summary}" if item.summary else "")
+        )
+        detail = item.output if item.ok else item.error
+        if detail:
+            lines.append(f"  详情：{_brief_detail(detail, limit=1200)}")
+        if item.error_type:
+            lines.append(f"  失败类型：{agent_failure_label(item.error_type)}")
+    if task_result.artifacts:
+        lines.append("本轮产生或修改的文件：")
+        lines.extend(f"- {artifact.path}" for artifact in task_result.artifacts)
+    if not task_result.ok:
+        failure = next((item for item in task_result.results if not item.ok), None)
+        lines.append(f"建议下一步：{agent_failure_next_step(failure)}")
+    return "\n".join(lines)
 
 
-def _parse_json_object(raw: str) -> object | None:
-    text = raw.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text)
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end < start:
-        return None
-    try:
-        return json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
-        return None
+def format_agent_companion_fallback(task_result: AgentTaskResult) -> str:
+    if task_result.ok:
+        return f"已经弄好了，{task_result.goal.rstrip('。')}。"
+    failure = next((item for item in task_result.results if not item.ok), None)
+    label = agent_failure_label(failure.error_type) if failure is not None else "执行失败"
+    return f"这次没能完成，卡在{label}。{agent_failure_next_step(failure)}"
+
+
+def append_agent_artifact_links(message: str, task_result: AgentTaskResult) -> str:
+    if not task_result.artifacts:
+        return message.strip()
+    links = []
+    for artifact in task_result.artifacts:
+        label = artifact.path.replace("[", "\\[").replace("]", "\\]")
+        target = "lumina-folder://open?path=" + quote(artifact.path, safe="")
+        links.append(f"- [{label}]({target})")
+    return message.strip() + "\n\n文件路径（点击打开所在文件夹）：\n" + "\n".join(links)
 
 
 def agent_operation_from_message(message: str) -> AgentOperationRequest | None:
@@ -324,25 +296,8 @@ def _split_two_paths(value: str) -> tuple[str, str]:
     return value.strip(), ""
 
 
-def format_agent_task_reply(result: AgentTaskResult) -> str:
-    if result.ok:
-        lines = [f"我已经处理好了：{result.goal}。"]
-    else:
-        lines = [f"我没能完成：{result.goal}。我把失败位置留在下面，方便你判断下一步。"]
-    for index, item in enumerate(result.results, start=1):
-        status = "完成" if item.ok else f"失败（{agent_failure_label(item.error_type)}）"
-        lines.append(f"{index}. {item.tool}: {status}")
-        detail = item.output if item.ok else item.error
-        if detail:
-            lines.append(_brief_detail(detail))
-    first_failure = next((item for item in result.results if not item.ok), None)
-    if first_failure is not None:
-        lines.append(f"下一步：{agent_failure_next_step(first_failure)}")
-    return "\n".join(lines)
-
-
 def agent_decision_debug_payload(
-    decision: AgentOperationRequest | AgentDirectReply | None,
+    decision: AgentOperationRequest | None,
     *,
     source: str,
     raw_decision: str,
@@ -359,16 +314,6 @@ def agent_decision_debug_payload(
                 "goal": decision.goal,
                 "action_count": len(decision.actions),
                 "tools": [action.tool for action in decision.actions],
-            }
-        )
-        return payload
-    if isinstance(decision, AgentDirectReply):
-        payload.update(
-            {
-                "mode": "reply",
-                "reply_preview": _debug_preview(decision.content),
-                "action_count": 0,
-                "tools": [],
             }
         )
         return payload
@@ -391,7 +336,7 @@ def agent_chat_boundary_payload(assessment: CompanionTurnAssessment) -> dict[str
         "action_count": 0,
         "tools": [],
         "intent": assessment.intent,
-        "reason": "ordinary_chat_skipped_agent_planner",
+        "reason": "ordinary_chat_not_sent_to_execution_cli",
     }
 
 

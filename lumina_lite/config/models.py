@@ -11,6 +11,7 @@ class AppSection:
     name: str = str(DEFAULT_CONFIG["app"]["name"])
     language: str = str(DEFAULT_CONFIG["app"]["language"])
     data_dir: Path = Path(DEFAULT_CONFIG["app"]["data_dir"])
+    setup_completed: bool = bool(DEFAULT_CONFIG["app"]["setup_completed"])
 
 
 @dataclass(frozen=True)
@@ -24,13 +25,14 @@ class DesktopSection:
 @dataclass(frozen=True)
 class CompanionSection:
     character_id: str = str(DEFAULT_CONFIG["companion"]["character_id"])
+    display_name: str = str(DEFAULT_CONFIG["companion"]["display_name"])
     user_id: str = str(DEFAULT_CONFIG["companion"]["user_id"])
     user_name: str = str(DEFAULT_CONFIG["companion"]["user_name"])
     system_prompt: str = str(DEFAULT_CONFIG["companion"]["system_prompt"])
 
 
 @dataclass(frozen=True)
-class AgentCliConfig:
+class CliProviderConfig:
     base_url: str = ""
     api_key: str = ""
     model: str = ""
@@ -44,50 +46,49 @@ class AgentCliConfig:
 @dataclass(frozen=True)
 class AgentSection:
     mode: str = str(DEFAULT_CONFIG["agent"]["mode"])
-    engine: str = str(DEFAULT_CONFIG["agent"]["engine"])
+    cli_id: str = str(DEFAULT_CONFIG["agent"]["cli_id"])
+    auth_mode: str = str(DEFAULT_CONFIG["agent"]["auth_mode"])
     workspace_root: Path = Path(DEFAULT_CONFIG["agent"]["workspace_root"])
     command_timeout_seconds: float = float(DEFAULT_CONFIG["agent"]["command_timeout_seconds"])
     permission_mode: str = str(DEFAULT_CONFIG["agent"]["permission_mode"])
-    cli_executable: str = str(DEFAULT_CONFIG["agent"]["cli_executable"])
 
 
 @dataclass(frozen=True)
-class AiConnectionProfile:
+class ModelProviderProfile:
     profile_id: str
     name: str
-    template_id: str = "custom"
+    provider_id: str = "custom"
     api_key: str = ""
     chat_endpoint: str = ""
     chat_model: str = ""
-    claude_base_url: str = ""
-    claude_model: str = ""
-    claude_heavy_model: str = ""
-    claude_balanced_model: str = ""
-    claude_light_model: str = ""
-    claude_subagent_model: str = ""
-    claude_effort_level: str = ""
-    codex_base_url: str = ""
-    codex_model: str = ""
+    context_window_tokens: int = 16_384
+    max_output_tokens: int = 2_048
+    openai_base_url: str = ""
+    anthropic_base_url: str = ""
+    execution_model: str = ""
+    heavy_model: str = ""
+    balanced_model: str = ""
+    light_model: str = ""
+    subagent_model: str = ""
+    effort_level: str = ""
 
 
 @dataclass(frozen=True)
 class AiSection:
-    chat_connection_id: str = str(DEFAULT_CONFIG["ai"]["chat_connection_id"])
-    agent_connection_id: str = str(DEFAULT_CONFIG["ai"]["agent_connection_id"])
-    profiles: tuple[AiConnectionProfile, ...] = ()
+    chat_profile_id: str = str(DEFAULT_CONFIG["ai"]["chat_profile_id"])
+    execution_profile_id: str = str(DEFAULT_CONFIG["ai"]["execution_profile_id"])
+    profiles: tuple[ModelProviderProfile, ...] = ()
 
 
 @dataclass(frozen=True)
 class MemorySection:
     path: Path = Path(DEFAULT_CONFIG["memory"]["path"])
     recent_turn_limit: int = int(DEFAULT_CONFIG["memory"]["recent_turn_limit"])
-    overflow_strategy: str = str(DEFAULT_CONFIG["memory"]["overflow_strategy"])
 
 
 @dataclass(frozen=True)
 class AudioSection:
-    device_name: str = str(DEFAULT_CONFIG["audio"]["device_name"])
-    sample_rate: int = int(DEFAULT_CONFIG["audio"]["sample_rate"])
+    input_device_id: str = str(DEFAULT_CONFIG["audio"]["input_device_id"])
     frame_duration_ms: int = int(DEFAULT_CONFIG["audio"]["frame_duration_ms"])
     vad_aggressiveness: int = int(DEFAULT_CONFIG["audio"]["vad_aggressiveness"])
     speech_start_threshold: float = float(DEFAULT_CONFIG["audio"]["speech_start_threshold"])

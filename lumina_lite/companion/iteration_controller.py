@@ -903,7 +903,8 @@ def _next_scope_candidates(*, can_start_next_scope: bool) -> list[dict[str, Any]
             "objective": "Render Agent task start, step, completion, and failure events without creating a parallel UI flow.",
             "rationale": "Agent-level capability needs visible progress and failure feedback in the existing desktop shell.",
             "primary_paths": [
-                "lumina_lite/desktop/control_window.py",
+                "lumina_lite/desktop/qml_bridge.py",
+                "lumina_lite/desktop/qml/Main.qml",
                 "lumina_lite/desktop/event_bridge.py",
                 "lumina_lite/companion/events.py",
                 "tests/test_lumina_lite_runtime.py",

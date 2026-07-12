@@ -27,7 +27,6 @@ class MemoryContextPack:
     instructions: str = ""
     episodes: str = ""
     recent_episodes: str = ""
-    recent_turns: str = ""
 
     def stable_text(self) -> str:
         return "\n\n".join(
@@ -88,36 +87,6 @@ class MemoryContextPack:
         return _resume_hint_from_memory_blocks(self.recent_episodes)
 
 
-@dataclass(frozen=True)
-class MemoryWriteCandidate:
-    category: str
-    content: str
-    source: str = "companion_turn"
-    confidence: float = 0.70
-
-
-@dataclass(frozen=True)
-class MemoryCapture:
-    memory_id: str
-    category: str
-    source: str
-    content: str
-    status: str = "active"
-    explanation: str = ""
-
-    def to_dict(self) -> dict[str, str]:
-        data = {
-            "memory_id": self.memory_id,
-            "category": self.category,
-            "source": self.source,
-            "content": self.content,
-            "status": self.status,
-        }
-        if self.explanation:
-            data["explanation"] = self.explanation
-        return data
-
-
 def _join_prompt_memory_blocks(*values: str) -> str:
     seen: set[str] = set()
     blocks: list[str] = []
@@ -147,7 +116,7 @@ def _resume_hint_from_content(content: str) -> str:
     fallback: list[str] = []
     for raw_line in content.splitlines():
         line = raw_line.strip()
-        if not line or line in {"共同任务摘要:", "Task memory summary:"}:
+        if not line or line == "共同任务摘要:":
             continue
         if line.startswith("- 完成了什么:"):
             parts.append(line.removeprefix("- 完成了什么:").strip())

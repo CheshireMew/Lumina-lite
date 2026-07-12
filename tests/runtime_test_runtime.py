@@ -10,7 +10,7 @@ def _build_lifecycle_runtime(tmp_path: Path):
         app=AppSection(data_dir=tmp_path),
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
         agent=AgentSection(workspace_root=tmp_path),
     )
@@ -53,6 +53,7 @@ def test_runtime_shutdown_stops_audio_worker_and_is_idempotent(tmp_path: Path) -
         app=AppSection(data_dir=tmp_path),
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
         agent=AgentSection(workspace_root=tmp_path),
     )
@@ -418,21 +419,28 @@ def test_runtime_character_switch_keeps_director_and_rebuilds_identity_prompt(
             persist=False,
         )
         runtime.submit_user_text("after switch")
+        runtime.apply_config_patch(
+            {"companion": {"display_name": "小夜"}},
+            persist=False,
+        )
+        runtime.submit_user_text("after rename")
 
         assert runtime._avatar is director
-        assert director.display_name == "夜希"
-        assert "当前启用角色名：Lumina。" in llm.system_prompts[0]
-        assert "当前启用角色名：夜希。" in llm.system_prompts[1]
+        assert director.display_name == "小夜"
+        assert "你的名字是Lumina" in llm.system_prompts[0]
+        assert "你的名字是夜希" in llm.system_prompts[1]
+        assert "你的名字是小夜" in llm.system_prompts[2]
+        assert all("{$name}" not in prompt for prompt in llm.system_prompts)
     finally:
         runtime.shutdown()
 
 
-def test_user_local_tools_runtime_never_exposes_shell_command(tmp_path: Path) -> None:
+def test_user_runtime_exposes_only_selected_cli_boundary(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         memory=MemorySection(path=tmp_path / "memory"),
         providers=ProvidersSection(stt="none", tts="none"),
-        agent=AgentSection(engine="local_tools", workspace_root=tmp_path),
+        agent=AgentSection(cli_id="lumina_agent", workspace_root=tmp_path),
     )
     events = EventBus()
     runtime = CompanionRuntime(
@@ -448,13 +456,7 @@ def test_user_local_tools_runtime_never_exposes_shell_command(tmp_path: Path) ->
     )
 
     try:
-        assert runtime.available_agent_tools() == [
-            "delete_path",
-            "list_dir",
-            "move_path",
-            "read_text",
-            "write_text",
-        ]
+        assert runtime.available_agent_tools() == ["lumina_agent"]
     finally:
         runtime.shutdown()
 
@@ -466,15 +468,17 @@ def test_runtime_records_turn_to_json_history(tmp_path: Path) -> None:
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
         agent=AgentSection(workspace_root=tmp_path),
     )
     events = EventBus()
     seen: list[EventType] = []
+    payloads: dict[EventType, list[dict[str, object]]] = {}
 
     def capture(event) -> None:
         seen.append(event.type)
+        payloads.setdefault(event.type, []).append(dict(event.payload))
 
     events.subscribe(capture)
     memory = MemoryService(
@@ -491,7 +495,7 @@ def test_runtime_records_turn_to_json_history(tmp_path: Path) -> None:
     )
 
     runtime.start()
-    runtime.submit_user_text("hello")
+    runtime.submit_user_text("hello", parent_trace_id="trace-stt-source")
 
     history_files = list((tmp_path / "memory" / "history").glob("*.jsonl"))
     assert history_files
@@ -499,6 +503,15 @@ def test_runtime_records_turn_to_json_history(tmp_path: Path) -> None:
     item = json.loads(raw_text.splitlines()[0])
     assert item["user_message"] == "hello"
     assert item["user_id"] == "default_user"
+    started = payloads[EventType.TURN_STARTED][-1]
+    finished = payloads[EventType.TURN_FINISHED][-1]
+    recorded = payloads[EventType.MEMORY_TURN_RECORDED][-1]
+    assert started["trace_id"] == finished["trace_id"]
+    assert started["turn_id"] == finished["turn_id"] == recorded["turn_id"] == item["id"]
+    assert started["session_id"] == finished["session_id"] == item["session_id"]
+    assert item["trace_id"] == started["trace_id"]
+    assert item["parent_trace_id"] == "trace-stt-source"
+    assert started["parent_trace_id"] == finished["parent_trace_id"] == "trace-stt-source"
     assert "Tester" in item["assistant_message"]
     assert EventType.TURN_STARTED in seen
     assert EventType.MEMORY_TURN_RECORDED in seen
@@ -556,6 +569,59 @@ def test_speech_chunks_keep_short_reply_and_split_long_reply() -> None:
     assert chunks[0].startswith("第一段先接住")
     assert chunks[-1] == "另一个段落会单独读出来，这样语音不会像一整块日志压过来。"
     assert all(len(chunk) <= 180 for chunk in chunks)
+
+
+def test_spoken_text_removes_stage_directions_but_keeps_display_text() -> None:
+    from lumina_lite.companion.speech_pipeline import clean_spoken_text, strip_emotion_tags
+
+    response = (
+        "[thinking]（轻轻点头，语气关切）嗯，台风天要当心呢。"
+        "手机和充电宝提前充满电，还有……（稍作停顿）别站在窗边看热闹哦。"
+    )
+
+    assert strip_emotion_tags(response) == (
+        "（轻轻点头，语气关切）嗯，台风天要当心呢。"
+        "手机和充电宝提前充满电，还有……（稍作停顿）别站在窗边看热闹哦。"
+    )
+    assert clean_spoken_text(response) == (
+        "嗯，台风天要当心呢。手机和充电宝提前充满电，还有…… 别站在窗边看热闹哦。"
+    )
+
+
+def test_spoken_text_removes_all_supported_bracket_asides_including_nested_text() -> None:
+    from lumina_lite.companion.speech_pipeline import clean_spoken_text
+
+    assert clean_spoken_text(
+        "开始[动作提示]继续 (softly) 再说【旁白（低声）】结束<|HAPPY|>。"
+    ) == "开始 继续 再说 结束。"
+
+
+def test_spoken_text_removes_emoji_and_joiners_without_changing_display_text() -> None:
+    from lumina_lite.companion.speech_pipeline import clean_spoken_text
+
+    displayed = "已经放好啦💕🙂！一家人👨‍👩‍👧‍👦，编号1️⃣也不读图标。"
+
+    assert clean_spoken_text(displayed) == "已经放好啦！一家人，编号也不读图标。"
+
+
+def test_motion_hint_uses_last_tag_and_maps_neutral_to_idle() -> None:
+    from lumina_lite.companion.speech_pipeline import motion_hint_from_text
+
+    assert motion_hint_from_text("[thinking]先想想，[happy]想到了。") == "happy"
+    assert motion_hint_from_text("<|HAPPY|>说完了（neutral）") == "idle"
+
+
+def test_runtime_appends_fixed_avatar_response_protocol_to_chat_prompt(tmp_path: Path) -> None:
+    runtime, _providers, _events = _build_lifecycle_runtime(tmp_path)
+    try:
+        prompt = runtime._effective_chat_system_prompt()
+
+        assert "每次普通聊天回复开头只输出一个动作标签" in prompt
+        assert "[happy]" in prompt
+        assert "除上述动作标签外，不要用圆括号、方括号或星号输出" in prompt
+        assert "形象动作协议" not in runtime._effective_system_prompt()
+    finally:
+        runtime.shutdown()
 
 def test_runtime_streams_deltas_and_can_interrupt(tmp_path: Path) -> None:
     config = AppConfig(
@@ -658,6 +724,12 @@ def test_runtime_rejects_service_graph_changes_while_turn_is_active(tmp_path: Pa
     assert not runtime.turn_active()
     runtime.apply_config_patch({"app": {"language": "en-US"}}, persist=False)
     assert runtime.config.app.language == "en-US"
+    config_audit_path = tmp_path / "audit" / "config_changes.jsonl"
+    config_audit = json.loads(config_audit_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert config_audit["operation"] == "config_change"
+    assert config_audit["trace_id"].startswith("trace_config_")
+    assert config_audit["persisted"] is False
+    assert any(change["field"] == "app.language" for change in config_audit["changes"])
     runtime.shutdown()
 
 def test_runtime_assesses_emotional_support_turn_and_injects_prompt_state(tmp_path: Path) -> None:
@@ -721,7 +793,8 @@ def test_runtime_assesses_emotional_support_turn_and_injects_prompt_state(tmp_pa
     assert context_pack_events[-1]["section_present"]["companion_state"] is True
     assert context_pack_events[-1]["section_present"]["capability_boundary"] is True
     assert context_pack_events[-1]["section_lengths"]["companion_state"] > 0
-    assert "memory_context" in context_pack_events[-1]["section_lengths"]
+    assert "relationship_context" in context_pack_events[-1]["section_lengths"]
+    assert "continuity_context" in context_pack_events[-1]["section_lengths"]
     assert len(str(context_pack_events[-1]["previews"]["companion_state"])) <= 160
     assert providers.llm.last_companion_state is not None
     assert "- 意图: emotional_support" in providers.llm.last_companion_state
@@ -868,14 +941,14 @@ def test_assessment_uses_recent_user_state_episode_as_prompt_cue() -> None:
     assert "- 近期状态: 我最近总是焦虑" in prompt_section
     assert "注意近期用户状态，先放轻节奏再推进" in prompt_section
 
-def test_runtime_uses_captured_preferences_on_later_turn(tmp_path: Path) -> None:
+def test_runtime_uses_existing_curated_preferences_on_later_turn(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         desktop=DesktopSection(),
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
     )
     events = EventBus()
@@ -901,8 +974,9 @@ def test_runtime_uses_captured_preferences_on_later_turn(tmp_path: Path) -> None
         providers=ProviderRegistry(config),
         avatar_director=AvatarDirector(events),
     )
+    runtime.create_memory_item(category="relationship", content="关系定位：用户希望夜希像长期伙伴。")
+    runtime.create_memory_item(category="preference", content="用户偏好：默认用中文直接说重点。")
 
-    runtime.submit_user_text("我希望你以后像长期伙伴，默认用中文直接说重点。")
     runtime.submit_user_text("下一步怎么做？")
 
     assert "我记得我们的相处方式：" in replies[-1]
@@ -910,14 +984,14 @@ def test_runtime_uses_captured_preferences_on_later_turn(tmp_path: Path) -> None
     assert "我会按你已经说明的偏好来回应。" in replies[-1]
     assert "我会遵守你留下的长期指令。" not in replies[-1]
 
-def test_runtime_uses_interaction_feedback_contract_on_later_echo_turn(tmp_path: Path) -> None:
+def test_runtime_uses_existing_curated_interaction_contract_on_later_echo_turn(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         desktop=DesktopSection(),
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
     )
     events = EventBus()
@@ -945,8 +1019,11 @@ def test_runtime_uses_interaction_feedback_contract_on_later_echo_turn(tmp_path:
         providers=ProviderRegistry(config),
         avatar_director=AvatarDirector(events),
     )
+    runtime.create_memory_item(
+        category="relationship",
+        content="相处反馈：避免工单口吻，先接住用户状态，再给建议或步骤。",
+    )
 
-    runtime.submit_user_text("你刚才太像工单了，没有接住我的状态。")
     runtime.submit_user_text("下一步具体怎么做？")
 
     assert assessments[-1]["relationship_role"] == "companion"
@@ -963,7 +1040,7 @@ def test_runtime_uses_recent_turns_on_later_echo_turn(tmp_path: Path) -> None:
         companion=CompanionSection(user_name="Tester"),
         memory=MemorySection(path=tmp_path / "memory"),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
     )
     events = EventBus()
@@ -991,12 +1068,14 @@ def test_runtime_uses_recent_turns_on_later_echo_turn(tmp_path: Path) -> None:
 
     assert "我也记得刚才我们聊过的内容。" in replies[-1]
 
-def test_ai_connection_templates_keep_protocol_surfaces_separate() -> None:
-    deepseek = get_connection_template("deepseek")
+def test_provider_definitions_keep_protocol_surfaces_separate() -> None:
+    deepseek = get_provider_definition("deepseek")
     assert deepseek is not None
     assert deepseek.chat_endpoint.endswith("/chat/completions")
-    assert deepseek.claude_base_url.endswith("/anthropic")
-    assert deepseek.chat_endpoint != deepseek.claude_base_url
+    assert deepseek.anthropic_base_url.endswith("/anthropic")
+    assert deepseek.openai_base_url == "https://api.deepseek.com"
+    assert deepseek.chat_endpoint != deepseek.anthropic_base_url
+    assert deepseek.execution_model == "deepseek-v4-pro"
 def test_runtime_strips_protocol_tokens_and_extended_emotion_tags(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
@@ -1040,28 +1119,21 @@ def test_runtime_strips_protocol_tokens_and_extended_emotion_tags(tmp_path: Path
     assert messages == ["我在这里。"]
     assert memory.list_recent_turns(1)[0]["assistant_message"] == "我在这里。"
 
-def test_runtime_resets_session_context_window(tmp_path: Path) -> None:
+def test_runtime_exposes_paginated_continuous_history(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         desktop=DesktopSection(),
         companion=CompanionSection(user_name="Tester"),
-        memory=MemorySection(path=tmp_path / "memory", recent_turn_limit=20, overflow_strategy="reset"),
+        memory=MemorySection(path=tmp_path / "memory", recent_turn_limit=20),
         audio=AudioSection(),
-        ai=AiSection(chat_connection_id="builtin:echo"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
         providers=ProvidersSection(stt="none", tts="none"),
     )
     events = EventBus()
-    seen: list[EventType] = []
-
-    def capture(event) -> None:
-        seen.append(event.type)
-
-    events.subscribe(capture)
     memory = MemoryService(
         store=MarkdownMemoryStore(config.memory.path),
         event_bus=events,
         recent_turn_limit=20,
-        overflow_strategy="reset",
     )
     runtime = CompanionRuntime(
         config_service=ConfigService.in_memory(config),
@@ -1071,13 +1143,14 @@ def test_runtime_resets_session_context_window(tmp_path: Path) -> None:
         avatar_director=AvatarDirector(events),
     )
 
-    runtime.submit_user_text("before reset")
-    assert "before reset" in runtime.memory_snapshot()["recent_turns"]
+    runtime.submit_user_text("one")
+    runtime.submit_user_text("two")
+    runtime.submit_user_text("three")
+    recent = runtime.recent_history(2)
+    earlier = runtime.recent_history(2, before=str(recent[0]["time"]))
 
-    runtime.reset_session_context()
-
-    assert runtime.memory_snapshot()["recent_turns"] == ""
-    assert EventType.MEMORY_CONTEXT_RESET in seen
+    assert [turn["user_message"] for turn in recent] == ["two", "three"]
+    assert [turn["user_message"] for turn in earlier] == ["one"]
 
 def test_default_lite_checks_include_desktop_smoke() -> None:
     checks = {check.name: check for check in default_lite_checks()}
@@ -1121,10 +1194,10 @@ def test_runtime_reports_llm_error_without_raising(tmp_path: Path) -> None:
         providers=ProvidersSection(stt="none", tts="none"),
     )
     events = EventBus()
-    errors: list[str] = []
+    errors: list[dict[str, object]] = []
     events.subscribe(
-        lambda event: errors.append(event.payload["message"])
-        if event.type is EventType.RUNTIME_ERROR
+        lambda event: errors.append(dict(event.payload))
+        if event.type is EventType.TURN_FAILED
         else None
     )
     memory = MemoryService(
@@ -1145,7 +1218,9 @@ def test_runtime_reports_llm_error_without_raising(tmp_path: Path) -> None:
     runtime.submit_user_text("hello")
 
     assert errors
-    assert "broken llm" in errors[0]
+    assert errors[0]["kind"] == "unexpected"
+    assert "broken llm" in str(errors[0]["detail"])
+
 
 def test_custom_legacy_named_companion_prompt_is_preserved(tmp_path: Path) -> None:
     config_path = tmp_path / "legacy-prompt.toml"
@@ -1177,7 +1252,7 @@ companion = "broken"
     assert loaded.config_recovery.invalid_fields == ("companion",)
     assert loaded.companion.character_id == "yexi"
     assert loaded.companion.system_prompt == DEFAULT_CONFIG["companion"]["system_prompt"]
-    assert loaded.ai.chat_connection_id == DEFAULT_CONFIG["ai"]["chat_connection_id"]
+    assert loaded.ai.chat_profile_id == DEFAULT_CONFIG["ai"]["chat_profile_id"]
 
 def test_custom_companion_prompt_is_not_migrated(tmp_path: Path) -> None:
     config_path = tmp_path / "custom-prompt.toml"
@@ -1192,6 +1267,53 @@ system_prompt = "你是我的自定义长期伙伴。"
     loaded = load_config(config_path)
 
     assert loaded.companion.system_prompt == "你是我的自定义长期伙伴。"
+
+
+def test_empty_companion_prompt_uses_default_identity_rules_at_runtime(tmp_path: Path) -> None:
+    config = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        companion=CompanionSection(system_prompt=""),
+        memory=MemorySection(path=tmp_path / "memory"),
+        providers=ProvidersSection(stt="none", tts="none"),
+        agent=AgentSection(workspace_root=tmp_path / "workspace"),
+    )
+    events = EventBus()
+    runtime = CompanionRuntime(
+        config_service=ConfigService.in_memory(config),
+        event_bus=events,
+        memory=MemoryService(
+            store=MarkdownMemoryStore(tmp_path / "memory"),
+            event_bus=events,
+            recent_turn_limit=20,
+        ),
+        providers=ProviderRegistry(config),
+        avatar_director=AvatarDirector(events),
+    )
+
+    prompt = runtime._effective_chat_system_prompt()
+
+    assert f"你的名字是{runtime._avatar.display_name}" in prompt
+    assert "正在角色扮演一个真实的人类" in prompt
+    assert "不要暴露你是AI" in prompt
+    assert "形象动作协议" in prompt
+
+
+def test_custom_companion_prompt_controls_name_placeholder_without_forced_persona(tmp_path: Path) -> None:
+    runtime, _providers, _events = _build_lifecycle_runtime(tmp_path)
+    try:
+        runtime.apply_config_patch(
+            {"companion": {"system_prompt": "我的名字是{$name}。"}},
+            persist=False,
+        )
+        assert runtime._effective_system_prompt() == f"我的名字是{runtime._avatar.display_name}。"
+
+        runtime.apply_config_patch(
+            {"companion": {"system_prompt": "完全由用户定义的提示。"}},
+            persist=False,
+        )
+        assert runtime._effective_system_prompt() == "完全由用户定义的提示。"
+    finally:
+        runtime.shutdown()
 
 def test_sprite_player_lists_sequence_frames(tmp_path: Path) -> None:
     motion_dir = tmp_path / "idle"
