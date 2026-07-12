@@ -191,10 +191,14 @@ Agent 模式必须由用户明确开启。开启后，入口仍然是同一个�
 用户输入
   -> CompanionRuntime.submit_user_text()
   -> 判断当前是否开启 Agent 模式
-     -> 未开启：普通聊天
-     -> 已开启：判断是否需要本地操作
-        -> 不需要操作：普通回复
-        -> 需要操作：进入 AgentTaskService
+     -> 未开启：直接进行一次普通聊天，不调用任务判断
+     -> 已开启：聊天模型结合人设、上下文和实时后台任务快照生成 TurnDecision
+        -> chat：直接展示同一次模型请求里的自然回复
+        -> clarify：自然追问，不启动 CLI
+        -> task：先展示并记录角色进度回复，当前聊天回合立即结束
+                 -> AgentTaskManager 排队并在后台把 TaskBrief 交给执行 CLI
+                 -> CLI 完成后，聊天模型异步自然转述真实结果
+        -> task_control：查询状态、取消、排队追加任务或回答授权，不重复启动当前任务
 ```
 
 Agent 模式不是“所有消息都交给工具执行”。它只是允许 AI 在必要时调用本地工具。能直接回答的问题，仍然走普通聊天回复。
@@ -450,18 +454,16 @@ ProactiveService 触发
 ControlWindow 输入任务
   -> CompanionRuntime.submit_user_text()
   -> CompanionRuntime 确认 Agent 模式已开启
-  -> 判断本轮是否需要本地操作
-  -> 不需要操作时仍走 TurnService 普通回复
-  -> 需要操作时进入 AgentTaskService
-  -> AgentTaskService.plan_task()
-  -> ToolRegistry 选择可用工具
-  -> ActionExecutor 在授权文件夹内执行动作
-  -> RuntimeEvent agent_step_started / agent_step_finished
-  -> ControlWindow 显示进度和结果
-  -> MemoryService.record_task_result()
+  -> 聊天模型生成 chat / clarify / task / task_control
+  -> chat / clarify 直接完成聊天回合
+  -> task 先记录首次回复，再交给 AgentTaskManager 后台队列
+  -> 执行 CLI 在授权文件夹内执行动作并持续发布状态事件
+  -> ControlWindow 的任务卡显示阶段、时长、授权等待和取消入口
+  -> 用户可以继续发起独立聊天回合或发送 task_control
+  -> CLI 结果由聊天模型生成带 task_id 的异步完成回复
 ```
 
-Agent 任务不能形成第二套聊天入口。它是对同一轮对话的扩展，不是另一个 runtime。
+Agent 任务不能形成第二套聊天入口，也不能继续占用首次回复所在的聊天回合。它是同一个 `CompanionRuntime` 管理的独立后台生命周期，聊天与任务通过 `task_id` 和实时任务快照关联。
 
 Agent 工具的修改边界是授权文件夹。`ActionExecutor` 必须把写入、删除、移动、命令 cwd 和命令产生的文件变化限制在授权文件夹内。授权文件夹外的路径不能作为写目标或命令工作目录。
 
@@ -1075,11 +1077,11 @@ index/
 
 执行顺序：
 
-1. MemoryService 读取 profile、relationship、preferences、instructions。
+1. MemoryService 读取用户原子事实、互动偏好、长期约定、角色成长特质和 relationship。
 2. 根据用户输入和当前任务检索 episodes。
 3. 读取最近 `history/*.jsonl` 中的短期上下文。
 4. 读取相关任务记录和明确工具结果。
-5. 合成 `MemoryContextPack`。
+5. 从原子记忆派生用户画像与角色画像，再合成 `MemoryContextPack`。
 6. TurnService 只消费 `MemoryContextPack`，不直接读文件。
 
 通过标准：
@@ -1203,7 +1205,8 @@ stt_model_dir = "models/sense-voice"
 - 修改设置必须通过 ConfigService。
 - 配置写入位置固定。
 - 默认 `agent.mode` 是 `chat`，不会自动执行本地操作。
-- `agent.mode = "agent"` 时，普通聊天仍走聊天模型；明确操作任务直接进入所选执行 CLI，聊天模型不参与任务规划。
+- `agent.mode = "chat"` 时不得调用任务判断；`agent.mode = "agent"` 时由聊天模型生成结构化 `TurnDecision`、`TaskBrief` 或 `TaskControl`，执行细节仍由所选 CLI 规划。
+- 后台任务和聊天回合必须解耦：`AgentTaskManager` 维护单执行队列、实时状态、取消与授权关联，聊天模型通过任务快照回答进度，不能凭空猜测。
 - `agent.workspace_root` 是 Agent 授权文件夹；Agent 模式下所有修改都必须限制在这里。
 - 内置能力通过 `lumina_agent` CLI 子进程执行；普通任务和项目检查共享同一 CLI 边界，不保留第二套内部 runtime。
 - `agent.permission_mode` 只允许 `plan` 和 `accept_edits`，不保留第三种模式或绕过审批/沙箱的分支。

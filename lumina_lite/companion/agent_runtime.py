@@ -39,7 +39,13 @@ from lumina_lite.observability import (
 LUMINA_AGENT_CLI = "lumina_agent"
 CLAUDE_CODE_ENGINE = "claude_code"
 CODEX_CLI_ENGINE = "codex_cli"
-SUPPORTED_AGENT_CLIS = {LUMINA_AGENT_CLI, CLAUDE_CODE_ENGINE, CODEX_CLI_ENGINE}
+GROK_BUILD_ENGINE = "grok_build"
+SUPPORTED_AGENT_CLIS = {
+    LUMINA_AGENT_CLI,
+    CLAUDE_CODE_ENGINE,
+    CODEX_CLI_ENGINE,
+    GROK_BUILD_ENGINE,
+}
 CLI_OUTPUT_LIMIT = 30_000
 CLI_LINE_TIMEOUT_SECONDS = 0.1
 
@@ -102,6 +108,19 @@ CODEX_CLI_ARGV_POLICY = _CliArgvPolicy(
     ),
 )
 
+GROK_CLI_ARGV_POLICY = _CliArgvPolicy(
+    default_executable="grok",
+    fixed_arguments=("agent", "stdio"),
+    owned_options=frozenset(
+        {
+            "--no-auto-update",
+            "--permission-mode",
+            "--model",
+            "--reasoning-effort",
+        }
+    ),
+)
+
 
 def default_agent_cli_argv(cli_id: str) -> tuple[str, ...]:
     normalized = normalize_cli_id(cli_id)
@@ -115,6 +134,9 @@ def default_agent_cli_argv(cli_id: str) -> tuple[str, ...]:
     if normalized == CODEX_CLI_ENGINE:
         policy = CODEX_CLI_ARGV_POLICY
         return (policy.default_executable, *policy.fixed_arguments)
+    if normalized == GROK_BUILD_ENGINE:
+        policy = GROK_CLI_ARGV_POLICY
+        return (policy.default_executable, *policy.fixed_arguments)
     return ()
 
 
@@ -124,7 +146,7 @@ class AgentExecutionRequest:
     task_id: str = ""
     user_message: str = ""
     actions: list[AgentAction] | None = None
-    context_prompt: str = ""
+    task_brief: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -342,7 +364,16 @@ def build_agent_backend(
             cli_config=cli_config,
             permission_mode=permission_mode,
         )
-    return CodexCliBackend(
+    if normalized == CODEX_CLI_ENGINE:
+        return CodexCliBackend(
+            events=events,
+            memory=memory,
+            workspace_root=workspace_root,
+            timeout_seconds=command_timeout_seconds,
+            cli_config=cli_config,
+            permission_mode=permission_mode,
+        )
+    return GrokBuildBackend(
         events=events,
         memory=memory,
         workspace_root=workspace_root,
@@ -358,6 +389,8 @@ def normalize_cli_id(value: str) -> str:
         return CLAUDE_CODE_ENGINE
     if normalized in {"codex", "codex_cli"}:
         return CODEX_CLI_ENGINE
+    if normalized in {"grok", "grok_cli", "grok_build", "grok_build_cli"}:
+        return GROK_BUILD_ENGINE
     if normalized in {"lumina", "lumina_cli", "builtin"}:
         return LUMINA_AGENT_CLI
     return normalized if normalized in SUPPORTED_AGENT_CLIS else LUMINA_AGENT_CLI
@@ -911,6 +944,7 @@ class ExternalCliBackendBase:
         self._events.publish(
             EventType.AGENT_CLI_PERMISSION_REQUIRED,
             {
+                "task_id": current_observability_context().task_id,
                 "engine": self._engine,
                 "question_id": question.question_id,
                 "text": question.text,
@@ -1115,6 +1149,7 @@ class LuminaAgentBackend(ExternalCliBackendBase):
             {
                 "type": "task",
                 "prompt": prompt,
+                "task_brief": dict(request.task_brief),
                 "actions": [
                     {"tool": action.tool, "arguments": action.arguments}
                     for action in (request.actions or [])
@@ -1605,6 +1640,345 @@ class CodexCliBackend(ExternalCliBackendBase):
         proc.stdin.flush()
 
 
+class GrokBuildBackend(ExternalCliBackendBase):
+    """Grok Build adapter using the official bidirectional ACP stdio protocol."""
+
+    def __init__(
+        self,
+        *,
+        events: EventBus,
+        memory: MemoryService,
+        workspace_root: str | Path,
+        timeout_seconds: float,
+        cli_config: CliProviderConfig | None = None,
+        permission_mode: str = "plan",
+    ) -> None:
+        super().__init__(
+            engine=GROK_BUILD_ENGINE,
+            events=events,
+            memory=memory,
+            workspace_root=workspace_root,
+            timeout_seconds=timeout_seconds,
+            cli_config=cli_config,
+            permission_mode=permission_mode,
+        )
+
+    def _command(self) -> list[str]:
+        return _grok_acp_command(
+            [GROK_CLI_ARGV_POLICY.default_executable],
+            self._cli_config,
+            permission_mode=self._permission_mode,
+        )
+
+    def _process_env(self) -> dict[str, str]:
+        env = super()._process_env()
+        if self._cli_config.api_key:
+            env["XAI_API_KEY"] = self._cli_config.api_key
+        return env
+
+    def _handle_json_message(self, message: dict[str, Any], state: CliRunState) -> None:
+        if "id" in message and ("result" in message or "error" in message) and "method" not in message:
+            state.json_rpc_responses[str(message.get("id"))] = message
+            return
+        method = str(message.get("method") or "")
+        params = message.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        if method == "session/request_permission" and "id" in message:
+            state.permission_question = self._grok_permission_question(message.get("id"), params)
+            return
+        if method != "session/update":
+            return
+        update = params.get("update")
+        if not isinstance(update, dict):
+            return
+        update_type = str(update.get("sessionUpdate") or "")
+        if update_type == "agent_message_chunk":
+            content = update.get("content")
+            delta = str(content.get("text") or "") if isinstance(content, dict) else ""
+            if delta:
+                state.append_output(delta)
+                self._events.publish(
+                    EventType.AGENT_CLI_OUTPUT_DELTA,
+                    {"engine": self._engine, "delta": delta},
+                )
+        elif update_type == "usage_update":
+            state.usage_records.append(dict(update))
+
+    def _grok_permission_question(
+        self,
+        request_id: Any,
+        params: dict[str, Any],
+    ) -> CliPermissionQuestion:
+        tool_call = params.get("toolCall")
+        if not isinstance(tool_call, dict):
+            tool_call = {}
+        kind = str(tool_call.get("kind") or "").strip().lower()
+        title = str(tool_call.get("title") or "Grok Build 请求使用工具。").strip()
+        raw_input = tool_call.get("rawInput")
+        tool_input = dict(raw_input) if isinstance(raw_input, dict) else {}
+        locations = tool_call.get("locations")
+        location_paths = [
+            str(item.get("path") or "")
+            for item in locations
+            if isinstance(item, dict) and item.get("path")
+        ] if isinstance(locations, list) else []
+        if location_paths:
+            tool_input["file_path"] = location_paths
+        if kind == "execute":
+            tool = "CommandExecution"
+        elif kind in {"edit", "delete", "move"}:
+            tool = "FileChange"
+        elif kind in {"read", "search", "fetch"}:
+            tool = "Read"
+        else:
+            tool = title
+        raw_options = params.get("options")
+        options = [item for item in raw_options if isinstance(item, dict)] if isinstance(raw_options, list) else []
+        labels = [str(item.get("name") or item.get("optionId") or "") for item in options]
+        return CliPermissionQuestion(
+            text=f"Grok Build 请求：{title}",
+            options=[label for label in labels if label],
+            options_raw=options,
+            tool=tool,
+            tool_input=tool_input,
+            protocol="grok_acp",
+            protocol_request_id=request_id,
+            detail=_permission_tool_detail(tool, tool_input),
+        )
+
+    def _permission_payload(
+        self,
+        answer: str,
+        command: list[str],
+        question: CliPermissionQuestion,
+    ) -> str:
+        del command
+        normalized = answer.strip().lower()
+        allow = normalized in {"yes", "allow", "accept", "yes-always", "always"}
+        options = [item for item in question.options_raw if isinstance(item, dict)]
+        desired_kind = "allow_once" if allow else "reject_once"
+        selected = next(
+            (item for item in options if str(item.get("kind") or "") == desired_kind),
+            None,
+        )
+        if selected is None and not allow:
+            selected = next(
+                (item for item in options if str(item.get("kind") or "").startswith("reject")),
+                None,
+            )
+        if selected is None and allow:
+            selected = next(
+                (item for item in options if str(item.get("kind") or "").startswith("allow")),
+                None,
+            )
+        option_id = str(selected.get("optionId") or "") if selected is not None else ""
+        outcome: dict[str, Any]
+        if option_id:
+            outcome = {"outcome": "selected", "optionId": option_id}
+        else:
+            outcome = {"outcome": "cancelled"}
+        return json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": question.protocol_request_id,
+                "result": {"outcome": outcome},
+            },
+            ensure_ascii=False,
+        ) + "\n"
+
+    def _run_process(
+        self,
+        command: list[str],
+        prompt: str,
+        *,
+        request: AgentExecutionRequest,
+        execution_token: int,
+    ) -> "CliProcessResult":
+        del request
+        state = CliRunState()
+        popen_options: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_options["start_new_session"] = True
+        with self._process_lock:
+            if execution_token != self._execution_generation:
+                self._mark_cli_cancelled(state)
+                return CliProcessResult(return_code=-1, state=state)
+            proc = subprocess.Popen(
+                _platform_process_command(command),
+                cwd=self._workspace_root,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=self._process_env(),
+                **popen_options,
+            )
+            self._active_process = proc
+        stdout_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
+        stderr_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
+        stdout_thread = _start_stream_reader(proc.stdout, stdout_queue, "stdout")
+        stderr_thread = _start_stream_reader(proc.stderr, stderr_queue, "stderr")
+        deadline = time.monotonic() + self._timeout_seconds
+        try:
+            init_response = self._acp_request(
+                proc,
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {"name": "lumina-lite", "title": "Lumina Lite", "version": "1"},
+                },
+                stdout_queue,
+                stderr_queue,
+                state,
+                deadline,
+                execution_token,
+            )
+            init_result = self._acp_result(init_response, "initialize")
+            auth_methods = init_result.get("authMethods")
+            method_ids = {
+                str(item.get("id") or "")
+                for item in auth_methods
+                if isinstance(item, dict)
+            } if isinstance(auth_methods, list) else set()
+            preferred_auth = "xai.api_key" if self._cli_config.api_key else "cached_token"
+            if preferred_auth not in method_ids:
+                raise RuntimeError("Run `grok login` first, or configure an xAI API key.")
+            self._acp_result(
+                self._acp_request(
+                    proc,
+                    "authenticate",
+                    {"methodId": preferred_auth, "_meta": {"headless": True}},
+                    stdout_queue,
+                    stderr_queue,
+                    state,
+                    deadline,
+                    execution_token,
+                ),
+                "authenticate",
+            )
+            session_result = self._acp_result(
+                self._acp_request(
+                    proc,
+                    "session/new",
+                    {"cwd": str(self._workspace_root), "mcpServers": []},
+                    stdout_queue,
+                    stderr_queue,
+                    state,
+                    deadline,
+                    execution_token,
+                ),
+                "session/new",
+            )
+            session_id = str(session_result.get("sessionId") or "")
+            if not session_id:
+                raise RuntimeError("Grok ACP did not return a session id.")
+            prompt_result = self._acp_result(
+                self._acp_request(
+                    proc,
+                    "session/prompt",
+                    {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
+                    stdout_queue,
+                    stderr_queue,
+                    state,
+                    deadline,
+                    execution_token,
+                ),
+                "session/prompt",
+            )
+            stop_reason = str(prompt_result.get("stopReason") or "")
+            if stop_reason in {"cancelled", "refusal"}:
+                state.cli_reported_error = f"Grok ACP stopped: {stop_reason}"
+            state.saw_result = True
+        finally:
+            _safe_close_stdin(proc)
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    _terminate_process_tree(proc)
+            stdout_thread.join(timeout=1)
+            stderr_thread.join(timeout=1)
+            with self._process_lock:
+                if self._active_process is proc:
+                    self._active_process = None
+        self._drain_stream_queue(stdout_queue, state)
+        self._drain_stream_queue(stderr_queue, state)
+        return CliProcessResult(
+            return_code=0 if state.saw_result and not state.cli_reported_error else (proc.returncode or -1),
+            state=state,
+            permission_question=state.permission_question,
+        )
+
+    def _acp_request(
+        self,
+        proc: subprocess.Popen,
+        method: str,
+        params: dict[str, Any],
+        stdout_queue: "queue.Queue[tuple[str, str | None]]",
+        stderr_queue: "queue.Queue[tuple[str, str | None]]",
+        state: CliRunState,
+        deadline: float,
+        execution_token: int,
+    ) -> dict[str, Any]:
+        request_id = f"grok-{uuid4().hex}"
+        self._write_rpc(proc, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        while time.monotonic() <= deadline:
+            self._drain_stream_queue(stdout_queue, state)
+            self._drain_stream_queue(stderr_queue, state)
+            response = state.json_rpc_responses.pop(request_id, None)
+            if response is not None:
+                return response
+            if state.permission_question is not None:
+                question = state.permission_question
+                state.permission_question = None
+                answer = self._automatic_permission_answer(question)
+                if answer is None:
+                    answer = self._wait_for_permission_answer(
+                        question=question,
+                        deadline=deadline,
+                        stdout_queue=stdout_queue,
+                        stderr_queue=stderr_queue,
+                        state=state,
+                        proc=proc,
+                        execution_token=execution_token,
+                    )
+                if not answer:
+                    state.permission_timeout = True
+                    raise RuntimeError(f"Permission answer timed out: {question.text}")
+                self._write_raw(proc, self._permission_payload(answer, [], question))
+            if proc.poll() is not None:
+                raise RuntimeError(state.error or f"Grok ACP exited during {method}.")
+            if self.is_execution_cancelled(execution_token):
+                self._mark_cli_cancelled(state)
+                raise RuntimeError("Grok ACP was interrupted.")
+            time.sleep(CLI_LINE_TIMEOUT_SECONDS)
+        raise subprocess.TimeoutExpired(["grok", "agent", "stdio"], self._timeout_seconds)
+
+    @staticmethod
+    def _acp_result(response: dict[str, Any], method: str) -> dict[str, Any]:
+        if response.get("error"):
+            raise RuntimeError(f"Grok ACP {method} failed: {_message_error_text(response)}")
+        result = response.get("result")
+        return result if isinstance(result, dict) else {}
+
+    @staticmethod
+    def _write_rpc(proc: subprocess.Popen, message: dict[str, Any]) -> None:
+        GrokBuildBackend._write_raw(proc, json.dumps(message, ensure_ascii=False) + "\n")
+
+    @staticmethod
+    def _write_raw(proc: subprocess.Popen, payload: str) -> None:
+        if proc.stdin is None or proc.stdin.closed:
+            raise RuntimeError("Grok ACP stdin is closed.")
+        proc.stdin.write(payload)
+        proc.stdin.flush()
+
+
 @dataclass(frozen=True)
 class CliProcessResult:
     return_code: int
@@ -1677,6 +2051,31 @@ def _codex_app_server_command(command: list[str], config: CliProviderConfig) -> 
             f'model_providers.{provider_id}.wire_api="chat"',
         ):
             _append_owned_option(augmented, policy, "-c", value)
+    return augmented
+
+
+def _grok_acp_command(
+    command: list[str],
+    config: CliProviderConfig,
+    *,
+    permission_mode: str,
+) -> list[str]:
+    policy = GROK_CLI_ARGV_POLICY
+    executable = _registry_executable(command, policy)
+    if not executable:
+        return []
+    augmented = [executable, "--no-auto-update"]
+    _append_owned_option(
+        augmented,
+        policy,
+        "--permission-mode",
+        "plan" if permission_mode == "plan" else "default",
+    )
+    if config.model:
+        _append_owned_option(augmented, policy, "--model", config.model)
+    if config.effort_level:
+        _append_owned_option(augmented, policy, "--reasoning-effort", config.effort_level)
+    augmented.extend(policy.fixed_arguments)
     return augmented
 
 
@@ -1793,7 +2192,15 @@ def _redact_inline_secret(value: str) -> str:
 
 
 def _diagnostic_process_environment(environment: dict[str, str]) -> dict[str, str]:
-    prefixes = ("ANTHROPIC_", "CLAUDE_", "OPENAI_", "LUMINA_", "NO_COLOR", "NODE_NO_WARNINGS")
+    prefixes = (
+        "ANTHROPIC_",
+        "CLAUDE_",
+        "OPENAI_",
+        "XAI_",
+        "LUMINA_",
+        "NO_COLOR",
+        "NODE_NO_WARNINGS",
+    )
     result: dict[str, str] = {}
     for key, value in sorted(environment.items()):
         if not key.upper().startswith(prefixes):
@@ -2026,9 +2433,16 @@ def _external_cli_prompt(request: AgentExecutionRequest, *, workspace_root: Path
         "Run commands from the authorized workspace and do not use a command to mutate paths outside it.",
         "Return a concise summary of what you changed or why you could not complete the task.",
     ]
-    if request.context_prompt.strip():
-        lines.extend(["", "Lumina context:", request.context_prompt.strip()])
-    lines.extend(["", f"Goal: {request.goal}"])
+    if request.task_brief:
+        lines.extend(
+            [
+                "",
+                "Structured task brief:",
+                json.dumps(request.task_brief, ensure_ascii=False, indent=2),
+            ]
+        )
+    else:
+        lines.extend(["", f"Goal: {request.goal}"])
     if request.user_message:
         lines.extend(["", "User message:", request.user_message])
     if request.actions:

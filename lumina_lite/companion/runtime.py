@@ -4,7 +4,8 @@ import logging
 import queue
 import re
 import threading
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,12 +16,7 @@ from lumina_lite.avatar.sprite_player import SpritePlayer
 from lumina_lite.companion.action_executor import AgentAction
 from lumina_lite.companion.agent_control import (
     AGENT_RESULT_RESPONSE_PROTOCOL,
-    AgentOperationRequest,
-    agent_chat_boundary_payload,
-    agent_cli_context_prompt,
-    agent_decision_debug_payload,
     agent_mode_enabled,
-    agent_operation_from_message,
     agent_result_handoff_prompt,
     append_agent_artifact_links,
     ensure_workspace_root,
@@ -34,8 +30,17 @@ from lumina_lite.companion.agent_runtime import (
     AgentRuntimeService,
     default_agent_cli_argv,
 )
-from lumina_lite.companion.agent_task_service import AgentArtifact, AgentTaskResult
-from lumina_lite.companion.assessment import CompanionTurnAssessment, assess_companion_turn
+from lumina_lite.companion.agent_task_manager import AgentTaskManager, AgentTaskWork
+from lumina_lite.companion.agent_task_service import (
+    AgentArtifact,
+    AgentTaskResult,
+    interrupted_task_result,
+)
+from lumina_lite.companion.assessment import (
+    CompanionTurnAssessment,
+    assess_companion_turn,
+    assessment_for_agent_task,
+)
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextPack
 from lumina_lite.companion.events import EventBus, EventType
@@ -57,6 +62,15 @@ from lumina_lite.companion.speech_pipeline import (
     tts_style_for_assessment,
 )
 from lumina_lite.companion.turn_service import TurnService
+from lumina_lite.companion.turn_decision import (
+    TASK_MODE_DECISION_PROTOCOL,
+    TaskBrief,
+    TaskControl,
+    TurnDecision,
+    fallback_chat_decision,
+    parse_turn_decision,
+    turn_decision_debug_payload,
+)
 from lumina_lite.config.ai_connections import (
     profile_supports_cli,
     resolve_cli_provider_config,
@@ -81,6 +95,16 @@ from lumina_lite.providers.types import ProviderRequestError
 
 
 logger = logging.getLogger("lumina_lite.runtime")
+
+
+@dataclass(frozen=True)
+class _BackgroundAgentRequest:
+    task_id: str
+    user_message: str
+    task_brief: TaskBrief
+    assessment: CompanionTurnAssessment
+    parent_trace_id: str
+    origin_turn_id: str
 
 
 class CompanionRuntime:
@@ -124,6 +148,10 @@ class CompanionRuntime:
                 config.agent.auth_mode,
             ),
             permission_mode=config.agent.permission_mode,
+        )
+        self._agent_tasks = AgentTaskManager(
+            events=event_bus,
+            cancel_active_execution=lambda: self._agent_runtime.cancel(),
         )
         self._iteration_agent_runtime = AgentRuntimeService(
             cli_id=config.agent.cli_id,
@@ -255,26 +283,11 @@ class CompanionRuntime:
         session_resume_hint = memory_pack.session_resume_hint() if session_context else ""
         assessment = assess_companion_turn(
             message,
-            agent_enabled=agent_mode_enabled(self.config),
             relationship_context=memory_pack.prompt_relationship_text(),
-            preferences_context=memory_pack.preferences,
-            instructions_context=memory_pack.instructions,
+            user_profile_context=memory_pack.user_profile,
             episodes_context=memory_pack.prompt_episodes_text(),
             session_context=session_context,
         )
-        self._events.publish(EventType.COMPANION_TURN_ASSESSED, assessment.to_event_payload())
-        if session_resume_hint:
-            self._events.publish(
-                EventType.SESSION_RESUME_HINT_BUILT,
-                {
-                    "hint": session_resume_hint,
-                    "source": "recent_episodes",
-                    "session_context": session_context,
-                },
-            )
-        self._events.publish(EventType.EMOTION_CHANGED, {"emotion": assessment.emotion})
-        self._events.publish(EventType.TURN_STATUS, {"status": "thinking", "message": "正在思考"})
-        assessment_motion = self._set_avatar_cue(assessment.avatar_cue)
 
         try:
             if self._turn_cancelled(cancellation_token):
@@ -282,6 +295,11 @@ class CompanionRuntime:
                 return
             memory_command = handle_pending_memory_command(self._memory, message)
             if memory_command is not None:
+                self._activate_turn_assessment(
+                    assessment,
+                    session_resume_hint=session_resume_hint,
+                    session_context=session_context,
+                )
                 self._finish_memory_confirmation_reply(
                     context,
                     message,
@@ -301,6 +319,11 @@ class CompanionRuntime:
                 cli_id=self.config.agent.cli_id,
             )
             if runtime_command is not None:
+                self._activate_turn_assessment(
+                    assessment,
+                    session_resume_hint=session_resume_hint,
+                    session_context=session_context,
+                )
                 if runtime_command.mode is not None or runtime_command.permission_mode is not None:
                     self.update_agent_settings(
                         mode=runtime_command.mode,
@@ -314,38 +337,74 @@ class CompanionRuntime:
                 )
                 return
 
-            agent_decision = None
+            turn_decision: TurnDecision | None = None
+            task_runtime_context = self._agent_tasks.prompt_context()
             if agent_mode_enabled(self.config):
-                if assessment.intent == "agent_request":
-                    agent_decision = self._agent_decision(
-                        context,
-                        message,
-                        assessment,
-                        cancellation_token=cancellation_token,
-                    )
-                else:
-                    self._publish_agent_chat_boundary_debug(assessment)
+                turn_decision = self._decide_task_mode_turn(
+                    context,
+                    message,
+                    assessment,
+                    cancellation_token=cancellation_token,
+                    task_runtime_context=task_runtime_context,
+                )
+                if turn_decision.should_execute:
+                    assessment = assessment_for_agent_task(assessment)
+                self._publish_turn_decision_debug(turn_decision)
+            assessment_motion = self._activate_turn_assessment(
+                assessment,
+                session_resume_hint=session_resume_hint,
+                session_context=session_context,
+            )
             if self._turn_cancelled(cancellation_token):
                 self._events.publish(EventType.TURN_STATUS, {"status": "idle", "message": "已中断"})
                 return
-            if isinstance(agent_decision, AgentOperationRequest):
-                agent_execution_token = self._agent_runtime.prepare_execution()
-                if self._turn_cancelled(cancellation_token):
-                    self._agent_runtime.cancel()
-                    self._events.publish(
-                        EventType.TURN_STATUS,
-                        {"status": "idle", "message": "已中断"},
-                    )
-                    return
-                self._run_agent_operation(
+            if turn_decision is not None and turn_decision.task_control is not None:
+                self._handle_task_control_turn(
                     context,
                     message,
-                    agent_decision,
+                    turn_decision,
                     assessment,
-                    cancellation_token=cancellation_token,
-                    agent_execution_token=agent_execution_token,
                     tts_generation=tts_generation,
                 )
+                return
+            if turn_decision is not None and not turn_decision.should_execute:
+                assistant_reply = strip_emotion_tags(turn_decision.assistant_reply)
+                self._finish_direct_reply(
+                    context,
+                    message,
+                    assistant_reply,
+                    assessment,
+                    task_state=f"task_mode_{turn_decision.route}",
+                )
+                self._queue_speech(
+                    turn_decision.assistant_reply,
+                    tts_generation,
+                    tts_style_for_assessment(assessment),
+                )
+                return
+            if turn_decision is not None and turn_decision.task is not None:
+                acknowledgement = strip_emotion_tags(turn_decision.assistant_reply)
+                task_id = f"task_{uuid4().hex[:12]}"
+                with observability_scope(task_id=task_id):
+                    self._publish_task_acknowledgement(
+                        acknowledgement,
+                        assessment,
+                        task_id=task_id,
+                    )
+                    self._turns.record_turn(context, message, acknowledgement)
+                    self._schedule_memory_curation()
+                    self._queue_speech(
+                        turn_decision.assistant_reply,
+                        tts_generation,
+                        tts_style_for_assessment(assessment),
+                    )
+                    self._enqueue_background_agent_task(
+                        user_message=message,
+                        task_brief=turn_decision.task,
+                        assessment=assessment,
+                        task_id=task_id,
+                    )
+                self._events.publish(EventType.TURN_STATUS, {"status": "idle", "message": "完成"})
                 return
             assistant_raw = ""
             assistant_message = ""
@@ -355,6 +414,7 @@ class CompanionRuntime:
                 context,
                 message,
                 assessment=assessment,
+                runtime_context=task_runtime_context,
                 should_stop=lambda: self._turn_cancelled(cancellation_token),
                 on_context_pack=lambda pack: self._publish_context_pack_debug(
                     pack,
@@ -423,7 +483,6 @@ class CompanionRuntime:
     def interrupt(self) -> None:
         self._cancel_turns()
         self._stop_llm()
-        self._agent_runtime.cancel()
         self._invalidate_tts()
         self._events.publish(EventType.TURN_STATUS, {"status": "idle", "message": "已中断"})
         self._avatar.set_state("idle")
@@ -467,6 +526,7 @@ class CompanionRuntime:
             self._shutdown_event.set()
         self._cancel_turns()
         self._stop_llm()
+        self._agent_tasks.shutdown()
         self._agent_runtime.cancel()
         self._iteration_agent_runtime.cancel()
         self.cancel_audio()
@@ -562,6 +622,7 @@ class CompanionRuntime:
             "turn_count": self._turn_count,
             "turn_active": self._turn_active.is_set(),
             "stt_session_active": self.stt_session_active(),
+            "active_agent_tasks": self._agent_tasks.active_snapshots(),
             "capabilities": self.capability_snapshot(),
             "setup": self.setup_snapshot(),
             "memory": {
@@ -576,12 +637,11 @@ class CompanionRuntime:
         pack = self._memory.build_memory_context_pack("")
         return {
             "context": pack.full_text(),
-            "profile": pack.profile,
+            "user_profile": pack.user_profile,
+            "character_profile": pack.character_profile,
             "relationship": pack.relationship,
             "relationship_summary": pack.relationship_summary,
             "relationship_card": pack.relationship_card,
-            "preferences": pack.preferences,
-            "instructions": pack.instructions,
             "episodes": pack.episodes,
             "recent_episodes": pack.recent_episodes,
             "session_resume_hint": pack.session_resume_hint(),
@@ -602,6 +662,8 @@ class CompanionRuntime:
         return self._memory.history_for_date(day)
 
     def clear_conversation_history(self) -> int:
+        if self._agent_tasks.active_snapshots():
+            raise RuntimeError("Conversation history cannot be cleared while a background task is active.")
         if not self._turn_lock.acquire(blocking=False):
             raise RuntimeError("Conversation history cannot be cleared while a turn is running.")
         try:
@@ -747,7 +809,19 @@ class CompanionRuntime:
         return self._agent_runtime.run_actions(goal=goal.strip(), actions=actions)
 
     def answer_agent_permission(self, question_id: str, answer: str) -> bool:
-        return self._agent_runtime.answer_permission(question_id, answer)
+        accepted = self._agent_runtime.answer_permission(question_id, answer)
+        if accepted:
+            self._agent_tasks.permission_answered()
+        return accepted
+
+    def active_agent_tasks(self) -> list[dict[str, object]]:
+        return self._agent_tasks.active_snapshots()
+
+    def cancel_agent_task(self, task_id: str = "") -> bool:
+        return self._agent_tasks.cancel(task_id)
+
+    def wait_for_agent_tasks(self, timeout: float | None = None) -> bool:
+        return self._agent_tasks.wait_for_idle(timeout)
 
     def update_app_language(self, language: str) -> None:
         self.apply_config_patch({"app": {"language": language}}, persist=False)
@@ -785,8 +859,21 @@ class CompanionRuntime:
 
     def _apply_config_patch_locked(self, patch: dict[str, object], *, persist: bool) -> Path | None:
         previous = self.config
+        if self._agent_tasks.active_snapshots() and _patch_affects_background_services(patch):
+            raise RuntimeError(
+                "Execution, provider, or memory settings cannot change while a background task is active."
+            )
         next_config = self._config_service.update(patch, persist=persist)
-        agent_changed = next_config.agent != previous.agent
+        agent_execution_changed = any(
+            (
+                next_config.agent.workspace_root != previous.agent.workspace_root,
+                next_config.agent.cli_id != previous.agent.cli_id,
+                next_config.agent.auth_mode != previous.agent.auth_mode,
+                next_config.agent.permission_mode != previous.agent.permission_mode,
+                next_config.agent.command_timeout_seconds
+                != previous.agent.command_timeout_seconds,
+            )
+        )
         ai_changed = next_config.ai != previous.ai
         providers_changed = next_config.providers != previous.providers
         memory_changed = next_config.memory != previous.memory
@@ -840,7 +927,7 @@ class CompanionRuntime:
                 provider=self._providers.llm,
                 llm_lock=self._providers.llm_lock,
             )
-        if agent_changed or ai_changed or memory_changed:
+        if agent_execution_changed or ai_changed or memory_changed:
             self._replace_agent_runtimes()
         if character_changed or display_name_changed:
             self._avatar.set_state("idle")
@@ -908,8 +995,20 @@ class CompanionRuntime:
             auth_mode=auth_mode if auth_mode is not None else current.auth_mode,
             permission_mode=permission_mode if permission_mode is not None else current.permission_mode,
         )
+        execution_settings_changed = any(
+            (
+                next_agent.workspace_root != current.workspace_root,
+                next_agent.cli_id != current.cli_id,
+                next_agent.auth_mode != current.auth_mode,
+                next_agent.permission_mode != current.permission_mode,
+                next_agent.command_timeout_seconds != current.command_timeout_seconds,
+            )
+        )
+        if execution_settings_changed and self._agent_tasks.active_snapshots():
+            raise RuntimeError("Agent execution settings cannot change while a background task is active.")
         self._config_service.update({"agent": next_agent.__dict__}, persist=False)
-        self._replace_agent_runtimes()
+        if execution_settings_changed:
+            self._replace_agent_runtimes()
 
     def _replace_agent_runtimes(self) -> None:
         self._agent_runtime.cancel()
@@ -945,27 +1044,66 @@ class CompanionRuntime:
         )
         self._project_iteration = ProjectIterationService(agent_runtime=self._iteration_agent_runtime)
 
-    def _agent_decision(
+    def _decide_task_mode_turn(
         self,
         context: CompanionContext,
         message: str,
         assessment: CompanionTurnAssessment,
         *,
         cancellation_token: int,
-    ) -> AgentOperationRequest | None:
-        del context, assessment
+        task_runtime_context: str,
+    ) -> TurnDecision:
         if self._turn_cancelled(cancellation_token):
-            return None
-        decision = agent_operation_from_message(message)
-        source = "explicit_command" if decision is not None else "execution_cli"
-        if decision is None:
-            decision = AgentOperationRequest(goal=message.strip(), actions=[])
-        self._publish_agent_decision_debug(
-            decision,
-            source=source,
-            raw_decision="",
+            return fallback_chat_decision("", reason="turn_cancelled")
+        system_prompt = "\n\n".join(
+            (self._effective_system_prompt(), TASK_MODE_DECISION_PROTOCOL)
         )
-        return decision
+        pack = self._turns.build_context_pack(
+            message,
+            assessment=assessment,
+            system_prompt=system_prompt,
+            runtime_context=task_runtime_context,
+        )
+        pack = replace(
+            pack,
+            request_purpose="task_mode_decision",
+            capability_boundary=(
+                "当前处于任务模式。你只负责生成结构化 TurnDecision；是否执行由 route 决定，"
+                "真正的本地操作仍由 CompanionRuntime 和授权 CLI 完成。"
+            ),
+        )
+        self._publish_context_pack_debug(pack, assessment, phase="task_mode_decision")
+        raw = self._turns.generate_reply(
+            context,
+            pack,
+            should_stop=lambda: self._turn_cancelled(cancellation_token),
+        )
+        try:
+            return parse_turn_decision(raw)
+        except (ValueError, TypeError) as exc:
+            logger.warning("TURN DECISION PARSE FAILED | reason=%s", exc)
+            return fallback_chat_decision(raw, reason=str(exc))
+
+    def _activate_turn_assessment(
+        self,
+        assessment: CompanionTurnAssessment,
+        *,
+        session_resume_hint: str,
+        session_context: str,
+    ) -> str:
+        self._events.publish(EventType.COMPANION_TURN_ASSESSED, assessment.to_event_payload())
+        if session_resume_hint:
+            self._events.publish(
+                EventType.SESSION_RESUME_HINT_BUILT,
+                {
+                    "hint": session_resume_hint,
+                    "source": "recent_episodes",
+                    "session_context": session_context,
+                },
+            )
+        self._events.publish(EventType.EMOTION_CHANGED, {"emotion": assessment.emotion})
+        self._events.publish(EventType.TURN_STATUS, {"status": "thinking", "message": "正在思考"})
+        return self._set_avatar_cue(assessment.avatar_cue)
 
     def _finish_memory_confirmation_reply(
         self,
@@ -997,6 +1135,8 @@ class CompanionRuntime:
         user_message: str,
         assistant_message: str,
         assessment: CompanionTurnAssessment,
+        *,
+        task_state: str = "direct_reply",
     ) -> None:
         self._events.publish(EventType.ASSISTANT_MESSAGE_STARTED, {})
         self._events.publish(
@@ -1009,113 +1149,228 @@ class CompanionRuntime:
             text=assistant_message,
             assessment=assessment,
             avatar_motion=self._set_avatar_cue(assessment.avatar_cue),
-            task_state="direct_reply",
+            task_state=task_state,
         )
         self._events.publish(EventType.TURN_STATUS, {"status": "idle", "message": "完成"})
 
-    def _run_agent_operation(
+    def _publish_task_acknowledgement(
         self,
-        context: CompanionContext,
-        user_message: str,
-        request: AgentOperationRequest,
+        acknowledgement: str,
         assessment: CompanionTurnAssessment,
         *,
-        cancellation_token: int,
-        agent_execution_token: int,
-        tts_generation: int,
-    ) -> str | None:
-        task_id = f"task_{uuid4().hex[:12]}"
-        with observability_scope(task_id=task_id, operation="agent_task"):
-            return self._run_agent_operation_traced(
-                context,
-                user_message,
-                request,
-                assessment,
-                cancellation_token=cancellation_token,
-                agent_execution_token=agent_execution_token,
-                task_id=task_id,
-                tts_generation=tts_generation,
-            )
-
-    def _run_agent_operation_traced(
-        self,
-        context: CompanionContext,
-        user_message: str,
-        request: AgentOperationRequest,
-        assessment: CompanionTurnAssessment,
-        *,
-        cancellation_token: int,
-        agent_execution_token: int,
-        task_id: str,
-        tts_generation: int,
-    ) -> str | None:
-        if self._turn_cancelled(cancellation_token) or self._agent_runtime.is_execution_cancelled(
-            agent_execution_token
-        ):
-            return None
-        self._events.publish(EventType.ASSISTANT_MESSAGE_STARTED, {})
-        agent_context = agent_cli_context_prompt(
-            self._turns.build_context_pack(user_message, assessment=assessment),
-            system_prompt=self._effective_system_prompt(),
+        task_id: str = "",
+    ) -> None:
+        self._events.publish(
+            EventType.ASSISTANT_MESSAGE_STARTED,
+            {"phase": "task_ack", "task_id": task_id},
         )
-        if self._turn_cancelled(cancellation_token):
-            self._agent_runtime.cancel()
-        if self._turn_cancelled(cancellation_token) or self._agent_runtime.is_execution_cancelled(
-            agent_execution_token
-        ):
-            self._events.publish(EventType.ASSISTANT_MESSAGE_INTERRUPTED, {"content": ""})
-            self._events.publish(EventType.TURN_STATUS, {"status": "idle", "message": "已中断"})
-            return None
-        task_result = self._agent_runtime.run(
-            AgentExecutionRequest(
-                goal=request.goal,
-                task_id=task_id,
-                user_message=user_message,
-                actions=request.actions,
-                context_prompt=agent_context,
-            ),
-            execution_token=agent_execution_token,
-        )
-        if (
-            task_result.interrupted
-            or self._turn_cancelled(cancellation_token)
-            or self._agent_runtime.is_execution_cancelled(agent_execution_token)
-        ):
-            self._events.publish(EventType.ASSISTANT_MESSAGE_INTERRUPTED, {"content": ""})
-            self._events.publish(EventType.TURN_STATUS, {"status": "idle", "message": "已中断"})
-            return None
-        assistant_speech, assistant_message, response_motion = self._agent_companion_reply(
-            context,
-            user_message,
-            task_result,
-            assessment,
-            cancellation_token=cancellation_token,
-        )
-        if self._turn_cancelled(cancellation_token):
-            self._events.publish(EventType.ASSISTANT_MESSAGE_INTERRUPTED, {"content": ""})
-            self._events.publish(EventType.TURN_STATUS, {"status": "idle", "message": "已中断"})
-            return None
-        display_message = append_agent_artifact_links(assistant_message, task_result)
         self._events.publish(
             EventType.ASSISTANT_MESSAGE_DELTA,
-            {"content": display_message, "delta": display_message},
+            {
+                "content": acknowledgement,
+                "delta": acknowledgement,
+                "phase": "task_ack",
+                "task_id": task_id,
+            },
         )
-        self._turns.record_turn(context, user_message, display_message)
-        self._schedule_memory_curation()
         self._publish_assistant_finished(
-            text=display_message,
+            text=acknowledgement,
             assessment=assessment,
-            avatar_motion=response_motion or self._set_avatar_cue(assessment.avatar_cue),
-            task_state="agent_completed" if task_result.ok else "agent_failed",
-            artifacts=task_result.artifacts,
+            avatar_motion=self._set_avatar_cue(assessment.avatar_cue),
+            task_state="agent_acknowledged",
+            message_phase="task_ack",
+            task_id=task_id,
         )
-        self._events.publish(EventType.TURN_STATUS, {"status": "idle", "message": "完成"})
+
+    def _handle_task_control_turn(
+        self,
+        context: CompanionContext,
+        user_message: str,
+        decision: TurnDecision,
+        assessment: CompanionTurnAssessment,
+        *,
+        tts_generation: int,
+    ) -> None:
+        control = decision.task_control
+        if control is None:
+            return
+        reply = strip_emotion_tags(decision.assistant_reply)
+        task_id = control.task_id
+        snapshot = self._agent_tasks.snapshot(task_id)
+
+        if control.action == "cancel":
+            if not self._agent_tasks.cancel(task_id):
+                reply = "那个任务已经不在执行了，不需要再停。"
+        elif control.action == "respond_permission":
+            question_id = str((snapshot or {}).get("permission_question_id") or "")
+            options = {
+                str(value)
+                for value in (snapshot or {}).get("permission_options") or []
+            }
+            if (
+                not question_id
+                or control.permission_answer not in options
+                or not self.answer_agent_permission(question_id, control.permission_answer)
+            ):
+                reply = "这个授权问题已经失效了，或者没有你说的那个选项。"
+        elif control.action == "follow_up":
+            follow_up = control.follow_up_task
+            if follow_up is None:
+                reply = "你想追加的内容还不够明确，再告诉我具体要接着做什么吧。"
+            else:
+                follow_up_id = f"task_{uuid4().hex[:12]}"
+                with observability_scope(task_id=follow_up_id):
+                    self._publish_task_acknowledgement(
+                        reply,
+                        assessment,
+                        task_id=follow_up_id,
+                    )
+                    self._turns.record_turn(context, user_message, reply)
+                    self._schedule_memory_curation()
+                    self._queue_speech(
+                        decision.assistant_reply,
+                        tts_generation,
+                        tts_style_for_assessment(assessment),
+                    )
+                    self._enqueue_background_agent_task(
+                        user_message=user_message,
+                        task_brief=follow_up,
+                        assessment=assessment_for_agent_task(assessment),
+                        task_id=follow_up_id,
+                    )
+                self._events.publish(EventType.TURN_STATUS, {"status": "idle", "message": "完成"})
+                return
+        elif control.action == "status" and snapshot is None:
+            reply = "现在没有还在执行的任务，刚才那件事已经结束了。"
+
+        self._finish_direct_reply(
+            context,
+            user_message,
+            reply,
+            assessment,
+            task_state=f"task_control_{control.action}",
+        )
         self._queue_speech(
-            assistant_speech,
+            reply,
             tts_generation,
             tts_style_for_assessment(assessment),
         )
-        return assistant_speech
+
+    def _enqueue_background_agent_task(
+        self,
+        *,
+        user_message: str,
+        task_brief: TaskBrief,
+        assessment: CompanionTurnAssessment,
+        task_id: str = "",
+    ) -> str:
+        observation = current_observability_context()
+        request = _BackgroundAgentRequest(
+            task_id=task_id or f"task_{uuid4().hex[:12]}",
+            user_message=user_message,
+            task_brief=task_brief,
+            assessment=assessment,
+            parent_trace_id=observation.trace_id,
+            origin_turn_id=observation.turn_id,
+        )
+        self._agent_tasks.submit(
+            AgentTaskWork(
+                task_id=request.task_id,
+                goal=task_brief.goal,
+                runner=lambda: self._execute_background_agent_task(request),
+                on_finished=lambda result: self._finish_background_agent_task(request, result),
+            )
+        )
+        return request.task_id
+
+    def _execute_background_agent_task(
+        self,
+        request: _BackgroundAgentRequest,
+    ) -> AgentTaskResult:
+        with observability_scope(
+            trace_id=new_trace_id("trace_agent_task"),
+            parent_trace_id=request.parent_trace_id,
+            session_id=self._session_id,
+            turn_id=request.origin_turn_id,
+            task_id=request.task_id,
+            operation="agent_task_execution",
+        ):
+            if self._agent_tasks.is_cancel_requested(request.task_id):
+                return interrupted_task_result(request.task_brief.goal)
+            execution_token = self._agent_runtime.prepare_execution()
+            if self._agent_tasks.is_cancel_requested(request.task_id):
+                self._agent_runtime.cancel()
+                return interrupted_task_result(request.task_brief.goal)
+            return self._agent_runtime.run(
+                AgentExecutionRequest(
+                    goal=request.task_brief.goal,
+                    task_id=request.task_id,
+                    user_message=request.user_message,
+                    actions=None,
+                    task_brief=request.task_brief.to_dict(),
+                ),
+                execution_token=execution_token,
+            )
+
+    def _finish_background_agent_task(
+        self,
+        request: _BackgroundAgentRequest,
+        task_result: AgentTaskResult,
+    ) -> None:
+        should_stop = lambda: (
+            self._shutdown_event.is_set()
+            or self._agent_tasks.is_cancel_requested(request.task_id)
+        )
+        if task_result.interrupted or should_stop():
+            return
+        with observability_scope(
+            trace_id=new_trace_id("trace_agent_result"),
+            parent_trace_id=request.parent_trace_id,
+            session_id=self._session_id,
+            turn_id=new_turn_id(),
+            task_id=request.task_id,
+            operation="agent_task_result",
+        ):
+            context = self._context()
+            assistant_speech, assistant_message, response_motion = self._agent_companion_reply(
+                context,
+                request.user_message,
+                task_result,
+                request.assessment,
+                should_stop=should_stop,
+            )
+            if should_stop():
+                return
+            display_message = append_agent_artifact_links(assistant_message, task_result)
+            self._events.publish(
+                EventType.ASSISTANT_MESSAGE_STARTED,
+                {"phase": "task_result", "task_id": request.task_id},
+            )
+            self._events.publish(
+                EventType.ASSISTANT_MESSAGE_DELTA,
+                {
+                    "content": display_message,
+                    "delta": display_message,
+                    "phase": "task_result",
+                    "task_id": request.task_id,
+                },
+            )
+            self._turns.record_turn(context, "", display_message)
+            self._schedule_memory_curation()
+            self._publish_assistant_finished(
+                text=display_message,
+                assessment=request.assessment,
+                avatar_motion=response_motion or self._set_avatar_cue(request.assessment.avatar_cue),
+                task_state="agent_completed" if task_result.ok else "agent_failed",
+                artifacts=task_result.artifacts,
+                message_phase="task_result",
+                task_id=request.task_id,
+            )
+            self._queue_speech(
+                assistant_speech,
+                self._current_tts_generation(),
+                tts_style_for_assessment(request.assessment),
+            )
 
     def _agent_companion_reply(
         self,
@@ -1124,7 +1379,7 @@ class CompanionRuntime:
         task_result: AgentTaskResult,
         assessment: CompanionTurnAssessment,
         *,
-        cancellation_token: int,
+        should_stop: Callable[[], bool],
     ) -> tuple[str, str, str]:
         fallback = format_agent_companion_fallback(task_result)
         provider_id = str(getattr(self._providers.llm, "provider_id", ""))
@@ -1151,7 +1406,7 @@ class CompanionRuntime:
             raw = self._turns.generate_reply(
                 context,
                 pack,
-                should_stop=lambda: self._turn_cancelled(cancellation_token),
+                should_stop=should_stop,
             ).strip()
         except Exception:
             logger.exception("AGENT RESULT RESPONSE FAILED; using deterministic fallback")
@@ -1172,6 +1427,8 @@ class CompanionRuntime:
         avatar_motion: str,
         task_state: str,
         artifacts: tuple[AgentArtifact, ...] = (),
+        message_phase: str = "final",
+        task_id: str = "",
     ) -> None:
         response = CompanionResponse(
             text=text,
@@ -1184,6 +1441,8 @@ class CompanionRuntime:
             task_state=task_state,
             assessment=assessment.to_event_payload(),
             artifacts=[artifact.to_dict() for artifact in artifacts],
+            message_phase=message_phase,
+            task_id=task_id,
         )
         self._events.publish(EventType.ASSISTANT_MESSAGE_FINISHED, response.to_event_payload())
 
@@ -1296,20 +1555,11 @@ class CompanionRuntime:
             _context_pack_debug_payload(pack, assessment=assessment, phase=phase),
         )
 
-    def _publish_agent_decision_debug(
-        self,
-        decision: AgentOperationRequest | None,
-        *,
-        source: str,
-        raw_decision: str,
-    ) -> None:
+    def _publish_turn_decision_debug(self, decision: TurnDecision) -> None:
         self._events.publish(
             EventType.AGENT_DECISION_MADE,
-            agent_decision_debug_payload(decision, source=source, raw_decision=raw_decision),
+            turn_decision_debug_payload(decision),
         )
-
-    def _publish_agent_chat_boundary_debug(self, assessment: CompanionTurnAssessment) -> None:
-        self._events.publish(EventType.AGENT_DECISION_MADE, agent_chat_boundary_payload(assessment))
 
     def _queue_speech(self, text: str, generation: int, style: str) -> None:
         if self._shutdown_event.is_set():
@@ -1444,6 +1694,15 @@ class CompanionRuntime:
             )
 
 
+def _patch_affects_background_services(patch: dict[str, object]) -> bool:
+    if any(key in patch for key in ("ai", "providers", "memory")):
+        return True
+    agent_patch = patch.get("agent")
+    if not isinstance(agent_patch, dict):
+        return False
+    return any(key != "mode" for key in agent_patch)
+
+
 def _context_pack_debug_payload(
     pack: ContextPack,
     *,
@@ -1458,10 +1717,9 @@ def _context_pack_debug_payload(
     sections = {
         "recent_turns": pack.conversation_text(),
         "continuity_context": pack.continuity_context,
-        "profile_context": pack.profile_context,
+        "user_profile_context": pack.user_profile_context,
+        "character_profile_context": pack.character_profile_context,
         "relationship_context": pack.relationship_context,
-        "preferences_context": pack.preferences_context,
-        "instructions_context": pack.instructions_context,
         "episodes_context": pack.episodes_context,
         "companion_state": pack.companion_state,
         "capability_boundary": pack.capability_boundary,

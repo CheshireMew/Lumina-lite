@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from lumina_lite.companion.context import CompanionContext
+from lumina_lite.memory.evidence import MemoryEvidence, normalize_memory_evidence
 from lumina_lite.memory.indexer import (
     MarkdownMemoryIndex,
     MemoryFileStamp,
@@ -19,7 +20,7 @@ from lumina_lite.memory.indexer import (
 MEMORY_HEADER_PREFIX = "<!-- lumina-memory: "
 MEMORY_HEADER_SUFFIX = " -->"
 MEMORY_ENTRY_SEPARATOR = "\n\n---\n\n"
-MEMORY_CATEGORIES = {"profile", "relationship", "preference", "instruction", "episode"}
+MEMORY_CATEGORIES = {"profile", "relationship", "preference", "instruction", "character", "episode"}
 MEMORY_STATUSES = {"active", "pending", "archived"}
 EPISODE_TYPES = {"common_experience"}
 
@@ -92,12 +93,14 @@ class MarkdownMemoryStore:
             "relationship": [],
             "preferences": [],
             "instructions": [],
+            "character": [],
         }
         key_for_category = {
             "profile": "profile",
             "relationship": "relationship",
             "preference": "preferences",
             "instruction": "instructions",
+            "character": "character",
         }
         current = snapshot or self.read_snapshot()
         for item in current.items:
@@ -295,6 +298,7 @@ class MarkdownMemoryStore:
         confidence: float = 1.0,
         status: str = "active",
         episode_type: str = "",
+        evidence: tuple[MemoryEvidence, ...] = (),
         created_at: datetime,
     ) -> str:
         safe_category = _safe_category(category)
@@ -317,6 +321,7 @@ class MarkdownMemoryStore:
                     episode_type
                     or _infer_episode_type(category=safe_category, source=source, content=content)
                 ),
+                "evidence": [item.to_dict() for item in normalize_memory_evidence(evidence)],
                 "created_at": unique_created_at.isoformat(),
             }
             self._write_memory_file(path, metadata, content)
@@ -339,11 +344,21 @@ class MarkdownMemoryStore:
     def update_memory_item_status(self, memory_id: str, status: str) -> bool:
         return self._update_memory_item(memory_id, status=_safe_memory_status(status))
 
-    def update_memory_item_content(self, memory_id: str, content: str) -> bool:
+    def update_memory_item_content(
+        self,
+        memory_id: str,
+        content: str,
+        *,
+        evidence: tuple[MemoryEvidence, ...],
+    ) -> bool:
         next_content = content.strip()
         if not next_content:
             return False
-        return self._update_memory_item(memory_id, content=next_content)
+        return self._update_memory_item(
+            memory_id,
+            content=next_content,
+            evidence=evidence,
+        )
 
     def _update_memory_item(
         self,
@@ -351,6 +366,7 @@ class MarkdownMemoryStore:
         *,
         status: str | None = None,
         content: str | None = None,
+        evidence: tuple[MemoryEvidence, ...] | None = None,
     ) -> bool:
         target_id = memory_id.strip()
         if not _valid_memory_id(target_id):
@@ -369,10 +385,13 @@ class MarkdownMemoryStore:
                 "source": current.source,
                 "confidence": current.confidence,
                 "episode_type": current.episode_type,
+                "evidence": [item.to_dict() for item in current.evidence],
                 "created_at": current.created_at,
             }
             if status is not None:
                 metadata["status"] = status
+            if evidence is not None:
+                metadata["evidence"] = [item.to_dict() for item in normalize_memory_evidence(evidence)]
             self._write_memory_file(path, metadata, content if content is not None else current.content)
             item = self._read_memory_file(path)
             if item is None:
@@ -483,7 +502,7 @@ class MarkdownMemoryStore:
             return []
         return sorted(self.items_dir.glob("*/*.md"))
 
-    def _read_memory_file(self, path: Path) -> dict[str, str] | None:
+    def _read_memory_file(self, path: Path) -> dict[str, Any] | None:
         try:
             text = path.read_text(encoding="utf-8")
         except OSError:
@@ -508,6 +527,7 @@ class MarkdownMemoryStore:
             "source": str(raw.get("source") or "manual"),
             "confidence": str(raw.get("confidence") if raw.get("confidence") is not None else 1.0),
             "episode_type": _safe_episode_type(str(raw.get("episode_type") or "")),
+            "evidence": [item.to_dict() for item in normalize_memory_evidence(raw.get("evidence"))],
             "created_at": str(raw.get("created_at") or ""),
             "content": content.strip(),
         }

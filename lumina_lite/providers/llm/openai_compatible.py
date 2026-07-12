@@ -270,10 +270,9 @@ class OpenAICompatibleLLMProvider:
             f"当前用户名：{context.user_name}",
         ]
         memory_sections = [
-            ("用户画像", pack.profile_context),
+            ("用户画像（由用户事实派生）", pack.user_profile_context),
+            ("角色成长画像（由长期互动派生）", pack.character_profile_context),
             ("关系状态", pack.relationship_context),
-            ("用户偏好", pack.preferences_context),
-            ("长期指令", pack.instructions_context),
             ("相关事件", pack.episodes_context),
         ]
         structured_memory = "\n\n".join(

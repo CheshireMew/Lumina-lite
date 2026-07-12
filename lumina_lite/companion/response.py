@@ -15,6 +15,8 @@ class CompanionResponse:
     task_state: str = "chat_completed"
     assessment: dict[str, object] = field(default_factory=dict)
     artifacts: list[dict[str, str]] = field(default_factory=list)
+    message_phase: str = "final"
+    task_id: str = ""
 
     def to_event_payload(self) -> dict[str, object]:
         return {
@@ -29,6 +31,8 @@ class CompanionResponse:
             "task_state": self.task_state,
             "assessment": dict(self.assessment),
             "artifacts": [dict(item) for item in self.artifacts],
+            "message_phase": self.message_phase,
+            "task_id": self.task_id,
             "relationship_state": _relationship_state(self.assessment),
         }
 

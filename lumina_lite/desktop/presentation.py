@@ -322,22 +322,6 @@ def config_recovery_notice_text(payload: dict[str, object], tr: Translator) -> s
     return "\n".join(lines)
 
 
-def agent_boundary_text(payload: dict[str, object], tr: Translator) -> str:
-    if str(payload.get("source") or "") != "agent_boundary":
-        return ""
-    reason = str(payload.get("reason") or "")
-    intent = str(payload.get("intent") or "chat")
-    reason_key = {
-        "ordinary_chat_not_sent_to_execution_cli": "main.agent_boundary.reason.ordinary_chat",
-    }.get(reason, "main.agent_boundary.reason.unknown")
-    return "\n".join(
-        [
-            tr.t("main.agent_boundary.title"),
-            tr.t(reason_key, intent=intent),
-        ]
-    )
-
-
 def setup_check_text(payload: dict[str, object], tr: Translator) -> str:
     missing: list[str] = []
     tools = payload.get("tools")

@@ -21,6 +21,7 @@ class EventType(str, Enum):
     AGENT_TASK_FINISHED = "agent_task_finished"
     AGENT_TASK_PLAN_CREATED = "agent_task_plan_created"
     AGENT_TASK_STARTED = "agent_task_started"
+    AGENT_TASK_STATUS_CHANGED = "agent_task_status_changed"
     ASSISTANT_MESSAGE_DELTA = "assistant_message_delta"
     ASSISTANT_MESSAGE_FINISHED = "assistant_message_finished"
     ASSISTANT_MESSAGE_INTERRUPTED = "assistant_message_interrupted"

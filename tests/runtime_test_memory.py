@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from lumina_lite.memory.evidence import MemoryEvidence
 from tests.runtime_test_support import *  # noqa: F403
 
 
@@ -47,9 +48,8 @@ def test_assessment_relationship_contract_keeps_direct_progress_warm() -> None:
 
     assessment = assess_companion_turn(
         "我现在很焦虑，别安慰我，直接告诉我下一步怎么做。",
-        agent_enabled=False,
         relationship_context="关系定位：用户希望夜希像长期伙伴，Lumina Lite 的目标是有记忆、有温度的 AI 虚拟伴侣。",
-        preferences_context="用户偏好：默认用中文直接说重点。",
+        user_profile_context="互动偏好：\n- 用户偏好：默认用中文直接说重点。",
     )
     prompt_section = assessment.to_prompt_section()
 
@@ -70,10 +70,8 @@ def test_assessment_derives_relationship_state_from_memory_context() -> None:
 
     assessment = assess_companion_turn(
         "下一步怎么做？",
-        agent_enabled=False,
         relationship_context="关系定位：用户希望夜希像长期伙伴，Lumina Lite 的目标是有记忆、有温度的 AI 虚拟伴侣。",
-        preferences_context="用户偏好：默认用中文直接说重点。",
-        instructions_context="长期互动指令：重要任务先解释边界。",
+        user_profile_context="互动偏好：\n- 用户偏好：默认用中文直接说重点。\n\n长期约定：\n- 长期互动指令：重要任务先解释边界。",
     )
     prompt_section = assessment.to_prompt_section()
 
@@ -94,7 +92,6 @@ def test_assessment_turns_interaction_feedback_memory_into_contract() -> None:
 
     assessment = assess_companion_turn(
         "下一步具体怎么做？",
-        agent_enabled=False,
         relationship_context=("相处反馈：你刚才太像工单了\n相处反馈：没有接住我的状态\n相处反馈：有点冷"),
     )
     prompt_section = assessment.to_prompt_section()
@@ -114,7 +111,6 @@ def test_assessment_marks_new_session_resume_without_claiming_presence() -> None
 
     assessment = assess_companion_turn(
         "我们现在做到哪了？",
-        agent_enabled=False,
         episodes_context="共同任务摘要:\n- 完成了什么: 整理项目状态\n- 下一步: 继续修正记忆体验。",
         session_context="new_session_recent_memory",
     )
@@ -224,7 +220,7 @@ def test_runtime_does_not_curate_memory_after_single_completed_turn(tmp_path: Pa
 
     pack = memory.build_memory_context_pack("长期伙伴")
     assert pack.full_text() == ""
-    assert pack.instructions == ""
+    assert pack.user_profile == ""
     assert memory.list_memory_items() == []
     assert finished_payloads[-1]["content"] == "我在。"
     assert finished_payloads[-1]["text"] == "我在。"
@@ -387,10 +383,10 @@ def test_runtime_memory_snapshot_exposes_structured_sections(tmp_path: Path) -> 
     assert "相处约定：" in snapshot["relationship_card"]
     assert "整理项目状态" in snapshot["session_resume_hint"]
     assert "mem_" not in snapshot["session_resume_hint"]
-    assert "中文和直接回答" in snapshot["preferences"]
+    assert "中文和直接回答" in snapshot["user_profile"]
     assert "长期伙伴" in snapshot["context"]
     assert "中文和直接回答" in snapshot["context"]
-    assert snapshot["profile"] == ""
+    assert "用户事实" not in snapshot["user_profile"]
 
 
 def test_memory_dialog_hides_markdown_metadata_in_readable_sections() -> None:
@@ -429,7 +425,8 @@ def test_memory_dialog_formats_relationship_summary_separately() -> None:
 
     snapshot = {
         "context": "",
-        "profile": "",
+        "user_profile": "",
+        "character_profile": "",
         "relationship_card": "关系角色：长期伙伴\n关系阶段：已建立\n共同重点：把 Lumina Lite 建成有记忆、有温度的 AI 虚拟伴侣。",
         "relationship_summary": "共同目标:\n- 把 Lumina Lite 建成有记忆、有温度的 AI 虚拟伴侣。",
         "relationship": """
@@ -441,8 +438,6 @@ def test_memory_dialog_formats_relationship_summary_separately() -> None:
 
 共同目标：把 Lumina Lite 建成有记忆、有温度的 AI 虚拟伴侣。
 """,
-        "preferences": "",
-        "instructions": "",
         "recent_episodes": "",
         "episodes": "",
     }
@@ -542,10 +537,9 @@ def test_memory_dialog_formats_recent_episodes_as_separate_snapshot_section() ->
     from lumina_lite.desktop.memory_presentation import format_memory_snapshot
 
     snapshot = {
-        "profile": "",
+        "user_profile": "",
+        "character_profile": "",
         "relationship": "",
-        "preferences": "",
-        "instructions": "",
         "session_resume_hint": "整理项目状态；下一步：继续推进。",
         "recent_episodes": """
 ## 2026-07-08 12:00 | episode | confidence: 0.90
@@ -738,8 +732,8 @@ def test_control_window_formats_all_context_pack_phases_in_turn_state_history() 
             ],
             "agent_decisions": [
                 {
-                    "source": "execution_cli",
-                    "mode": "agent",
+                    "source": "chat_model",
+                    "mode": "task",
                     "goal": "创建计划文件",
                     "action_count": 1,
                     "tools": ["write_text"],
@@ -846,7 +840,7 @@ def test_memory_context_and_lists_reuse_one_markdown_snapshot(tmp_path: Path, mo
     pack = memory.build_memory_context_pack("Markdown")
     items = memory.list_memory_items()
 
-    assert "第 1 条 Markdown 记忆" in pack.profile
+    assert "第 1 条 Markdown 记忆" in pack.user_profile
     assert "第 2 条 Markdown 记忆" in pack.relationship
     assert "第 3 条 Markdown 记忆" in pack.episodes
     assert len(items) == 3
@@ -879,7 +873,7 @@ def test_fresh_memory_store_reads_current_persistent_index_without_reparsing_mar
 
     pack = second_memory.build_memory_context_pack("中文")
 
-    assert "默认使用中文" in pack.preferences
+    assert "默认使用中文" in pack.user_profile
 
 
 def test_external_markdown_edit_invalidates_snapshot_and_derived_index(tmp_path: Path) -> None:
@@ -1056,7 +1050,7 @@ def test_llm_curator_updates_existing_memory_from_batch_evidence(tmp_path: Path)
             "action": "update",
             "memory_id": old_id,
             "content": "关系定位：Lumina Lite 的方向是有记忆、有温度的虚拟伴侣。",
-            "evidence_turn_ids": [turn_id],
+                "evidence": [{"turn_id": turn_id, "role": "user"}],
             "reason": "用户明确纠正了旧方向",
         }]}, ensure_ascii=False)]
     )
@@ -1105,7 +1099,7 @@ def test_llm_curator_relationship_change_is_pending_until_confirmed(tmp_path: Pa
             "action": "create",
             "category": "relationship",
             "content": "关系定位：新的方向是有记忆、有温度的 AI 虚拟伴侣。",
-            "evidence_turn_ids": [turn_id],
+                "evidence": [{"turn_id": turn_id, "role": "user"}],
             "reason": "用户明确提出新的关系方向",
         }]}, ensure_ascii=False)]
     )
@@ -1859,10 +1853,9 @@ def test_memory_context_pack_ignores_empty_stable_template_headings(tmp_path: Pa
 
     pack = memory.build_memory_context_pack("hello")
 
-    assert pack.profile == ""
+    assert pack.user_profile == ""
+    assert pack.character_profile == ""
     assert pack.relationship == ""
-    assert pack.preferences == ""
-    assert pack.instructions == ""
     assert pack.full_text() == ""
 
 
@@ -2009,10 +2002,10 @@ def test_memory_context_pack_keeps_companion_memory_sections_separate(tmp_path: 
 
     pack = memory.build_memory_context_pack("检查项目")
 
-    assert "用户正在打造 Lumina Lite。" in pack.profile
+    assert "用户正在打造 Lumina Lite。" in pack.user_profile
     assert "长期伙伴" in pack.relationship
-    assert "中文、直接、温暖" in pack.preferences
-    assert "先解释边界" in pack.instructions
+    assert "中文、直接、温暖" in pack.user_profile
+    assert "先解释边界" in pack.user_profile
     assert "结果状态: 已完成" in pack.episodes
     assert "今天有点累" in memory.list_recent_turns(1)[0]["user_message"]
     assert "长期伙伴" in pack.full_text()
@@ -2305,7 +2298,7 @@ def test_memory_curator_creates_only_llm_planned_memory(tmp_path: Path) -> None:
         "action": "create",
         "category": "preference",
         "content": "用户希望回应先承接情绪，不要像工单。",
-        "evidence_turn_ids": [turn_id],
+        "evidence": [{"turn_id": turn_id, "role": "user"}],
         "reason": "用户给出了明确且可能长期有效的互动反馈",
     }]}, ensure_ascii=False)
     curator = MemoryCurator(
@@ -2316,11 +2309,209 @@ def test_memory_curator_creates_only_llm_planned_memory(tmp_path: Path) -> None:
 
     assert curator.process_available(context, force=True) == 1
     assert curator._provider.packs[0].request_purpose == "memory_curator"
-    assert "不要像工单" in memory.build_memory_context_pack("工单").preferences
+    assert "不要像工单" in memory.build_memory_context_pack("工单").user_profile
     audit = memory.memory_audit()
     assert audit[-1]["operation"] == "create"
     assert audit[-1]["trace_id"].startswith("trace_batch_")
-    assert audit[-1]["evidence_turn_ids"] == [turn_id]
+    assert audit[-1]["evidence"] == [{"turn_id": turn_id, "role": "user"}]
+
+
+def test_memory_curator_rejects_assistant_evidence_for_user_fact(tmp_path: Path) -> None:
+    import threading
+
+    from lumina_lite.memory.curator import MemoryCurator
+
+    memory = MemoryService(
+        store=MarkdownMemoryStore(tmp_path / "memory"),
+        event_bus=EventBus(),
+        recent_turn_limit=20,
+    )
+    context = CompanionContext("tester", "Tester", "yexi", "session")
+    turn_id = memory.record_turn(
+        context=context,
+        user_message="今天随便聊聊。",
+        assistant_message="你一定很喜欢古典音乐。",
+    )
+    response = json.dumps({"operations": [{
+        "action": "create",
+        "category": "profile",
+        "content": "用户喜欢古典音乐。",
+        "evidence": [{"turn_id": turn_id, "role": "assistant"}],
+        "reason": "角色作出了推测",
+    }]}, ensure_ascii=False)
+    curator = MemoryCurator(
+        memory=memory,
+        provider=MemoryCuratorLLMProvider([response]),
+        llm_lock=threading.RLock(),
+    )
+
+    assert curator.process_available(context, force=True) == 0
+    assert memory.list_memory_items() == []
+
+
+def test_character_traits_require_repeated_interaction_and_feed_derived_profile(tmp_path: Path) -> None:
+    import threading
+
+    from lumina_lite.memory.curator import MemoryCurator
+
+    root = tmp_path / "memory"
+    memory = MemoryService(
+        store=MarkdownMemoryStore(root),
+        event_bus=EventBus(),
+        recent_turn_limit=20,
+    )
+    context = CompanionContext("tester", "Tester", "yexi", "session")
+    first_turn = memory.record_turn(
+        context=context,
+        user_message="别只安慰我，也可以直接指出问题。",
+        assistant_message="好，那我温柔一点说实话：你现在是在回避最难的那一步。",
+    )
+    second_turn = memory.record_turn(
+        context=context,
+        user_message="这次这种温柔但不绕开的说法就很好。",
+        assistant_message="那我以后也不拿安慰挡住真正的问题。",
+    )
+    evidence = [
+        {"turn_id": turn_id, "role": "assistant"}
+        for turn_id in (first_turn, second_turn)
+    ]
+    response = json.dumps({"operations": [{
+        "action": "create",
+        "category": "character",
+        "content": "面对困难时会保持温柔，但不会用安慰回避真实问题。",
+        "evidence": evidence,
+        "reason": "角色自己跨两个回合反复表现出同一倾向",
+    }]}, ensure_ascii=False)
+    curator = MemoryCurator(
+        memory=memory,
+        provider=MemoryCuratorLLMProvider([response]),
+        llm_lock=threading.RLock(),
+    )
+
+    assert curator.process_available(context, force=True) == 2
+    pack = memory.build_memory_context_pack("遇到困难怎么办")
+    assert "相处中逐渐形成的角色特质" in pack.character_profile
+    assert "温柔" in pack.character_profile
+    item = next(item for item in memory.list_memory_items() if item["category"] == "character")
+    source_path = root / "items" / "character" / f"{item['id']}.md"
+    first_line = source_path.read_text(encoding="utf-8").splitlines()[0]
+    header = json.loads(first_line[len("<!-- lumina-memory: "):-len(" -->")])
+    assert header["evidence"] == evidence
+
+
+def test_character_trait_is_rejected_when_only_one_turn_supports_it(tmp_path: Path) -> None:
+    import threading
+
+    from lumina_lite.memory.curator import MemoryCurator
+
+    memory = MemoryService(
+        store=MarkdownMemoryStore(tmp_path / "memory"),
+        event_bus=EventBus(),
+        recent_turn_limit=20,
+    )
+    context = CompanionContext("tester", "Tester", "yexi", "session")
+    turn_id = memory.record_turn(
+        context=context,
+        user_message="刚才挺可爱的。",
+        assistant_message="那我就当你是在夸我。",
+    )
+    response = json.dumps({"operations": [{
+        "action": "create",
+        "category": "character",
+        "content": "性格可爱。",
+        "evidence": [{"turn_id": turn_id, "role": "assistant"}],
+        "reason": "单次互动",
+    }]}, ensure_ascii=False)
+    curator = MemoryCurator(
+        memory=memory,
+        provider=MemoryCuratorLLMProvider([response]),
+        llm_lock=threading.RLock(),
+    )
+
+    assert curator.process_available(context, force=True) == 0
+    assert memory.list_memory_items() == []
+
+
+def test_user_feedback_cannot_automatically_archive_a_character_trait(tmp_path: Path) -> None:
+    import threading
+
+    from lumina_lite.memory.curator import MemoryCurator
+
+    memory = MemoryService(
+        store=MarkdownMemoryStore(tmp_path / "memory"),
+        event_bus=EventBus(),
+        recent_turn_limit=20,
+    )
+    character_id = memory.create_memory_item(
+        category="character",
+        content="遇到问题时总会先开玩笑。",
+        source="manual",
+    )
+    context = CompanionContext("tester", "Tester", "yexi", "session")
+    turn_id = memory.record_turn(
+        context=context,
+        user_message="我不喜欢你每次遇到严肃问题都先开玩笑，以后别这样了。",
+        assistant_message="好，严肃的事我会认真接住。",
+    )
+    response = json.dumps({"operations": [{
+        "action": "archive",
+        "memory_id": character_id,
+        "evidence": [{"turn_id": turn_id, "role": "user"}],
+        "reason": "用户反馈不能直接决定角色特质",
+    }]}, ensure_ascii=False)
+    curator = MemoryCurator(
+        memory=memory,
+        provider=MemoryCuratorLLMProvider([response]),
+        llm_lock=threading.RLock(),
+    )
+
+    assert curator.process_available(context, force=True) == 0
+    assert "先开玩笑" in memory.build_memory_context_pack("").character_profile
+
+
+def test_repeated_opposite_character_behavior_can_archive_an_old_trait(tmp_path: Path) -> None:
+    import threading
+
+    from lumina_lite.memory.curator import MemoryCurator
+
+    memory = MemoryService(
+        store=MarkdownMemoryStore(tmp_path / "memory"),
+        event_bus=EventBus(),
+        recent_turn_limit=20,
+    )
+    character_id = memory.create_memory_item(
+        category="character",
+        content="遇到严肃问题时习惯先开玩笑。",
+        source="manual",
+    )
+    context = CompanionContext("tester", "Tester", "yexi", "session")
+    first_turn = memory.record_turn(
+        context=context,
+        user_message="这件事让我很难受。",
+        assistant_message="我先认真听你说，不拿玩笑岔开。",
+    )
+    second_turn = memory.record_turn(
+        context=context,
+        user_message="我还是不知道该怎么办。",
+        assistant_message="那我们认真把问题拆开，我不会用玩笑糊弄过去。",
+    )
+    response = json.dumps({"operations": [{
+        "action": "archive",
+        "memory_id": character_id,
+        "evidence": [
+            {"turn_id": first_turn, "role": "assistant"},
+            {"turn_id": second_turn, "role": "assistant"},
+        ],
+        "reason": "角色在两个回合持续表现出相反行为",
+    }]}, ensure_ascii=False)
+    curator = MemoryCurator(
+        memory=memory,
+        provider=MemoryCuratorLLMProvider([response]),
+        llm_lock=threading.RLock(),
+    )
+
+    assert curator.process_available(context, force=True) == 2
+    assert memory.build_memory_context_pack("").character_profile == ""
 
 
 def test_memory_operations_keep_immutable_evidence_ledger(tmp_path: Path) -> None:
@@ -2341,7 +2532,7 @@ def test_memory_operations_keep_immutable_evidence_ledger(tmp_path: Path) -> Non
             category="preference",
             content="用户偏好直接回答。",
             source="llm_curator:batch-test",
-            evidence_turn_ids=["turn-evidence"],
+            evidence=[MemoryEvidence("turn-evidence", "user")],
             reason="用户明确表达长期偏好",
             batch_id="batch-test",
         )
@@ -2349,14 +2540,14 @@ def test_memory_operations_keep_immutable_evidence_ledger(tmp_path: Path) -> Non
             memory_id,
             "用户偏好中文直接回答。",
             source="llm_curator:batch-test",
-            evidence_turn_ids=["turn-evidence"],
+            evidence=[MemoryEvidence("turn-evidence", "user")],
             reason="补充语言偏好",
             batch_id="batch-test",
         )
         assert memory.archive_memory_item(
             memory_id,
             source="llm_curator:batch-test",
-            evidence_turn_ids=["turn-evidence"],
+            evidence=[MemoryEvidence("turn-evidence", "user")],
             reason="用户撤回偏好",
             batch_id="batch-test",
         )
@@ -2364,7 +2555,7 @@ def test_memory_operations_keep_immutable_evidence_ledger(tmp_path: Path) -> Non
     ledger = memory.memory_audit()
     assert [entry["operation"] for entry in ledger] == ["create", "update", "archive"]
     assert all(entry["trace_id"] == "trace-memory" for entry in ledger)
-    assert ledger[0]["evidence_turn_ids"] == ["turn-evidence"]
+    assert ledger[0]["evidence"] == [{"turn_id": "turn-evidence", "role": "user"}]
     assert ledger[0]["reason"] == "用户明确表达长期偏好"
     assert ledger[1]["before"]["content"] == "用户偏好直接回答。"
     assert ledger[1]["after"]["content"] == "用户偏好中文直接回答。"
@@ -2416,7 +2607,7 @@ def test_clear_conversation_history_preserves_long_term_memory(tmp_path: Path) -
     assert memory.list_recent_turns(20) == []
     assert memory.history_dates() == []
     assert memory.search_history_turns("one") == []
-    assert "喜欢安静的回答" in memory.build_memory_context_pack("").preferences
+    assert "喜欢安静的回答" in memory.build_memory_context_pack("").user_profile
     assert list(store.history_dir.glob("*.jsonl"))
     assert all(path.read_text(encoding="utf-8") == "" for path in store.history_dir.glob("*.jsonl"))
 
@@ -2575,10 +2766,9 @@ def test_openai_compatible_provider_injects_structured_companion_memory(monkeypa
         ),
         ContextPack(
             user_message="继续",
-            profile_context="用户正在打造 Lumina Lite。",
+            user_profile_context="用户事实：\n- 用户正在打造 Lumina Lite。\n\n互动偏好：\n- 用户偏好中文、直接、温暖。\n\n长期约定：\n- 重要任务先解释边界。",
+            character_profile_context="相处中逐渐形成的角色特质：\n- 遇到困难时会保持温柔但不回避问题。",
             relationship_context="用户希望夜希像长期伙伴。",
-            preferences_context="用户偏好中文、直接、温暖。",
-            instructions_context="重要任务先解释边界。",
             episodes_context="检查项目 Status: ok",
             companion_state="intent: emotional_support",
             capability_boundary="默认作为普通陪伴聊天回应，不要声称已经执行本地操作。",
@@ -2591,10 +2781,13 @@ def test_openai_compatible_provider_injects_structured_companion_memory(monkeypa
     system_message = payload["messages"][0]["content"]
 
     assert reply == "structured reply"
-    assert "## 用户画像\n用户正在打造 Lumina Lite。" in system_message
+    assert "## 用户画像（由用户事实派生）" in system_message
+    assert "用户正在打造 Lumina Lite。" in system_message
+    assert "用户偏好中文、直接、温暖。" in system_message
+    assert "重要任务先解释边界。" in system_message
+    assert "## 角色成长画像（由长期互动派生）" in system_message
+    assert "遇到困难时会保持温柔但不回避问题。" in system_message
     assert "## 关系状态\n用户希望夜希像长期伙伴。" in system_message
-    assert "## 用户偏好\n用户偏好中文、直接、温暖。" in system_message
-    assert "## 长期指令\n重要任务先解释边界。" in system_message
     assert "## 相关事件\n检查项目 Status: ok" in system_message
     assert payload["messages"][1:] == [
         {"role": "user", "content": "hi"},

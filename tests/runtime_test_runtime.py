@@ -781,7 +781,6 @@ def test_runtime_assesses_emotional_support_turn_and_injects_prompt_state(tmp_pa
         "emotion_category": "low",
         "has_planning": False,
         "wants_direct_answer": False,
-        "wants_local_task": False,
     }
     assert assessments[-1]["response_strategy"]["priority"] == "comfort_first"
     assert assessments[-1]["response_strategy"]["opening"] == "先用短句接住用户状态"
@@ -814,7 +813,7 @@ def test_assessment_detects_common_tired_and_pressure_phrases() -> None:
     from lumina_lite.companion.assessment import assess_companion_turn
     from lumina_lite.companion.speech_pipeline import tts_style_for_assessment
 
-    assessment = assess_companion_turn("我今天有点累，压力也有点大。", agent_enabled=False)
+    assessment = assess_companion_turn("我今天有点累，压力也有点大。")
 
     assert assessment.intent == "emotional_support"
     assert assessment.emotion == "low"
@@ -837,7 +836,7 @@ def test_assessment_emotion_classification_matrix_is_stable() -> None:
     ]
 
     for message, intent, emotion, intimacy, response_style, avatar_cue in cases:
-        assessment = assess_companion_turn(message, agent_enabled=False)
+        assessment = assess_companion_turn(message)
         assert assessment.intent == intent
         assert assessment.emotion == emotion
         assert assessment.intimacy == intimacy
@@ -848,33 +847,30 @@ def test_assessment_intent_boundary_matrix_is_stable() -> None:
     from lumina_lite.companion.assessment import assess_companion_turn, classify_companion_turn_signals
 
     cases = [
-        ("我们聊聊今天的状态。", False, "chat", "calm", "warm", "gentle", False, False),
-        ("这个项目下一步具体怎么做？", False, "planning", "focused", "warm", "practical", True, False),
-        ("我今天很焦虑，但这个项目下一步具体怎么做？", False, "emotional_support", "low", "needs_comfort", "gentle", True, False),
-        ("帮我运行项目检查。", False, "chat", "calm", "warm", "gentle", False, False),
-        ("帮我运行项目检查。", True, "agent_request", "focused", "neutral", "practical", False, True),
-        ("我现在很焦虑，帮我运行项目检查。", True, "agent_request", "low", "needs_comfort", "practical", False, True),
-        ("我现在很焦虑，别安慰我，直接做：帮我运行项目检查。", True, "agent_request", "low", "needs_space", "practical", False, True),
+        ("我们聊聊今天的状态。", "chat", "calm", "warm", "gentle", False),
+        ("这个项目下一步具体怎么做？", "planning", "focused", "warm", "practical", True),
+        ("我今天很焦虑，但这个项目下一步具体怎么做？", "emotional_support", "low", "needs_comfort", "gentle", True),
+        ("帮我运行项目检查。", "chat", "calm", "warm", "gentle", False),
+        ("我现在很焦虑，帮我运行项目检查。", "emotional_support", "low", "needs_comfort", "gentle", False),
+        ("我现在很焦虑，别安慰我，直接做：帮我运行项目检查。", "emotional_support", "low", "needs_space", "practical", False),
     ]
 
-    for message, agent_enabled, intent, emotion, intimacy, response_style, has_planning, wants_local_task in cases:
-        signals = classify_companion_turn_signals(message, agent_enabled=agent_enabled)
-        assessment = assess_companion_turn(message, agent_enabled=agent_enabled)
+    for message, intent, emotion, intimacy, response_style, has_planning in cases:
+        signals = classify_companion_turn_signals(message)
+        assessment = assess_companion_turn(message)
 
         assert signals.has_planning is has_planning
-        assert signals.wants_local_task is wants_local_task
         assert assessment.intent == intent
         assert assessment.emotion == emotion
         assert assessment.intimacy == intimacy
         assert assessment.response_style == response_style
         assert assessment.to_event_payload()["signals"] == signals.to_dict()
-        assert "wants_local_task" not in assessment.to_prompt_section()
         assert "has_planning" not in assessment.to_prompt_section()
 
 def test_assessment_prompt_guidance_changes_with_practical_planning() -> None:
     from lumina_lite.companion.assessment import assess_companion_turn
 
-    assessment = assess_companion_turn("下一步具体怎么做？", agent_enabled=False)
+    assessment = assess_companion_turn("下一步具体怎么做？")
     prompt_section = assessment.to_prompt_section()
 
     assert assessment.intent == "planning"
@@ -891,7 +887,7 @@ def test_assessment_prioritizes_comfort_when_emotion_and_planning_overlap() -> N
     from lumina_lite.companion.assessment import assess_companion_turn
     from lumina_lite.companion.speech_pipeline import tts_style_for_assessment
 
-    assessment = assess_companion_turn("我现在很焦虑，但这个项目下一步具体怎么做？", agent_enabled=False)
+    assessment = assess_companion_turn("我现在很焦虑，但这个项目下一步具体怎么做？")
     prompt_section = assessment.to_prompt_section()
 
     assert assessment.intent == "emotional_support"
@@ -910,7 +906,6 @@ def test_assessment_respects_direct_answer_request_without_losing_state() -> Non
 
     assessment = assess_companion_turn(
         "我现在很焦虑，别安慰我，直接告诉我下一步怎么做。",
-        agent_enabled=False,
     )
     prompt_section = assessment.to_prompt_section()
 
@@ -931,7 +926,6 @@ def test_assessment_uses_recent_user_state_episode_as_prompt_cue() -> None:
 
     assessment = assess_companion_turn(
         "下一步怎么做？",
-        agent_enabled=False,
         episodes_context="用户状态：我最近总是焦虑\n\n当时回应：我先听你说完。",
     )
     prompt_section = assessment.to_prompt_section()
@@ -1293,8 +1287,10 @@ def test_empty_companion_prompt_uses_default_identity_rules_at_runtime(tmp_path:
     prompt = runtime._effective_chat_system_prompt()
 
     assert f"你的名字是{runtime._avatar.display_name}" in prompt
-    assert "正在角色扮演一个真实的人类" in prompt
-    assert "不要暴露你是AI" in prompt
+    assert "判断一个真实的你在当前情境下最自然会说什么" in prompt
+    assert "回复可以简短，也可以充分展开" in prompt
+    assert "不要提及自己是AI、模型或助手" in prompt
+    assert "语言和行为要符合人设" in prompt
     assert "形象动作协议" in prompt
 
 

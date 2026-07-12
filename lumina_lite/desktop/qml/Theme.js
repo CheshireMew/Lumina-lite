@@ -38,7 +38,5 @@ function statusColor(kind) {
 function roleColor(role) {
     if (role === "user") return lavender
     if (role === "system") return danger
-    if (role === "agent_plan") return mint
-    if (role === "agent_boundary") return gold
     return accent
 }

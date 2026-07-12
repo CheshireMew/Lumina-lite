@@ -134,7 +134,7 @@ def _valid_config_value(field: str, default: object, value: object) -> bool:
     choices = {
         "app.language": {"zh-CN", "en-US"},
         "agent.mode": {"chat", "agent"},
-        "agent.cli_id": {"lumina_agent", "claude_code", "codex_cli"},
+        "agent.cli_id": {"lumina_agent", "claude_code", "codex_cli", "grok_build"},
         "agent.auth_mode": {"account", "api"},
         "agent.permission_mode": {"plan", "accept_edits", "auto"},
         "providers.stt": {"none", "sensevoice"},

@@ -94,6 +94,15 @@ PROVIDER_DEFINITIONS: tuple[ProviderDefinition, ...] = (
         auth_url="https://openrouter.ai/keys",
     ),
     ProviderDefinition(
+        provider_id="xai",
+        name="xAI",
+        chat_endpoint="https://api.x.ai/v1/chat/completions",
+        chat_model="grok-4.5",
+        openai_base_url="https://api.x.ai/v1",
+        execution_model="grok-4.5",
+        auth_url="https://console.x.ai/",
+    ),
+    ProviderDefinition(
         provider_id="siliconflow",
         name="SiliconFlow",
         chat_endpoint="https://api.siliconflow.cn/v1/chat/completions",
@@ -219,7 +228,7 @@ def resolve_cli_provider_config(ai: AiSection, cli_id: str, auth_mode: str) -> C
             subagent_model=profile.subagent_model,
             effort_level=profile.effort_level,
         )
-    if cli_id in {"codex_cli", "lumina_agent"}:
+    if cli_id in {"codex_cli", "lumina_agent", "grok_build"}:
         return CliProviderConfig(
             base_url=profile.openai_base_url,
             api_key=profile.api_key,
@@ -231,6 +240,12 @@ def resolve_cli_provider_config(ai: AiSection, cli_id: str, auth_mode: str) -> C
 def profile_supports_cli(profile: ModelProviderProfile, cli_id: str) -> bool:
     if cli_id == "claude_code":
         return bool(profile.anthropic_base_url and profile.execution_model)
+    if cli_id == "grok_build":
+        return bool(
+            profile.provider_id == "xai"
+            and profile.openai_base_url
+            and profile.execution_model
+        )
     if cli_id in {"codex_cli", "lumina_agent"}:
         return bool(profile.openai_base_url and profile.execution_model)
     return False

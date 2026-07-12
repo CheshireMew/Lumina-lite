@@ -36,12 +36,11 @@ def memory_item_preview(text: str, *, limit: int = 120) -> str:
 
 def format_memory_snapshot(snapshot: dict[str, str], tr: TranslationFunction) -> str:
     sections = [
-        (tr("memory.profile"), snapshot.get("profile", "")),
+        (tr("memory.user_profile"), snapshot.get("user_profile", "")),
+        (tr("memory.character_profile"), snapshot.get("character_profile", "")),
         (tr("memory.relationship_card"), snapshot.get("relationship_card", "")),
         (tr("memory.relationship_summary"), snapshot.get("relationship_summary", "")),
         (tr("memory.relationship"), snapshot.get("relationship", "")),
-        (tr("memory.preferences"), snapshot.get("preferences", "")),
-        (tr("memory.instructions"), snapshot.get("instructions", "")),
         (tr("memory.session_resume_hint"), snapshot.get("session_resume_hint", "")),
         (tr("memory.recent_episodes"), snapshot.get("recent_episodes", "")),
         (tr("memory.episodes"), snapshot.get("episodes", "")),

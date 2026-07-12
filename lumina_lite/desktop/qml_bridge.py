@@ -172,6 +172,7 @@ class QmlBridge(QObject):
     logChanged = Signal()
     toastChanged = Signal()
     permissionChanged = Signal()
+    agentTasksChanged = Signal()
     languageChanged = Signal()
     windowActionRequested = Signal(str)
     composerInsertRequested = Signal(str)
@@ -218,6 +219,7 @@ class QmlBridge(QObject):
         self._last_context_pack_payload: dict[str, object] = {}
         self._toast: dict[str, str] = {}
         self._permission_prompt: dict[str, object] = {}
+        self._agent_task_snapshots: dict[str, dict[str, object]] = {}
         self._turn_thread: TurnThread | None = None
         self._voice_thread: VoiceInputThread | None = None
         self._attachment_thread: AttachmentStagingThread | None = None
@@ -236,6 +238,10 @@ class QmlBridge(QObject):
         self._load_initial_avatar_source()
         self._load_initial_history()
         self.refresh_memory()
+        self._agent_task_timer = QTimer(self)
+        self._agent_task_timer.setInterval(1000)
+        self._agent_task_timer.timeout.connect(self._tick_agent_tasks)
+        self._agent_task_timer.start()
 
     @Property(str, notify=uiChanged)
     def appName(self) -> str:
@@ -299,6 +305,17 @@ class QmlBridge(QObject):
     @Property(bool, notify=uiChanged)
     def turnRunning(self) -> bool:
         return self._turn_running
+
+    @Property("QVariantList", notify=agentTasksChanged)
+    def activeAgentTasks(self) -> list[dict[str, object]]:
+        values = [
+            self._decorate_agent_task(item)
+            for item in self._agent_task_snapshots.values()
+            if str(item.get("status") or "")
+            not in {"completed", "failed", "cancelled"}
+        ]
+        values.sort(key=lambda item: str(item.get("created_at") or ""))
+        return values
 
     @Property(str, notify=uiChanged)
     def statusText(self) -> str:
@@ -994,6 +1011,10 @@ class QmlBridge(QObject):
         if question_id and not self._runtime.answer_agent_permission(question_id, value or "no"):
             self._show_toast("error", self._i18n.t("main.agent_permission.title"), self._i18n.t("main.agent_permission.expired"))
 
+    @Slot(str, result=bool)
+    def cancelAgentTask(self, task_id: str) -> bool:
+        return self._runtime.cancel_agent_task(task_id)
+
     @Slot()
     def clearToast(self) -> None:
         if self._toast:
@@ -1079,28 +1100,40 @@ class QmlBridge(QObject):
             self._current_turn_state["user_message"] = content
             self._append_message(self._i18n.t("main.you"), content, "user")
         elif event.type is EventType.ASSISTANT_MESSAGE_STARTED:
+            if str(payload.get("phase") or "") == "task_result" and self._history_view_date:
+                self.showLatestHistory()
             self._append_message(self.characterName, "", "assistant", state="typing")
         elif event.type is EventType.ASSISTANT_MESSAGE_DELTA:
             self._assistant_text = str(payload.get("content") or "")
             self._replace_last_assistant(self._assistant_text)
         elif event.type is EventType.ASSISTANT_MESSAGE_FINISHED:
-            self._current_turn_state["assistant_message"] = str(payload.get("content") or "")
+            content = str(payload.get("content") or "")
+            phase = str(payload.get("message_phase") or "final")
+            task_id = str(payload.get("task_id") or "")
+            if phase != "task_result":
+                messages = self._current_turn_state.setdefault("assistant_messages", [])
+                if isinstance(messages, list):
+                    messages.append({"phase": phase, "content": content})
+                self._current_turn_state["assistant_message"] = content
         elif event.type is EventType.AGENT_DECISION_MADE:
             decisions = self._current_turn_state.setdefault("agent_decisions", [])
             if isinstance(decisions, list):
                 decisions.append(dict(payload))
-            boundary = presentation.agent_boundary_text(payload, self._i18n)
-            if boundary:
-                self._append_message(self._i18n.t("main.system"), boundary, "agent_boundary")
-        elif event.type is EventType.AGENT_TASK_PLAN_CREATED:
-            text = presentation.agent_task_plan_text(payload, self._i18n)
-            if text:
-                self._append_message(self._i18n.t("main.system"), text, "agent_plan")
-                self._set_status(self._i18n.t("main.agent_plan.status"), "agent")
-        elif event.type is EventType.AGENT_STEP_STARTED:
-            self._set_status(presentation.agent_step_status_text(payload, self._i18n), "agent")
+        elif event.type is EventType.AGENT_TASK_STATUS_CHANGED:
+            task_id = str(payload.get("task_id") or "")
+            if task_id:
+                self._agent_task_snapshots[task_id] = dict(payload)
+                self.agentTasksChanged.emit()
+            if (
+                self._permission_prompt
+                and str(self._permission_prompt.get("task_id") or "") == task_id
+                and str(payload.get("status") or "") != "waiting_permission"
+            ):
+                self._permission_prompt = {}
+                self.permissionChanged.emit()
         elif event.type is EventType.AGENT_CLI_PERMISSION_REQUIRED:
             self._permission_prompt = {
+                "task_id": str(payload.get("task_id") or ""),
                 "question_id": str(payload.get("question_id") or ""),
                 "title": self._i18n.t("main.agent_permission.title"),
                 "message": str(payload.get("text") or self._i18n.t("main.agent_permission.default_question")),
@@ -1365,6 +1398,36 @@ class QmlBridge(QObject):
         self._status_text = text.strip() or self._i18n.t("common.ready")
         self._status_kind = kind or "idle"
         self.uiChanged.emit()
+
+    def _tick_agent_tasks(self) -> None:
+        active = False
+        for item in self._agent_task_snapshots.values():
+            if str(item.get("status") or "") in {
+                "queued",
+                "running",
+                "waiting_permission",
+                "cancelling",
+                "finalizing",
+            }:
+                item["elapsed_seconds"] = int(item.get("elapsed_seconds") or 0) + 1
+                active = True
+        if active:
+            self.agentTasksChanged.emit()
+
+    def _decorate_agent_task(self, raw: dict[str, object]) -> dict[str, object]:
+        item = dict(raw)
+        status = str(item.get("status") or "")
+        item["status_label"] = self._i18n.t(f"main.agent_task.status.{status}")
+        elapsed = max(0, int(item.get("elapsed_seconds") or 0))
+        minutes, seconds = divmod(elapsed, 60)
+        item["elapsed_text"] = f"{minutes}:{seconds:02d}"
+        item["can_cancel"] = status in {
+            "queued",
+            "running",
+            "waiting_permission",
+            "finalizing",
+        }
+        return item
 
     def _runtime_status_text(self, text: str) -> str:
         return {

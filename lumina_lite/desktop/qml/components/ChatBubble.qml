@@ -5,7 +5,7 @@ Item {
     id: root
     property var message
     property bool mine: message && message.role === "user"
-    property bool notice: message && (message.role === "system" || message.role === "agent_plan" || message.role === "agent_boundary")
+    property bool notice: message && message.role === "system"
     property bool typing: message && message.role === "assistant" && message.state === "typing"
     implicitHeight: bubble.height + 10
 

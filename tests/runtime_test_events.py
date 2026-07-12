@@ -33,6 +33,7 @@ EXPECTED_EVENT_TYPES = {
     "agent_task_finished",
     "agent_task_plan_created",
     "agent_task_started",
+    "agent_task_status_changed",
     "assistant_message_delta",
     "assistant_message_finished",
     "assistant_message_interrupted",

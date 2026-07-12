@@ -160,7 +160,7 @@ def _validate_section(section: Any) -> None:
             raise ValueError("command_timeout_seconds must be positive")
         if section.mode not in {"chat", "agent"}:
             raise ValueError("agent mode must be chat or agent")
-        if section.cli_id not in {"lumina_agent", "claude_code", "codex_cli"}:
+        if section.cli_id not in {"lumina_agent", "claude_code", "codex_cli", "grok_build"}:
             raise ValueError("unsupported agent cli")
         if section.auth_mode not in {"account", "api"}:
             raise ValueError("unsupported agent auth mode")

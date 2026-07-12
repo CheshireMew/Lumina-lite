@@ -27,8 +27,8 @@
 - `CompanionRuntime` 是文本、语音转写、Agent 任务和项目迭代检查的统一入口。
 - `CompanionTurnAssessment` 已经承接每轮对话的 intent、emotion、intimacy、memory_action、avatar_cue、response_style。
 - `MemoryService` 和 `MarkdownMemoryStore` 已经把长期记忆收束到 Markdown。
-- `MemoryContextPack` 已经把 profile、relationship、preferences、instructions、episodes、recent_turns 分开。
-- `ContextPack` 已经能把关系状态、用户画像、偏好、长期指令、相关事件、当前判断和能力边界交给 LLM provider。
+- `MemoryContextPack` 已经把派生用户画像、派生角色画像、关系状态、相关事件和最近事件分开。
+- `ContextPack` 只把派生用户画像、派生角色画像、关系状态、相关事件、当前判断和能力边界交给 LLM provider；原子事实、偏好和指令不会重复注入。
 - `CompanionResponse` 已经携带 text、emotion、avatar_motion、tts_style、memory_updates、task_state。
 - Agent 模式已经有 `AgentTaskService`、授权 workspace 和普通聊天/任务执行的路由边界。
 - Agent 任务结果已经能沉淀为“完成了什么、遇到什么、下一步是什么”的共同任务 episode。
@@ -306,16 +306,17 @@ CompanionTurnAssessment
 当前边界：
 
 - 默认 `mode = "chat"`。
-- `mode = "agent"` 只是允许执行任务；只有本轮 assessment 判断为 `agent_request` 时才进入 Agent planner，普通聊天仍走普通 chat prompt。
+- `mode = "chat"` 完全跳过任务判断，只进行一次普通聊天请求；`mode = "agent"` 才调用聊天模型生成结构化 `TurnDecision`。
+- `TurnDecision` 允许 `chat`、`clarify`、`task`、`task_control`；任务路由同时携带自然的首次角色回复和包含相关上下文的 `TaskBrief`，任务控制覆盖状态查询、取消、排队追加和授权回答。
+- 首次任务回复后立即释放聊天回合；`AgentTaskManager` 是后台任务状态和队列的唯一真源，CLI 执行期间用户仍可聊天，完成结果以带 `task_id` 的异步角色消息返回。
 - Agent 必须有授权 workspace。
 - 写文件和命令执行必须限制在授权 workspace 内。
-- 结构化 planner 无法解析时，回落到普通聊天。
+- `TurnDecision` 无法解析时只自然追问或聊天，不得猜测并启动 CLI。
 - 失败已经有统一分类标签，聊天回复和任务 episode 都使用同一套用户可读分类；debug 区仍保留原始 `failure_type` 方便定位。
 - AgentTaskService 会在执行前发布 `agent_task_plan_created`，包含 goal、step_count、工具、风险级别和安全参数摘要；写入内容只暴露字符数，避免把正文提前塞进调试事件。
 - 每个工具步骤都有同一来源生成的用户可读摘要，并进入 task plan、step started/finished 事件和任务 episode 的关键步骤。
-- 桌面聊天面板会把 Agent task plan 展示为系统计划消息，保留最近消息上下文，让用户能在执行前看到步骤列表；step started 会同步更新状态栏。
-- 桌面聊天面板会把普通聊天跳过 Agent planner 的原因展示为轻量系统消息，让用户知道“这轮为什么没有执行本地工具”。
-- 命令失败会进一步区分 `test_failed` 和 `dependency_missing`；planner 无法解析会在 `agent_decision_made` 中标为 `planner_parse_failed`，同时继续回落到普通聊天。
+- 桌面聊天面板只展示角色的首次任务回复和最终结果回复；Agent plan、step 和决策详情保留在状态区与调试面板，不再插入系统聊天气泡。
+- 命令失败会进一步区分 `test_failed` 和 `dependency_missing`；决策解析失败会在 `agent_decision_made` 中标为 `turn_decision_parse_failed`，但不会启动 CLI。
 - 命令失败分类已继续细化 `packaging_failed`、`config_missing`、`provider_unavailable`，聊天回复和任务 episode 会给出同一套用户可读标签与下一步建议，debug 区保留原始 `failure_type`。
 - 任务结果会写入 episodes，并先形成共同任务摘要，避免把大日志直接当长期记忆。
 
@@ -356,15 +357,15 @@ Agent 模式：
 
 已经具备：
 
-- 记忆面板会按 profile、relationship summary、relationship、preferences、instructions、recent episodes、episodes 分区展示可读摘要，并去掉 Markdown 元数据噪音。
+- 记忆面板会按派生用户画像、派生角色画像、relationship summary、relationship、recent episodes、episodes 分区展示可读摘要，并去掉 Markdown 元数据噪音。
 - 捕获新记忆时，主界面给出轻量反馈。
 - 用户可以编辑、停用、确认某条长期记忆。
 - 记忆列表会显示状态和来源；默认显示 active/pending，用户打开“显示已停用”后可以查看 archived 条目，确认它们已不进入 prompt。
-- 记忆列表可以按 profile、relationship、preference、instruction、episode、task 筛选，便于用户快速定位关系记忆或任务记忆。
+- 记忆列表可以按用户事实、角色特质、relationship、preference、instruction、episode 筛选；自动角色特质只由至少两个不同回合的角色消息证明，不以用户认可或反对作为审批条件。
 - 重要关系记忆变更会进入 pending，可在记忆面板或聊天里确认/停用。
 - runtime 会发布 `context_pack_built` 调试事件，包含本轮 assessment、chat/execution_cli 阶段、各上下文分区长度、存在状态和短预览，方便确认真正交给 provider 或 CLI 的上下文。
 - 桌面“本轮状态”入口会把最近 8 轮 assessment、同一回合内多个 `context_pack_built` 阶段和 `agent_decision_made` 摘要格式化给用户查看，不需要只靠事件订阅或测试断言。
-- runtime 会发布 `agent_decision_made` 调试事件，区分 explicit_command、execution_cli 与普通聊天边界，并给出 action_count、tools 和 goal，方便排查 Agent 模式路由。
+- runtime 会发布 `agent_decision_made` 调试事件，记录聊天模型给出的 `chat`、`clarify`、`task`、`task_control` 路由、解析状态、goal 和相关上下文数量，方便排查任务模式路由。
 
 需要补强：
 

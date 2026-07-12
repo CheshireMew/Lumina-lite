@@ -1636,12 +1636,10 @@ def test_recent_user_state_softens_practical_tts_style() -> None:
 
     assessment = assess_companion_turn(
         "下一步怎么做？",
-        agent_enabled=False,
         episodes_context="用户状态：我最近总是焦虑\n\n当时回应：我先听你说完。",
     )
     direct_assessment = assess_companion_turn(
         "我现在很焦虑，别安慰我，直接告诉我下一步怎么做。",
-        agent_enabled=False,
         episodes_context="用户状态：我最近总是焦虑",
     )
 
@@ -1786,7 +1784,6 @@ def test_control_window_formats_turn_state_detail_text() -> None:
         "signals": {
             "emotion_category": "low",
             "has_planning": False,
-            "wants_local_task": False,
         },
     }
     context_pack = {
@@ -2155,8 +2152,10 @@ def test_openai_compatible_provider_default_prompt_is_character_neutral(monkeypa
     system_message = payload["messages"][0]["content"]
 
     assert "你的名字是yexi" in system_message
-    assert "正在角色扮演一个真实的人类" in system_message
-    assert "不要暴露你是AI" in system_message
+    assert "判断一个真实的你在当前情境下最自然会说什么" in system_message
+    assert "回复可以简短，也可以充分展开" in system_message
+    assert "不要提及自己是AI、模型或助手" in system_message
+    assert "语言和行为要符合人设" in system_message
 
 
 def test_lite_config_writer_round_trips(tmp_path: Path) -> None:
@@ -2266,8 +2265,10 @@ def test_lite_example_config_matches_default_runtime_schema(monkeypatch) -> None
     assert loaded.companion.character_id == DEFAULT_CONFIG["companion"]["character_id"]
     assert loaded.companion.system_prompt == DEFAULT_CONFIG["companion"]["system_prompt"]
     assert "你的名字是{$name}" in loaded.companion.system_prompt
-    assert "正在角色扮演一个真实的人类" in loaded.companion.system_prompt
-    assert "不要暴露你是AI" in loaded.companion.system_prompt
+    assert "判断一个真实的你在当前情境下最自然会说什么" in loaded.companion.system_prompt
+    assert "回复可以简短，也可以充分展开" in loaded.companion.system_prompt
+    assert "不要提及自己是AI、模型或助手" in loaded.companion.system_prompt
+    assert "语言和行为要符合人设" in loaded.companion.system_prompt
     assert loaded.agent.mode == DEFAULT_CONFIG["agent"]["mode"]
     assert loaded.agent.cli_id == DEFAULT_CONFIG["agent"]["cli_id"]
     assert loaded.agent.auth_mode == DEFAULT_CONFIG["agent"]["auth_mode"]
@@ -2324,8 +2325,8 @@ def test_missing_config_uses_yexi_companion_defaults(tmp_path: Path) -> None:
     assert loaded.companion.character_id == "yexi"
     assert loaded.companion.system_prompt == DEFAULT_CONFIG["companion"]["system_prompt"]
     assert "你的名字是{$name}" in loaded.companion.system_prompt
-    assert "正在角色扮演一个真实的人类" in loaded.companion.system_prompt
-    assert "不要暴露你是AI" in loaded.companion.system_prompt
+    assert "判断一个真实的你在当前情境下最自然会说什么" in loaded.companion.system_prompt
+    assert "不要提及自己是AI、模型或助手" in loaded.companion.system_prompt
 
 
 def test_damaged_toml_config_falls_back_to_yexi_companion_defaults(tmp_path: Path) -> None:
@@ -2346,7 +2347,8 @@ system_prompt = "你是旧助手"
     assert loaded.companion.character_id == "yexi"
     assert loaded.companion.system_prompt == DEFAULT_CONFIG["companion"]["system_prompt"]
     assert "你的名字是{$name}" in loaded.companion.system_prompt
-    assert "不要暴露你是AI" in loaded.companion.system_prompt
+    assert "判断一个真实的你在当前情境下最自然会说什么" in loaded.companion.system_prompt
+    assert "不要提及自己是AI、模型或助手" in loaded.companion.system_prompt
 
 
 def test_packaging_uses_local_webrtcvad_wheels_hook() -> None:
@@ -2820,6 +2822,38 @@ assert surface.bridge.messages[-1]["content"] == ""
 surface.bridge.handle_event(RuntimeEvent(EventType.ASSISTANT_MESSAGE_DELTA, {"content":"真实回复"}))
 assert surface.bridge.messages[-1]["content"] == "真实回复"
 assert "state" not in surface.bridge.messages[-1]
+phase_start = len(surface.bridge.messages)
+surface.bridge.handle_event(RuntimeEvent(EventType.ASSISTANT_MESSAGE_STARTED, {"phase":"task_ack"}))
+surface.bridge.handle_event(RuntimeEvent(EventType.ASSISTANT_MESSAGE_DELTA, {"content":"我去处理一下。","phase":"task_ack"}))
+surface.bridge.handle_event(RuntimeEvent(EventType.ASSISTANT_MESSAGE_FINISHED, {"content":"我去处理一下。","message_phase":"task_ack"}))
+surface.bridge.handle_event(RuntimeEvent(EventType.ASSISTANT_MESSAGE_STARTED, {"phase":"task_result"}))
+surface.bridge.handle_event(RuntimeEvent(EventType.ASSISTANT_MESSAGE_DELTA, {"content":"处理好啦。","phase":"task_result"}))
+surface.bridge.handle_event(RuntimeEvent(EventType.ASSISTANT_MESSAGE_FINISHED, {"content":"处理好啦。","message_phase":"task_result"}))
+assert [message["content"] for message in surface.bridge.messages[phase_start:]] == ["我去处理一下。", "处理好啦。"]
+assert surface.bridge._current_turn_state["assistant_messages"][-1:] == [
+    {"phase":"task_ack","content":"我去处理一下。"},
+]
+assert surface.bridge._current_turn_state["assistant_message"] == "我去处理一下。"
+internal_message_count = len(surface.bridge.messages)
+surface.bridge.handle_event(RuntimeEvent(EventType.AGENT_DECISION_MADE, {"source":"chat_model","mode":"task","goal":"测试任务"}))
+surface.bridge.handle_event(RuntimeEvent(EventType.AGENT_TASK_PLAN_CREATED, {"goal":"测试任务","steps":[]}))
+assert len(surface.bridge.messages) == internal_message_count
+surface.bridge.handle_event(RuntimeEvent(EventType.AGENT_TASK_STATUS_CHANGED, {
+    "task_id":"task_ui","goal":"后台测试任务","status":"running","stage":"正在测试","elapsed_seconds":3,
+    "created_at":"2026-07-12T00:00:00+00:00"
+}))
+app.processEvents()
+assert not surface.bridge.turnRunning
+assert surface.bridge.activeAgentTasks[0]["goal"] == "后台测试任务"
+assert surface.bridge.activeAgentTasks[0]["elapsed_text"] == "0:03"
+task_card = surface.engine.rootObjects()[0].findChild(QObject, "agentTaskCard")
+assert task_card is not None and task_card.property("visible")
+surface.bridge.handle_event(RuntimeEvent(EventType.AGENT_TASK_STATUS_CHANGED, {
+    "task_id":"task_ui","goal":"后台测试任务","status":"completed","stage":"已完成","elapsed_seconds":4,
+    "created_at":"2026-07-12T00:00:00+00:00"
+}))
+app.processEvents()
+assert surface.bridge.activeAgentTasks == []
 surface.bridge.handle_event(RuntimeEvent(EventType.ASSISTANT_MESSAGE_STARTED, {}))
 surface.bridge.handle_event(RuntimeEvent(EventType.TURN_FAILED, {"kind":"timeout"}))
 assert all(message.get("state") != "typing" for message in surface.bridge.messages)
@@ -2905,7 +2939,7 @@ for name in ("settings", "connections", "memory", "state", "history"):
         assert chat_combo.property("displayText") == "Pollinations", chat_combo.property("displayText")
         assert cli_combo.property("currentValue") == "lumina_agent", (cli_combo.property("currentValue"), cli_combo.property("displayText"))
         assert cli_combo.property("displayText") == "Lumina Agent", cli_combo.property("displayText")
-        assert cli_combo.property("optionLabels").toVariant() == ["Lumina Agent", "Claude Code", "Codex CLI"]
+        assert cli_combo.property("optionLabels").toVariant() == ["Lumina Agent", "Claude Code", "Codex CLI", "Grok Build"]
         assert chat_combo.property("optionLabels").toVariant()[:2] == ["Pollinations", "Echo（本地测试）"]
         assert auth_combo.property("currentValue") == "api", (
             auth_combo.property("currentValue"), auth_combo.property("displayText"),

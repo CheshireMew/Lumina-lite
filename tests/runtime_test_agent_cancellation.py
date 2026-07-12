@@ -11,9 +11,9 @@ import pytest
 import lumina_lite.companion.action_executor as action_executor_module
 import lumina_lite.companion.agent_runtime as agent_runtime_module
 from lumina_lite.avatar.avatar_director import AvatarDirector
-from lumina_lite.companion.action_executor import ActionExecutor, AgentAction
+from lumina_lite.companion.action_executor import ActionExecutor, ActionResult, AgentAction
 from lumina_lite.companion.agent_runtime import AgentExecutionRequest, AgentRuntimeService
-from lumina_lite.companion.agent_task_service import AgentTaskResult
+from lumina_lite.companion.agent_task_service import AgentArtifact, AgentTaskResult
 from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.runtime import CompanionRuntime
 from lumina_lite.config.models import (
@@ -31,6 +31,7 @@ from lumina_lite.config.service import ConfigService
 from lumina_lite.memory.markdown_store import MarkdownMemoryStore
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.providers.registry import ProviderRegistry
+from tests.runtime_test_support import TurnDecisionLLMProvider
 
 
 def _memory(events: EventBus, root: Path) -> MemoryService:
@@ -38,6 +39,22 @@ def _memory(events: EventBus, root: Path) -> MemoryService:
         store=MarkdownMemoryStore(root),
         event_bus=events,
         recent_turn_limit=20,
+    )
+
+
+def _task_decision_provider(goal: str, instructions: str) -> TurnDecisionLLMProvider:
+    return TurnDecisionLLMProvider(
+        {
+            "route": "task",
+            "assistant_reply": "好，我去处理一下。",
+            "task": {
+                "goal": goal,
+                "instructions": instructions,
+                "relevant_context": [],
+                "constraints": [],
+                "expected_outputs": [],
+            },
+        }
     )
 
 
@@ -200,7 +217,7 @@ def test_external_cancel_after_popen_terminates_and_next_run_starts(
         thread.join(timeout=2)
 
 
-def test_companion_interrupt_between_agent_prepare_and_run_records_no_completion(
+def test_background_agent_cancel_between_prepare_and_run_keeps_ack_without_completion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -218,18 +235,23 @@ def test_companion_interrupt_between_agent_prepare_and_run_records_no_completion
     events = EventBus()
     seen: list[EventType] = []
     turn_statuses: list[str] = []
+    task_statuses: list[str] = []
 
     def capture(event) -> None:
         seen.append(event.type)
         if event.type == EventType.TURN_STATUS:
             turn_statuses.append(str(event.payload.get("message") or ""))
+        if event.type == EventType.AGENT_TASK_STATUS_CHANGED:
+            task_statuses.append(str(event.payload.get("status") or ""))
 
     events.subscribe(capture)
+    providers = ProviderRegistry(config)
+    providers.llm = _task_decision_provider("写入 cancelled.txt", "创建 cancelled.txt，内容为 no。")
     runtime = CompanionRuntime(
         config_service=ConfigService.in_memory(config),
         event_bus=events,
         memory=_memory(events, config.memory.path),
-        providers=ProviderRegistry(config),
+        providers=providers,
         avatar_director=AvatarDirector(events),
     )
     prepared = threading.Event()
@@ -243,30 +265,24 @@ def test_companion_interrupt_between_agent_prepare_and_run_records_no_completion
         return token
 
     monkeypatch.setattr(runtime._agent_runtime, "prepare_execution", barrier_prepare)
-    thread = threading.Thread(
-        target=lambda: runtime.submit_user_text("/write cancelled.txt:no"),
-        daemon=True,
-    )
-    thread.start()
     try:
+        runtime.submit_user_text("/write cancelled.txt:no")
         assert prepared.wait(timeout=5), "turn did not reach Agent prepare barrier"
-        runtime.interrupt()
+        assert runtime.cancel_agent_task()
         release.set()
-        thread.join(timeout=5)
+        assert runtime.wait_for_agent_tasks(timeout=5)
 
-        assert not thread.is_alive()
         assert not (workspace / "cancelled.txt").exists()
-        assert EventType.ASSISTANT_MESSAGE_FINISHED not in seen
+        assert EventType.ASSISTANT_MESSAGE_FINISHED in seen
         assert EventType.AGENT_TASK_FINISHED not in seen
-        assert "完成" not in turn_statuses
-        assert runtime.recent_history() == []
+        assert "cancelled" in task_statuses
+        assert runtime.recent_history()[-1]["assistant_message"] == "好，我去处理一下。"
     finally:
         release.set()
         runtime.shutdown()
-        thread.join(timeout=2)
 
 
-def test_companion_interrupt_after_agent_return_records_no_assistant_turn(
+def test_chat_interrupt_does_not_cancel_background_result_after_agent_return(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -283,40 +299,65 @@ def test_companion_interrupt_after_agent_return_records_no_assistant_turn(
     )
     events = EventBus()
     seen: list[EventType] = []
+    finished_phases: list[str] = []
     turn_statuses: list[str] = []
 
     def capture(event) -> None:
         seen.append(event.type)
+        if event.type == EventType.ASSISTANT_MESSAGE_FINISHED:
+            finished_phases.append(str(event.payload.get("message_phase") or ""))
         if event.type == EventType.TURN_STATUS:
             turn_statuses.append(str(event.payload.get("message") or ""))
 
     events.subscribe(capture)
+    providers = ProviderRegistry(config)
+    providers.llm = _task_decision_provider(
+        "写入 action-finished.txt",
+        "创建 action-finished.txt，内容为 yes。",
+    )
     runtime = CompanionRuntime(
         config_service=ConfigService.in_memory(config),
         event_bus=events,
         memory=_memory(events, config.memory.path),
-        providers=ProviderRegistry(config),
+        providers=providers,
         avatar_director=AvatarDirector(events),
     )
-    original_run = runtime._agent_runtime.run
 
     def interrupt_after_run(
         request: AgentExecutionRequest,
         *,
         execution_token: int | None = None,
     ) -> AgentTaskResult:
-        result = original_run(request, execution_token=execution_token)
+        del execution_token
+        target = workspace / "action-finished.txt"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("yes", encoding="utf-8")
+        result = AgentTaskResult(
+            goal=request.goal,
+            results=[ActionResult(tool="lumina_agent", ok=True, output="done")],
+            artifacts=(
+                AgentArtifact(
+                    path=str(target),
+                    relative_path=target.name,
+                    change="created",
+                ),
+            ),
+        )
+        events.publish(
+            EventType.AGENT_TASK_FINISHED,
+            {"goal": request.goal, "ok": True, "status": "completed"},
+        )
         runtime.interrupt()
         return result
 
     monkeypatch.setattr(runtime._agent_runtime, "run", interrupt_after_run)
     try:
         runtime.submit_user_text("/write action-finished.txt:yes")
+        assert runtime.wait_for_agent_tasks(timeout=5)
 
         assert (workspace / "action-finished.txt").read_text(encoding="utf-8") == "yes"
         assert EventType.AGENT_TASK_FINISHED in seen
-        assert EventType.ASSISTANT_MESSAGE_FINISHED not in seen
-        assert "完成" not in turn_statuses
-        assert runtime.recent_history() == []
+        assert finished_phases == ["task_ack", "task_result"]
+        assert runtime.recent_history()[-1]["assistant_message"].startswith("任务处理好了。")
     finally:
         runtime.shutdown()

@@ -131,7 +131,7 @@ Hermes 的上下文原则：
 Lumina 可吸收的部分：
 
 - `ContextPack` 应成为每轮 prompt 的唯一上下文载体。
-- prompt 应分区：角色身份、关系状态、用户画像、偏好、长期指令、近期事件、当前情绪判断、能力边界、任务结果。
+- prompt 应分区：角色身份、派生角色画像、关系状态、派生用户画像、近期事件、当前情绪判断、能力边界、任务结果；原子偏好和指令不重复注入。
 - 长上下文要有明确策略：最近对话滑窗 + 结构化长期记忆 + 重要 episode，而不是 embedding 主线。
 - Agent 工具结果必须摘要后进入记忆和 prompt，不能把完整日志长期塞入对话。
 
@@ -453,7 +453,7 @@ Desktop UI
 6. 如果明确 Agent 任务且 Agent 模式开启：AgentTaskService 在授权目录内执行。
 7. CompanionResponse 统一返回 text、emotion、avatar_motion、tts_style、memory_updates、task_state。
 8. RuntimeEvent 驱动 UI、角色动作、TTS 和记忆面板刷新。
-9. MemoryService 追加 raw turn，并把稳定事实写入 profile / relationship / preferences / instructions / episodes。
+9. MemoryService 追加 raw turn；整理器把消息级证据支持的原子事实写入 profile / relationship / preference / instruction / character / episode，再派生用户画像与角色画像。
 ```
 
 这条链路的核心约束：

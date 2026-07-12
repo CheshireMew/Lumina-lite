@@ -140,19 +140,19 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_lite_env.ps1
 
 Lumina Lite 不是只负责闲聊的聊天窗口。当前和后续的能力重点都是 Agent 级任务执行：理解用户目标、拆解步骤、调用本地工具、读写项目文件、执行脚本、整理结果，并把稳定偏好和任务事实沉淀到 Markdown 记忆。
 
-Agent 能力必须进入同一个 `CompanionRuntime`，不能新增第二套聊天入口。runtime 只连接统一的 CLI 执行服务；`lumina_agent`、`claude_code`、`codex_cli` 都由 CLI 注册表管理。详细边界见 [docs/agent-cli-architecture.md](docs/agent-cli-architecture.md)。
+Agent 能力必须进入同一个 `CompanionRuntime`，不能新增第二套聊天入口。runtime 只连接统一的 CLI 执行服务；`lumina_agent`、`claude_code`、`codex_cli`、`grok_build` 都由 CLI 注册表管理。详细边界见 [docs/agent-cli-architecture.md](docs/agent-cli-architecture.md)。
 
 ### 陪伴模式与任务模式
 
 Lumina Lite 默认运行在陪伴模式。陪伴模式只负责对话、记忆和语音交互，不读写用户项目文件，不执行本地命令，也不尝试替用户修改文件。
 
-任务模式必须由用户明确开启。开启后，用户仍然从同一个聊天入口输入需求，但 runtime 会先判断这句话是普通聊天，还是需要调用执行 CLI。能用普通回复解决的问题仍然直接回复；只有需要查文件、改文件、运行脚本或整理本地结果时，才进入任务执行。
+任务模式必须由用户明确开启。开启后，用户仍然从同一个聊天入口输入需求，聊天模型会结合角色人设、关系记忆、当前上下文和 Runtime 提供的实时后台任务快照返回结构化 `TurnDecision`，区分普通聊天、需要追问、本地任务和已有任务控制。能用普通回复解决的问题仍然直接回复；只有 `route = task` 才创建新任务，`route = task_control` 负责查询进度、取消、排队追加任务或回答当前授权问题。陪伴模式完全跳过 `TurnDecision`，只发起一次普通聊天请求，但普通回复仍能看到正在运行的任务快照。
 
-这个判断不是靠另一套聊天入口。普通聊天意图继续交给聊天模型；明确的本地任务直接交给所选执行 CLI，不再让聊天模型承担 Agent 规划。产品级 `/read`、`/write` 等快捷命令会附带结构化动作，其它任务由 CLI 自行规划。
+这个判断不是靠另一套聊天入口，也不再使用本地关键词路由。任务决策和第一次角色回复来自同一次聊天模型请求；模型同时生成包含目标、完整说明、相关上下文、约束和预期产物的 `TaskBrief`。首次回复显示并写入历史后，聊天回合立即结束，`AgentTaskManager` 在独立后台线程中把 `TaskBrief` 交给所选执行 CLI，因此长任务期间仍可继续聊天。CLI 完成后，真实结果等待聊天模型空闲并生成第二次符合人设的异步结果回复。CLI 计划和调试事件只进入任务状态卡与状态事件，不作为系统消息插入聊天正文。
 
 任务模式需要一个明确的授权文件夹。执行 CLI 只能修改这个文件夹里面的内容；写入、删除、移动、生成文件、运行会产生文件变化的命令，都必须限制在这个授权文件夹内。授权文件夹外的内容不能被修改。
 
-所有执行 CLI 必须以授权文件夹作为工作目录，并通过 Lumina 的统一事件和结果格式回到同一轮对话。内置能力已经外置成 `lumina_lite.agent_cli` 子进程；Claude Code 使用 stream-json 的 `control_request/control_response`，Codex 使用 `codex app-server --stdio` JSON-RPC。stdout JSON、stderr、文本增量和真实工具权限请求会先归一成 Lumina 事件；桌面 UI 收到权限请求后，会通过 `CompanionRuntime.answer_agent_permission()` 把用户选择写回 CLI 协议。
+所有执行 CLI 必须以授权文件夹作为工作目录，并通过 Lumina 的统一事件和结果格式回到对应 `task_id`。内置能力已经外置成 `lumina_lite.agent_cli` 子进程；Claude Code 使用 stream-json 的 `control_request/control_response`，Codex 使用 `codex app-server --stdio` JSON-RPC。stdout JSON、stderr、文本增量和真实工具权限请求会先归一成 Lumina 事件；桌面 UI 或 `task_control/respond_permission` 收到用户选择后，会通过 `CompanionRuntime.answer_agent_permission()` 把答案写回 CLI 协议。
 
 Agent CLI 可用性通过 `CompanionRuntime.capability_snapshot()["agent"]` 暴露。程序按注册表自动检测路径；UI 不接受 CLI 路径或任意启动参数。未安装的外部 CLI 会显示安装入口。
 
@@ -160,7 +160,7 @@ Agent CLI 可用性通过 `CompanionRuntime.capability_snapshot()["agent"]` 暴�
 
 聊天输入支持少量产品级 slash 命令：`/chat` 切回陪伴模式，`/agent` 或 `/task` 切到任务模式，`/permission plan|edit|auto` 切换 CLI 权限模式，`/help` 查看命令。任务型快捷命令是 `/read`、`/write`、`/list`、`/delete`、`/move`，都进入同一个 `CompanionRuntime`。读取可以访问授权文件夹外的参考文件；创建、修改、移动、删除和命令执行只能留在授权文件夹内。
 
-Agent 失败后的下一步建议由 `AgentTaskService` 统一生成，最终聊天回复和 Markdown 任务记忆共用同一套文案。第三方 CLI 的依赖缺失、配置缺失、权限等待、CLI 错误和中断会给出对应修复方向。
+Agent 失败分类和下一步建议仍由 `AgentTaskService` 统一生成，作为聊天模型转述真实结果的事实边界；Markdown 对话历史会保留首次接单回复和异步完成回复。第三方 CLI 的依赖缺失、配置缺失和 CLI 错误会进入第二次自然回复；用户主动取消则由任务控制回复和任务状态卡确认，不再伪造完成回复。
 
 这条规则是产品边界，不是安全营销。它的目的很简单：用户平时得到的是普通聊天体验；需要 AI 做事时，用户能清楚知道 AI 可以动哪里、不能动哪里。
 

@@ -99,12 +99,11 @@ OverlayShell {
                             SectionTitle { width:parent.width; title:bridge.tr("memory.long_term"); subtitle:bridge.tr("memory.long_term.detail") }
                             Repeater {
                                 model: [
-                                    {"title":bridge.tr("memory.profile"), "key":"profile", "accent":Theme.lavender},
+                                    {"title":bridge.tr("memory.user_profile"), "key":"user_profile", "accent":Theme.lavender},
+                                    {"title":bridge.tr("memory.character_profile"), "key":"character_profile", "accent":Theme.mint},
                                     {"title":bridge.tr("memory.relationship_card"), "key":"relationship_card", "accent":Theme.accent},
                                     {"title":bridge.tr("memory.relationship_summary"), "key":"relationship_summary", "accent":Theme.accent},
                                     {"title":bridge.tr("memory.relationship"), "key":"relationship", "accent":Theme.accent},
-                                    {"title":bridge.tr("memory.preferences"), "key":"preferences", "accent":Theme.gold},
-                                    {"title":bridge.tr("memory.instructions"), "key":"instructions", "accent":Theme.mint},
                                     {"title":bridge.tr("memory.session_resume_hint"), "key":"session_resume_hint", "accent":Theme.gold},
                                     {"title":bridge.tr("memory.recent_episodes"), "key":"recent_episodes", "accent":Theme.textMuted},
                                     {"title":bridge.tr("memory.episodes"), "key":"episodes", "accent":Theme.textMuted}
@@ -138,7 +137,8 @@ OverlayShell {
                                         Layout.fillWidth: true
                                         model: [
                                             {"label":bridge.tr("memory.filter_all"),"value":""},
-                                            {"label":bridge.tr("memory.profile"),"value":"profile"},
+                                            {"label":bridge.tr("main.memory.profile"),"value":"profile"},
+                                            {"label":bridge.tr("main.memory.character"),"value":"character"},
                                             {"label":bridge.tr("memory.relationship"),"value":"relationship"},
                                             {"label":bridge.tr("memory.preferences"),"value":"preference"},
                                             {"label":bridge.tr("memory.instructions"),"value":"instruction"},
@@ -223,7 +223,7 @@ OverlayShell {
                             anchors.horizontalCenter: parent.horizontalCenter
                             spacing: 14
                             SectionTitle { width:parent.width; title:bridge.tr("memory.write_memory"); subtitle:bridge.tr("memory.write_memory.detail") }
-                            LabeledCombo { id:newCategory; width:parent.width; label:bridge.tr("memory.type"); model:["preference","profile","relationship","instruction","episode"] }
+                            LabeledCombo { id:newCategory; width:parent.width; label:bridge.tr("memory.type"); model:["preference","profile","relationship","instruction","character","episode"] }
                             TextArea { id:newMemory; width:parent.width; height:240; color:Theme.text; placeholderText:bridge.tr("memory.placeholder"); placeholderTextColor:Theme.textFaint; wrapMode:TextArea.Wrap; font.family:Theme.font; font.pixelSize:14; padding:16; background:Rectangle{radius:16;color:"#0CFFFFFF";border.width:1;border.color:newMemory.activeFocus?Theme.accent:Theme.border} }
                             PrimaryButton { anchors.right:parent.right; text:bridge.tr("memory.write"); glyph:"\uE70F"; enabled:newMemory.text.trim().length>0; onClicked:{bridge.createMemory(newCategory.combo.currentText,newMemory.text);newMemory.clear();root.tab=1} }
                         }

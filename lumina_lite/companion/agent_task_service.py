@@ -448,6 +448,7 @@ def _cli_tool_label(tool: str) -> str:
     return {
         "claude_code": "Claude Code",
         "codex_cli": "Codex",
+        "grok_build": "Grok Build",
     }.get(tool, "")
 
 
@@ -473,7 +474,6 @@ def agent_failure_label(error_type: str) -> str:
         "packaging_failed": "打包失败",
         "config_missing": "配置缺失",
         "provider_unavailable": "Provider 不可用",
-        "planner_parse_failed": "规划解析失败",
         "cli_error": "CLI 返回错误",
         "permission_required": "等待权限确认",
         "interrupted": "已中断",

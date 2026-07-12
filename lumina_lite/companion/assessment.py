@@ -35,14 +35,12 @@ class CompanionTurnSignals:
     emotion_category: EmotionCategory | None
     has_planning: bool
     wants_direct_answer: bool
-    wants_local_task: bool
 
     def to_dict(self) -> dict[str, object]:
         return {
             "emotion_category": self.emotion_category.emotion if self.emotion_category is not None else "",
             "has_planning": self.has_planning,
             "wants_direct_answer": self.wants_direct_answer,
-            "wants_local_task": self.wants_local_task,
         }
 
 
@@ -160,15 +158,13 @@ class CompanionTurnAssessment:
 def assess_companion_turn(
     message: str,
     *,
-    agent_enabled: bool,
     relationship_context: str = "",
-    preferences_context: str = "",
-    instructions_context: str = "",
+    user_profile_context: str = "",
     episodes_context: str = "",
     session_context: str = "",
 ) -> CompanionTurnAssessment:
     text = message.strip()
-    signals = classify_companion_turn_signals(text, agent_enabled=agent_enabled)
+    signals = classify_companion_turn_signals(text)
 
     intent = "chat"
     emotion = "calm"
@@ -197,16 +193,6 @@ def assess_companion_turn(
         avatar_cue = "thinking"
         response_style = "practical"
 
-    if signals.wants_local_task:
-        intent = "agent_request"
-        if emotion == "calm":
-            emotion = "focused"
-        if intimacy not in {"needs_comfort", "needs_space"}:
-            intimacy = "neutral"
-        avatar_cue = "thinking"
-        response_style = "practical"
-        memory_action = "consolidate_candidate"
-
     assessment = CompanionTurnAssessment(
         intent=intent,
         emotion=emotion,
@@ -220,35 +206,50 @@ def assess_companion_turn(
     )
     relationship_state = derive_relationship_state(
         relationship_context=relationship_context,
-        preferences_context=preferences_context,
-        instructions_context=instructions_context,
+        user_profile_context=user_profile_context,
     )
     if not relationship_state.is_empty():
         assessment = assessment.with_relationship_state(relationship_state)
     return assessment.with_response_strategy(_response_strategy(assessment))
 
 
-def classify_companion_turn_signals(message: str, *, agent_enabled: bool) -> CompanionTurnSignals:
+def assessment_for_agent_task(
+    assessment: CompanionTurnAssessment,
+) -> CompanionTurnAssessment:
+    updated = replace(
+        assessment,
+        intent="agent_request",
+        emotion="focused" if assessment.emotion == "calm" else assessment.emotion,
+        intimacy=(
+            assessment.intimacy
+            if assessment.intimacy in {"needs_comfort", "needs_space"}
+            else "neutral"
+        ),
+        memory_action="consolidate_candidate",
+        avatar_cue="thinking",
+        response_style="practical",
+    )
+    return updated.with_response_strategy(_response_strategy(updated))
+
+
+def classify_companion_turn_signals(message: str) -> CompanionTurnSignals:
     text = message.strip()
-    lower = text.lower()
     return CompanionTurnSignals(
         emotion_category=_classify_emotion(text),
         has_planning=_contains_any(text, _PLANNING_TERMS),
         wants_direct_answer=_contains_any(text, _DIRECT_RESPONSE_TERMS),
-        wants_local_task=agent_enabled and (_looks_like_local_task(text) or _looks_like_agent_request(lower)),
     )
 
 
 def derive_relationship_state(
     *,
     relationship_context: str = "",
-    preferences_context: str = "",
-    instructions_context: str = "",
+    user_profile_context: str = "",
 ) -> CompanionRelationshipState:
     relationship_text = relationship_context.strip()
     combined = "\n".join(
         part.strip()
-        for part in (relationship_context, preferences_context, instructions_context)
+        for part in (relationship_context, user_profile_context)
         if part.strip()
     )
     if not combined:
@@ -502,44 +503,6 @@ def _dedupe_parts(values: list[str]) -> list[str]:
         seen.add(key)
         result.append(key)
     return result
-
-
-def _looks_like_agent_request(lower: str) -> bool:
-    return any(
-        marker in lower
-        for marker in (
-            "agent",
-            "/read",
-            "/write",
-            "/list",
-            "/delete",
-            "/move",
-        )
-    )
-
-
-def _looks_like_local_task(text: str) -> bool:
-    return _contains_any(
-        text,
-        (
-            "读取",
-            "写入",
-            "列出",
-            "删除",
-            "移动",
-            "运行",
-            "执行",
-            "改文件",
-            "修改文件",
-            "创建文件",
-            "新建",
-            "建一个",
-            "建文件",
-            "整理文件",
-            "工作区里",
-            "在工作区",
-        ),
-    )
 
 
 EMOTION_CATEGORIES = (

@@ -12,6 +12,7 @@ from typing import Any
 
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextPack
+from lumina_lite.memory.evidence import MemoryEvidence, normalize_memory_evidence
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.observability import observability_scope
 from lumina_lite.providers.types import LLMProvider
@@ -19,25 +20,36 @@ from lumina_lite.providers.types import LLMProvider
 logger = logging.getLogger("lumina_lite.memory.curator")
 
 MEMORY_CURATION_BATCH_SIZE = 20
-MEMORY_CATEGORIES = frozenset({"profile", "relationship", "preference", "instruction", "episode"})
+MEMORY_CATEGORIES = frozenset({"profile", "relationship", "preference", "instruction", "character", "episode"})
+USER_SUPPORTED_CATEGORIES = frozenset({"profile", "preference", "instruction"})
 MEMORY_CURATOR_SYSTEM_PROMPT = """你是 Lumina Lite 的长期记忆整理器，不是聊天角色。
 你会收到一批尚未整理的完整对话，以及当前有效记忆。
 请跨多轮判断什么具有长期价值，并输出严格 JSON，禁止 Markdown 代码块和额外解释。
 
 允许的操作：
-- create：创建新记忆，需要 category、content、evidence_turn_ids、reason。
-- update：修正已有记忆，需要 memory_id、content、evidence_turn_ids、reason。
-- archive：停用错误、过时或被替代的记忆，需要 memory_id、evidence_turn_ids、reason。
+- create：创建新记忆，需要 category、content、evidence、reason。
+- update：修正已有记忆，需要 memory_id、content、evidence、reason。
+- archive：停用错误、过时或被替代的记忆，需要 memory_id、evidence、reason。
 - noop：整批没有值得长期保存的内容。
 
-允许类别：profile、relationship、preference、instruction、episode。
-只保存稳定身份、长期偏好、长期指令、关系变化、重要共同经历或明确未完成事项。
+允许类别：
+- profile：用户明确说出的稳定身份、处境或长期事实；每条必须只引用 user 消息。
+- preference：用户明确表达的长期互动偏好；每条必须只引用 user 消息。
+- instruction：用户明确给出的长期约定；每条必须只引用 user 消息。
+- relationship：双方关系或共同目标发生的稳定变化；至少引用一条 user 消息。
+- character：角色在与这个用户长期相处中实际表现出的性格、表达习惯、价值倾向或行为特质。只允许引用 assistant 消息；相同行为必须在至少两个不同回合出现。用户无需认可，用户的要求、赞同或反对也不能直接创建、修改或停用角色特质。
+- episode：值得以后想起的重要共同经历或明确未完成事项；至少引用一条 user 消息。
+
+evidence 是消息级证据数组，每项格式为 {"turn_id":"turn_...","role":"user|assistant"}。role 必须与实际消息来源一致。
+用户事实、偏好和指令的内容只能来自 user 原话；assistant 只能帮助理解语境，绝不能作为这些类别的事实来源。
+character 描述的是角色自己已经反复表现出的行为倾向，不是预设人设。不要凭一次措辞、一次情绪或一次任务回复永久定性；每批最多创建或修改两条 character。角色后来在至少两个不同回合持续表现出相反倾向时，才可以更新或停用旧特质。
+只保存稳定身份、长期偏好、长期指令、关系变化、逐渐形成的角色特质、重要共同经历或明确未完成事项。
 不要保存寒暄、临时问题、普通问答、模型措辞、测试结果、命令输出、Git 列表、系统诊断或内部自动检查。
-不得把推测当事实；每个变更必须引用本批次内真实存在的 turn_id。
+不得把推测当事实；每个变更必须引用本批次内真实存在的消息证据。
 新信息与旧记忆重复时返回 noop；更正旧记忆时使用 update 或 archive + create。
 
 输出格式：
-{"operations":[{"action":"create|update|archive|noop","category":"...","memory_id":"...","content":"...","evidence_turn_ids":["turn_..."],"reason":"..."}]}
+{"operations":[{"action":"create|update|archive|noop","category":"...","memory_id":"...","content":"...","evidence":[{"turn_id":"turn_...","role":"user"}],"reason":"..."}]}
 """
 
 
@@ -47,7 +59,7 @@ class MemoryCurationOperation:
     category: str = ""
     memory_id: str = ""
     content: str = ""
-    evidence_turn_ids: tuple[str, ...] = ()
+    evidence: tuple[MemoryEvidence, ...] = ()
     reason: str = ""
 
 
@@ -139,7 +151,12 @@ class MemoryCurator:
                 response = self._provider.generate_reply(context, pack)
             operations = _parse_curation_operations(
                 response,
-                allowed_turn_ids=frozenset(turn_ids),
+                allowed_evidence=frozenset(
+                    (str(turn.get("id") or ""), role)
+                    for turn in turns
+                    for role, key in (("user", "user_message"), ("assistant", "assistant_message"))
+                    if str(turn.get("id") or "") and str(turn.get(key) or "").strip()
+                ),
                 existing_items=self._memory.list_memory_items(
                     include_pending=True,
                     include_archived=True,
@@ -198,7 +215,7 @@ class MemoryCurator:
                     source=source,
                     confidence=0.90,
                     status=status,
-                    evidence_turn_ids=operation.evidence_turn_ids,
+                    evidence=operation.evidence,
                     reason=operation.reason,
                     batch_id=batch_id,
                 )
@@ -208,7 +225,7 @@ class MemoryCurator:
                     operation.memory_id,
                     operation.content,
                     source=source,
-                    evidence_turn_ids=operation.evidence_turn_ids,
+                    evidence=operation.evidence,
                     reason=operation.reason,
                     batch_id=batch_id,
                 ):
@@ -217,7 +234,7 @@ class MemoryCurator:
             if not self._memory.archive_memory_item(
                 operation.memory_id,
                 source=source,
-                evidence_turn_ids=operation.evidence_turn_ids,
+                evidence=operation.evidence,
                 reason=operation.reason,
                 batch_id=batch_id,
             ):
@@ -256,7 +273,7 @@ def _batch_id(turn_ids: tuple[str, ...]) -> str:
 def _parse_curation_operations(
     response: str,
     *,
-    allowed_turn_ids: frozenset[str],
+    allowed_evidence: frozenset[tuple[str, str]],
     existing_items: list[dict[str, str]],
 ) -> tuple[MemoryCurationOperation, ...]:
     text = response.strip()
@@ -281,13 +298,9 @@ def _parse_curation_operations(
         if action == "noop":
             operations.append(MemoryCurationOperation(action="noop"))
             continue
-        evidence = tuple(
-            str(value).strip()
-            for value in raw.get("evidence_turn_ids", [])
-            if str(value).strip()
-        ) if isinstance(raw.get("evidence_turn_ids"), list) else ()
-        if not evidence or any(turn_id not in allowed_turn_ids for turn_id in evidence):
-            raise ValueError("Memory curator evidence must reference this batch")
+        evidence = normalize_memory_evidence(raw.get("evidence") if isinstance(raw.get("evidence"), list) else ())
+        if not evidence or any((item.turn_id, item.role) not in allowed_evidence for item in evidence):
+            raise ValueError("Memory curator evidence must reference exact messages in this batch")
         reason = str(raw.get("reason") or "").strip()
         if not reason:
             raise ValueError("Memory curator operation reason is required")
@@ -297,19 +310,44 @@ def _parse_curation_operations(
         if action == "create":
             if category not in MEMORY_CATEGORIES or not content or len(content) > 1_000:
                 raise ValueError("Invalid memory create operation")
+            target_category = category
         else:
             if memory_id not in known_items:
                 raise ValueError(f"Unknown memory id: {memory_id}")
             if action == "update" and (not content or len(content) > 1_000):
                 raise ValueError("Invalid memory update operation")
+            target_category = str(known_items[memory_id].get("category") or "")
+        _validate_memory_evidence(target_category, evidence, action=action)
         operations.append(
             MemoryCurationOperation(
                 action=action,
                 category=category,
                 memory_id=memory_id,
                 content=content,
-                evidence_turn_ids=evidence,
+                evidence=evidence,
                 reason=reason,
             )
         )
     return tuple(operations)
+
+
+def _validate_memory_evidence(
+    category: str,
+    evidence: tuple[MemoryEvidence, ...],
+    *,
+    action: str,
+) -> None:
+    roles = {item.role for item in evidence}
+    if category in USER_SUPPORTED_CATEGORIES:
+        if roles != {"user"}:
+            raise ValueError(f"{category} memory may only use user-message evidence")
+        return
+    if category == "character":
+        assistant_turns = {item.turn_id for item in evidence if item.role == "assistant"}
+        if roles != {"assistant"} or len(assistant_turns) < 2:
+            raise ValueError(
+                f"Character {action} requires assistant-message evidence from at least two turns"
+            )
+        return
+    if category in {"relationship", "episode"} and "user" not in roles:
+        raise ValueError(f"{category} memory requires user-message evidence")

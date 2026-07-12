@@ -9,6 +9,7 @@ from uuid import uuid4
 from lumina_lite.companion.assessment import derive_relationship_state
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.events import EventBus, EventType
+from lumina_lite.memory.evidence import MemoryEvidence, normalize_memory_evidence
 from lumina_lite.memory.markdown_store import MEMORY_ENTRY_SEPARATOR, MarkdownMemoryStore
 from lumina_lite.memory.schemas import MemoryContextPack
 from lumina_lite.observability import current_observability_context
@@ -61,21 +62,28 @@ class MemoryService:
     def build_memory_context_pack(self, query: str) -> MemoryContextPack:
         snapshot = self._store.read_snapshot()
         sections = self._store.read_stable_sections(snapshot=snapshot)
-        profile = _bounded_context(sections.get("profile", ""), STABLE_SECTION_CHAR_LIMIT)
+        user_profile = _bounded_context(
+            _build_user_profile_view(
+                facts=sections.get("profile", ""),
+                preferences=sections.get("preferences", ""),
+                instructions=sections.get("instructions", ""),
+            ),
+            STABLE_SECTION_CHAR_LIMIT,
+        )
+        character_profile = _bounded_context(
+            _build_character_profile_view(sections.get("character", "")),
+            STABLE_SECTION_CHAR_LIMIT,
+        )
         relationship = _bounded_context(sections.get("relationship", ""), STABLE_SECTION_CHAR_LIMIT)
-        preferences = _bounded_context(sections.get("preferences", ""), STABLE_SECTION_CHAR_LIMIT)
-        instructions = _bounded_context(sections.get("instructions", ""), STABLE_SECTION_CHAR_LIMIT)
         return MemoryContextPack(
-            profile=profile,
+            user_profile=user_profile,
+            character_profile=character_profile,
             relationship=relationship,
             relationship_summary=_summarize_relationship_context(relationship),
             relationship_card=_build_relationship_state_card(
                 relationship_context=relationship,
-                preferences_context=preferences,
-                instructions_context=instructions,
+                user_profile_context=user_profile,
             ),
-            preferences=preferences,
-            instructions=instructions,
             episodes=_bounded_context(
                 self._store.search_episodes(query, snapshot=snapshot),
                 EPISODE_CONTEXT_CHAR_LIMIT,
@@ -168,7 +176,7 @@ class MemoryService:
         confidence: float = 1.0,
         status: str = "active",
         episode_type: str = "",
-        evidence_turn_ids: Iterable[str] = (),
+        evidence: Iterable[MemoryEvidence] = (),
         reason: str = "",
         batch_id: str = "",
     ) -> str:
@@ -179,6 +187,7 @@ class MemoryService:
             confidence=confidence,
             status=status,
             episode_type=episode_type,
+            evidence=normalize_memory_evidence(evidence),
             created_at=self._next_memory_created_at(),
         )
         self._events.publish(
@@ -194,7 +203,7 @@ class MemoryService:
             source=source,
             before=None,
             after={"status": status, "content": content},
-            evidence_turn_ids=evidence_turn_ids,
+            evidence=evidence,
             reason=reason,
             batch_id=batch_id,
         )
@@ -205,7 +214,7 @@ class MemoryService:
         memory_id: str,
         *,
         source: str = "manual",
-        evidence_turn_ids: Iterable[str] = (),
+        evidence: Iterable[MemoryEvidence] = (),
         reason: str = "",
         batch_id: str = "",
     ) -> bool:
@@ -220,7 +229,7 @@ class MemoryService:
                 source=source,
                 before=before,
                 after={**(before or {}), "status": "archived"},
-                evidence_turn_ids=evidence_turn_ids,
+                evidence=evidence,
                 reason=reason,
                 batch_id=batch_id,
             )
@@ -303,12 +312,17 @@ class MemoryService:
         content: str,
         *,
         source: str = "manual",
-        evidence_turn_ids: Iterable[str] = (),
+        evidence: Iterable[MemoryEvidence] = (),
         reason: str = "",
         batch_id: str = "",
     ) -> bool:
         before = self._memory_item_by_id(memory_id)
-        updated = self._store.update_memory_item_content(memory_id, content)
+        normalized_evidence = normalize_memory_evidence(evidence)
+        updated = self._store.update_memory_item_content(
+            memory_id,
+            content,
+            evidence=normalized_evidence,
+        )
         if updated:
             self._events.publish(EventType.MEMORY_ITEM_UPDATED, {"memory_id": memory_id})
             self._append_memory_audit(
@@ -318,7 +332,7 @@ class MemoryService:
                 source=source,
                 before=before,
                 after={**(before or {}), "content": content},
-                evidence_turn_ids=evidence_turn_ids,
+                evidence=normalized_evidence,
                 reason=reason,
                 batch_id=batch_id,
             )
@@ -346,7 +360,7 @@ class MemoryService:
         source: str,
         before: dict[str, object] | None,
         after: dict[str, object] | None,
-        evidence_turn_ids: Iterable[str] = (),
+        evidence: Iterable[MemoryEvidence] = (),
         reason: str = "",
         batch_id: str = "",
     ) -> None:
@@ -365,7 +379,7 @@ class MemoryService:
                 "session_id": context.session_id,
                 "turn_id": context.turn_id,
                 "task_id": context.task_id,
-                "evidence_turn_ids": [str(value) for value in evidence_turn_ids if str(value)],
+                "evidence": [item.to_dict() for item in normalize_memory_evidence(evidence)],
                 "reason": reason,
                 "before": before,
                 "after": after,
@@ -493,13 +507,11 @@ def _summarize_relationship_context(text: str, *, max_items: int = 6, max_chars:
 def _build_relationship_state_card(
     *,
     relationship_context: str,
-    preferences_context: str,
-    instructions_context: str,
+    user_profile_context: str,
 ) -> str:
     state = derive_relationship_state(
         relationship_context=relationship_context,
-        preferences_context=preferences_context,
-        instructions_context=instructions_context,
+        user_profile_context=user_profile_context,
     )
     if state.is_empty() and not relationship_context.strip():
         return ""
@@ -517,6 +529,30 @@ def _build_relationship_state_card(
             lines.append("当前关系摘要：")
             lines.extend(summary.splitlines())
     return "\n".join(lines)
+
+
+def _build_user_profile_view(*, facts: str, preferences: str, instructions: str) -> str:
+    return _build_derived_view(
+        (
+            ("用户事实", facts),
+            ("互动偏好", preferences),
+            ("长期约定", instructions),
+        )
+    )
+
+
+def _build_character_profile_view(character_traits: str) -> str:
+    return _build_derived_view((("相处中逐渐形成的角色特质", character_traits),))
+
+
+def _build_derived_view(sections: Iterable[tuple[str, str]]) -> str:
+    blocks: list[str] = []
+    for title, source in sections:
+        items = _readable_memory_items(source)
+        if not items:
+            continue
+        blocks.append("\n".join((f"{title}：", *(f"- {item}" for item in items))))
+    return "\n\n".join(blocks)
 
 
 def _relationship_role_label(role: str) -> str:

@@ -17,6 +17,7 @@ from lumina_lite.companion.agent_runtime import (
     AgentRuntimeService,
     ClaudeCodeBackend,
     CodexCliBackend,
+    GrokBuildBackend,
     build_agent_backend,
     default_agent_cli_argv,
 )
@@ -88,7 +89,7 @@ def _pack(user_message: str):
 
     return ContextPack(
         user_message=user_message,
-        preferences_context="用户喜欢中文。",
+        user_profile_context="互动偏好：\n- 用户喜欢中文。",
     )
 
 class FakeTTSProvider:
@@ -231,29 +232,40 @@ class CompanionStateCaptureLLMProvider(NoopLLMRequestLifecycle):
         self.last_capability_boundary = pack.capability_boundary
         yield "我在。"
 
-class BoundaryChatLLMProvider(NoopLLMRequestLifecycle):
-    provider_id = "boundary_chat"
+class TurnDecisionLLMProvider(NoopLLMRequestLifecycle):
+    provider_id = "turn_decision_test"
+    context_window_tokens = 16_384
+    max_output_tokens = 2_048
 
-    def __init__(self, planner_reply: str) -> None:
-        self.planner_reply = planner_reply
-        self.planner_prompt_seen = False
-        self.last_relationship_context = ""
-        self.last_companion_state = ""
-        self.last_capability_boundary = ""
+    def __init__(
+        self,
+        decision: dict[str, object] | str,
+        *,
+        result_reply: str = "[happy]任务处理好了。",
+        chat_reply: str = "普通聊天回复。",
+    ) -> None:
+        self.decision = decision
+        self.result_reply = result_reply
+        self.chat_reply = chat_reply
+        self.decision_packs = []
+        self.result_packs = []
+        self.chat_packs = []
 
     def generate_reply(self, context, pack) -> str:
-        self.planner_prompt_seen = "Agent 模式路由器" in pack.system_prompt
-        self.last_relationship_context = pack.relationship_context
-        self.last_companion_state = pack.companion_state
-        self.last_capability_boundary = pack.capability_boundary
-        return self.planner_reply
+        del context
+        if "长期记忆整理器" in pack.system_prompt:
+            return '{"operations":[]}'
+        if pack.request_purpose == "task_mode_decision":
+            self.decision_packs.append(pack)
+            return self.decision if isinstance(self.decision, str) else json.dumps(self.decision, ensure_ascii=False)
+        if pack.request_purpose == "agent_result_response":
+            self.result_packs.append(pack)
+            return self.result_reply
+        self.chat_packs.append(pack)
+        return self.chat_reply
 
     def stream_reply(self, context, pack):
-        self.planner_prompt_seen = "Agent 模式路由器" in pack.system_prompt
-        self.last_relationship_context = pack.relationship_context
-        self.last_companion_state = pack.companion_state
-        self.last_capability_boundary = pack.capability_boundary
-        yield "normal chat should not run"
+        yield self.generate_reply(context, pack)
 
 class SlowStreamingLLMProvider(NoopLLMRequestLifecycle):
     provider_id = "slow"

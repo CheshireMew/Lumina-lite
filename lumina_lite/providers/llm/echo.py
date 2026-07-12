@@ -48,10 +48,10 @@ def _context_hints(pack: ContextPack) -> str:
         parts.append(f"我记得你最近的状态：{recent_user_state}")
     if session_context == "new_session_recent_memory":
         parts.append("我会把最近记录当作接续线索，但不会假装一直在场。")
-    if pack.preferences_context.strip():
+    if pack.user_profile_context.strip():
         parts.append("我会按你已经说明的偏好来回应。")
-    if pack.instructions_context.strip():
-        parts.append("我会遵守你留下的长期指令。")
+    if pack.character_profile_context.strip():
+        parts.append("我会自然延续我们相处中慢慢形成的样子。")
     if pack.episodes_context.strip():
         excerpt = _memory_excerpt(pack.episodes_context, limit=96)
         if excerpt:

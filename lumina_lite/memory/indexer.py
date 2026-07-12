@@ -6,7 +6,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-MEMORY_INDEX_VERSION = 1
+from lumina_lite.memory.evidence import MemoryEvidence, normalize_memory_evidence
+
+MEMORY_INDEX_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -29,11 +31,12 @@ class MemoryIndexEntry:
     source: str
     confidence: str
     episode_type: str
+    evidence: tuple[MemoryEvidence, ...]
     created_at: str
     content: str
 
     @classmethod
-    def from_dict(cls, *, path: str, item: dict[str, str]) -> MemoryIndexEntry:
+    def from_dict(cls, *, path: str, item: dict[str, Any]) -> MemoryIndexEntry:
         return cls(
             path=path,
             id=item["id"],
@@ -42,6 +45,7 @@ class MemoryIndexEntry:
             source=item["source"],
             confidence=item["confidence"],
             episode_type=item["episode_type"],
+            evidence=normalize_memory_evidence(item.get("evidence")),
             created_at=item["created_at"],
             content=item["content"],
         )
@@ -117,4 +121,7 @@ def _index_entry(value: Any) -> MemoryIndexEntry | None:
     )
     if any(not isinstance(value.get(field), str) for field in fields):
         return None
-    return MemoryIndexEntry(**{field: value[field] for field in fields})
+    return MemoryIndexEntry(
+        **{field: value[field] for field in fields},
+        evidence=normalize_memory_evidence(value.get("evidence")),
+    )

@@ -19,12 +19,11 @@ class ConversationTurn:
 
 @dataclass(frozen=True)
 class MemoryContextPack:
-    profile: str = ""
+    user_profile: str = ""
+    character_profile: str = ""
     relationship: str = ""
     relationship_summary: str = ""
     relationship_card: str = ""
-    preferences: str = ""
-    instructions: str = ""
     episodes: str = ""
     recent_episodes: str = ""
 
@@ -32,10 +31,9 @@ class MemoryContextPack:
         return "\n\n".join(
             part
             for part in (
-                self.profile.strip(),
+                self.user_profile.strip(),
+                self.character_profile.strip(),
                 self.relationship.strip(),
-                self.preferences.strip(),
-                self.instructions.strip(),
             )
             if part
         )
@@ -55,10 +53,9 @@ class MemoryContextPack:
         return "\n\n".join(
             part
             for part in (
-                self.profile.strip(),
+                self.user_profile.strip(),
+                self.character_profile.strip(),
                 self.prompt_relationship_text(),
-                self.preferences.strip(),
-                self.instructions.strip(),
             )
             if part
         )

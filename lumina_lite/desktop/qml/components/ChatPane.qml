@@ -106,6 +106,83 @@ Surface {
         }
 
         Rectangle {
+            id: agentTaskCard
+            objectName: "agentTaskCard"
+            property var task: bridge.activeAgentTasks.length > 0 ? bridge.activeAgentTasks[0] : ({})
+            visible: bridge.activeAgentTasks.length > 0
+            Layout.fillWidth: true
+            Layout.preferredHeight: visible ? 68 : 0
+            color: "#B5141925"
+            border.width: 1
+            border.color: "#38A99AF8"
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 18
+                anchors.rightMargin: 14
+                spacing: 12
+
+                Rectangle {
+                    width: 34
+                    height: 34
+                    radius: 12
+                    color: "#20A99AF8"
+                    Text {
+                        anchors.centerIn: parent
+                        text: "\uE945"
+                        color: Theme.lavender
+                        font.family: Theme.iconFont
+                        font.pixelSize: 16
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 3
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Text {
+                            Layout.fillWidth: true
+                            text: agentTaskCard.task.goal || bridge.tr("main.agent_task.title")
+                            color: Theme.text
+                            elide: Text.ElideRight
+                            font.family: Theme.font
+                            font.pixelSize: 13
+                            font.weight: Font.DemiBold
+                        }
+                        Text {
+                            visible: bridge.activeAgentTasks.length > 1
+                            text: "+" + (bridge.activeAgentTasks.length - 1)
+                            color: Theme.textMuted
+                            font.family: Theme.font
+                            font.pixelSize: 11
+                        }
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: (agentTaskCard.task.status_label || "")
+                              + " · " + (agentTaskCard.task.stage || "")
+                              + " · " + (agentTaskCard.task.elapsed_text || "0:00")
+                        color: agentTaskCard.task.status === "waiting_permission"
+                               ? Theme.warning : Theme.textMuted
+                        elide: Text.ElideRight
+                        font.family: Theme.font
+                        font.pixelSize: 11
+                    }
+                }
+
+                IconButton {
+                    visible: Boolean(agentTaskCard.task.can_cancel)
+                    glyph: "\uE71A"
+                    label: bridge.tr("main.agent_task.cancel")
+                    accentColor: Theme.danger
+                    onClicked: bridge.cancelAgentTask(agentTaskCard.task.task_id || "")
+                }
+            }
+        }
+
+        Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: composer.implicitHeight + 22
             color: "#9E121722"

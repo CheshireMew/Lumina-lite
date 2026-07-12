@@ -122,6 +122,44 @@ CLI_DEFINITIONS: tuple[CliDefinition, ...] = (
         install_command=("npm", "install", "-g", "@openai/codex"),
         install_help_url="https://developers.openai.com/codex/cli/",
     ),
+    CliDefinition(
+        cli_id="grok_build",
+        name="Grok Build",
+        executable="grok",
+        auth_modes=("account", "api"),
+        permission_modes=(
+            PermissionModeDefinition(
+                "plan",
+                "Plan（只读）",
+                "Plan (read-only)",
+                "使用 Grok Plan 模式；所有修改权限请求由 Lumina 拒绝。",
+                "Use Grok Plan mode and have Lumina reject every mutation request.",
+            ),
+            PermissionModeDefinition(
+                "accept_edits",
+                "交互批准修改",
+                "Approve changes interactively",
+                "Grok 的真实工具请求显示在 Lumina；每次允许前先检查工作区边界。",
+                "Show Grok's real tool requests in Lumina and check the workspace boundary before approval.",
+            ),
+            PermissionModeDefinition(
+                "auto",
+                "Auto（工作区内自动执行）",
+                "Auto (automatic in workspace)",
+                "工作区内请求由 Lumina 后台批准，工作区外写操作始终拒绝。",
+                "Have Lumina approve requests inside the workspace and always deny writes outside it.",
+            ),
+        ),
+        install_command=(
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "Invoke-RestMethod https://x.ai/cli/install.ps1 | Invoke-Expression",
+        ),
+        install_help_url="https://docs.x.ai/build/overview",
+    ),
 )
 
 
@@ -219,7 +257,12 @@ def cli_auth_snapshot(cli_id: str) -> dict[str, object]:
     resolved = resolve_cli_executable(definition)
     if not resolved:
         return {"authenticated": False, "reason": "not_installed", "detail": ""}
-    arguments = ("auth", "status", "--json") if cli_id == "claude_code" else ("login", "status")
+    if cli_id == "claude_code":
+        arguments = ("auth", "status", "--json")
+    elif cli_id == "grok_build":
+        arguments = ("models",)
+    else:
+        arguments = ("login", "status")
     try:
         completed = subprocess.run(
             _platform_cli_command(resolved, *arguments),
@@ -239,6 +282,9 @@ def cli_auth_snapshot(cli_id: str) -> dict[str, object]:
             payload = {}
         authenticated = completed.returncode == 0 and bool(payload.get("loggedIn"))
         method = str(payload.get("authMethod") or "")
+    elif cli_id == "grok_build":
+        authenticated = completed.returncode == 0 and "not authenticated" not in output.lower()
+        method = "account" if authenticated else ""
     else:
         authenticated = completed.returncode == 0 and "logged in" in output.lower()
         method = "account" if authenticated else ""
@@ -258,6 +304,7 @@ def _cli_candidate_paths(executable: str) -> tuple[Path, ...]:
         os.environ.get("npm_config_prefix", ""),
         str(Path(os.environ.get("APPDATA", "")) / "npm") if os.environ.get("APPDATA") else "",
         str(Path.home() / ".local" / "bin"),
+        str(Path.home() / ".grok" / "bin"),
         "D:/Tools/npm-global",
     ):
         if value:

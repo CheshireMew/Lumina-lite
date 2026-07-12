@@ -51,10 +51,9 @@ def assemble_context_pack(
     stable_budget = min(int(input_budget * 0.28), available)
     stable_sections = _fit_sections(
         (
-            ("profile", memory.profile),
+            ("user_profile", memory.user_profile),
+            ("character_profile", memory.character_profile),
             ("relationship", memory.prompt_relationship_text()),
-            ("preferences", memory.preferences),
-            ("instructions", memory.instructions),
         ),
         stable_budget,
     )
@@ -95,10 +94,9 @@ def assemble_context_pack(
         user_message=projected_user_message,
         system_prompt=projected_system_prompt,
         companion_state=projected_companion_state,
-        profile_context=stable_sections.get("profile", ""),
+        user_profile_context=stable_sections.get("user_profile", ""),
+        character_profile_context=stable_sections.get("character_profile", ""),
         relationship_context=stable_sections.get("relationship", ""),
-        preferences_context=stable_sections.get("preferences", ""),
-        instructions_context=stable_sections.get("instructions", ""),
         episodes_context=episodes_context,
         continuity_context=continuity_context,
         capability_boundary=projected_capability_boundary,
@@ -115,10 +113,9 @@ def estimate_context_pack_tokens(pack: ContextPack) -> int:
     values: list[str] = [
         pack.system_prompt,
         pack.companion_state,
-        pack.profile_context,
+        pack.user_profile_context,
+        pack.character_profile_context,
         pack.relationship_context,
-        pack.preferences_context,
-        pack.instructions_context,
         pack.episodes_context,
         pack.continuity_context,
         pack.capability_boundary,
