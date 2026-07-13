@@ -14,15 +14,15 @@ from lumina_lite.avatar.registry import resolve_avatar_manifest_path
 from lumina_lite.avatar.sprite_player import SpritePlayer
 from lumina_lite.companion.events import EventBus, EventType, RuntimeEvent
 from lumina_lite.companion.runtime import CompanionRuntime
-from lumina_lite.config.service import ConfigService
 from lumina_lite.config.cli_catalog import cli_snapshot, get_cli_definition
+from lumina_lite.config.service import ConfigService
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.avatar_window import AvatarWindow
 from lumina_lite.desktop.qml_window import QmlControlWindow
 from lumina_lite.desktop.tray import TrayController
 from lumina_lite.diagnostics import (
-    configure_file_logging,
     config_revision,
+    configure_file_logging,
     developer_json,
     install_global_exception_logging,
     runtime_environment_snapshot,

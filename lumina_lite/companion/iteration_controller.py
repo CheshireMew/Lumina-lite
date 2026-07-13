@@ -874,12 +874,12 @@ def _next_scope_candidates(*, can_start_next_scope: bool) -> list[dict[str, Any]
         {
             "id": "agent_turn_execution",
             "title": "Route actionable user tasks through the Agent service inside CompanionRuntime.",
-            "objective": "Detect task-style user turns, run them through AgentTaskService, and surface progress through runtime events.",
+            "objective": "Detect task-style user turns, queue them in AgentTaskManager, execute through the single AgentRuntimeService, and surface progress through runtime events.",
             "rationale": "The project target requires Agent-level ability without creating a second chat or task entrypoint.",
             "primary_paths": [
                 "lumina_lite/companion/runtime.py",
                 "lumina_lite/companion/turn_service.py",
-                "lumina_lite/companion/agent_task_service.py",
+                "lumina_lite/companion/agent_results.py",
                 "tests/test_lumina_lite_runtime.py",
             ],
             "verification_commands": verification,

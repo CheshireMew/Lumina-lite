@@ -12,6 +12,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback.
     except ModuleNotFoundError:
         tomllib = None
 
+from lumina_lite.avatar.registry import DEFAULT_CHARACTER_ID, resolve_avatar_manifest_path
 from lumina_lite.config.ai_connections import provider_definitions
 from lumina_lite.config.cli_catalog import get_cli_definition
 from lumina_lite.config.defaults import DEFAULT_CONFIG
@@ -211,6 +212,13 @@ def _valid_provider_profiles(value: object, *, invalid_fields: list[str]) -> lis
 
 
 def _validate_cross_fields(data: dict[str, Any], invalid_fields: list[str]) -> None:
+    companion = data["companion"]
+    try:
+        resolve_avatar_manifest_path(str(companion["character_id"]))
+    except FileNotFoundError:
+        invalid_fields.append("companion.character_id")
+        companion["character_id"] = DEFAULT_CHARACTER_ID
+
     audio = data["audio"]
     if audio["speech_end_threshold"] > audio["speech_start_threshold"]:
         for field in ("speech_start_threshold", "speech_end_threshold"):

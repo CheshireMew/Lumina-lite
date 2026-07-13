@@ -20,7 +20,7 @@ from lumina_lite.providers.types import LLMProvider
 logger = logging.getLogger("lumina_lite.memory.curator")
 
 MEMORY_CURATION_BATCH_SIZE = 20
-MEMORY_CATEGORIES = frozenset({"profile", "relationship", "preference", "instruction", "character", "episode"})
+MEMORY_CATEGORIES = frozenset({"profile", "relationship", "preference", "instruction", "episode"})
 USER_SUPPORTED_CATEGORIES = frozenset({"profile", "preference", "instruction"})
 MEMORY_CURATOR_SYSTEM_PROMPT = """你是 Lumina Lite 的长期记忆整理器，不是聊天角色。
 你会收到一批尚未整理的完整对话，以及当前有效记忆。
@@ -37,13 +37,11 @@ MEMORY_CURATOR_SYSTEM_PROMPT = """你是 Lumina Lite 的长期记忆整理器，
 - preference：用户明确表达的长期互动偏好；每条必须只引用 user 消息。
 - instruction：用户明确给出的长期约定；每条必须只引用 user 消息。
 - relationship：双方关系或共同目标发生的稳定变化；至少引用一条 user 消息。
-- character：角色在与这个用户长期相处中实际表现出的性格、表达习惯、价值倾向或行为特质。只允许引用 assistant 消息；相同行为必须在至少两个不同回合出现。用户无需认可，用户的要求、赞同或反对也不能直接创建、修改或停用角色特质。
 - episode：值得以后想起的重要共同经历或明确未完成事项；至少引用一条 user 消息。
 
 evidence 是消息级证据数组，每项格式为 {"turn_id":"turn_...","role":"user|assistant"}。role 必须与实际消息来源一致。
-用户事实、偏好和指令的内容只能来自 user 原话；assistant 只能帮助理解语境，绝不能作为这些类别的事实来源。
-character 描述的是角色自己已经反复表现出的行为倾向，不是预设人设。不要凭一次措辞、一次情绪或一次任务回复永久定性；每批最多创建或修改两条 character。角色后来在至少两个不同回合持续表现出相反倾向时，才可以更新或停用旧特质。
-只保存稳定身份、长期偏好、长期指令、关系变化、逐渐形成的角色特质、重要共同经历或明确未完成事项。
+用户事实、偏好和指令的内容只能来自 user 原话；assistant 只能帮助理解语境，绝不能作为这些类别的事实来源。即使 assistant 在更早回合断言过某件事，或当前对话沿用了该断言，它也仍然不是用户事实或共同经历的证据。
+只保存稳定身份、长期偏好、长期指令、关系变化、重要共同经历或明确未完成事项。
 不要保存寒暄、临时问题、普通问答、模型措辞、测试结果、命令输出、Git 列表、系统诊断或内部自动检查。
 不得把推测当事实；每个变更必须引用本批次内真实存在的消息证据。
 新信息与旧记忆重复时返回 noop；更正旧记忆时使用 update 或 archive + create。
@@ -119,6 +117,20 @@ class MemoryCurator:
         turn_ids: tuple[str, ...],
         batch_id: str,
     ) -> bool:
+        curatable_turns = [
+            turn
+            for turn in turns
+            if str(turn.get("role_dialogue_act") or "") != "recall"
+        ]
+        if not curatable_turns:
+            self._write_state(
+                {
+                    "last_processed_turn_id": turn_ids[-1],
+                    "last_batch_id": batch_id,
+                    "processed_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            return True
         payload = {
             "batch_id": batch_id,
             "turns": [
@@ -128,7 +140,7 @@ class MemoryCurator:
                     "user": str(turn.get("user_message") or ""),
                     "assistant": str(turn.get("assistant_message") or ""),
                 }
-                for turn in turns
+                for turn in curatable_turns
             ],
             "active_memories": [
                 {
@@ -153,7 +165,7 @@ class MemoryCurator:
                 response,
                 allowed_evidence=frozenset(
                     (str(turn.get("id") or ""), role)
-                    for turn in turns
+                    for turn in curatable_turns
                     for role, key in (("user", "user_message"), ("assistant", "assistant_message"))
                     if str(turn.get("id") or "") and str(turn.get(key) or "").strip()
                 ),
@@ -338,16 +350,11 @@ def _validate_memory_evidence(
     action: str,
 ) -> None:
     roles = {item.role for item in evidence}
+    if category == "character":
+        raise ValueError("Character state is owned by Role State, not memory curation")
     if category in USER_SUPPORTED_CATEGORIES:
         if roles != {"user"}:
             raise ValueError(f"{category} memory may only use user-message evidence")
-        return
-    if category == "character":
-        assistant_turns = {item.turn_id for item in evidence if item.role == "assistant"}
-        if roles != {"assistant"} or len(assistant_turns) < 2:
-            raise ValueError(
-                f"Character {action} requires assistant-message evidence from at least two turns"
-            )
         return
     if category in {"relationship", "episode"} and "user" not in roles:
         raise ValueError(f"{category} memory requires user-message evidence")

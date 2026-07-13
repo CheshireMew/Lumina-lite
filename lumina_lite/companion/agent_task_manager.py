@@ -7,9 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 
-from lumina_lite.companion.agent_task_service import AgentTaskResult
+from lumina_lite.companion.agent_results import AgentTaskResult
 from lumina_lite.companion.events import EventBus, EventType, RuntimeEvent
-
 
 TERMINAL_TASK_STATUSES = {"completed", "failed", "cancelled"}
 ACTIVE_TASK_STATUSES = {
@@ -19,6 +18,7 @@ ACTIVE_TASK_STATUSES = {
     "cancelling",
     "finalizing",
 }
+MAX_RETAINED_TERMINAL_TASKS = 64
 
 
 @dataclass(frozen=True)
@@ -69,6 +69,7 @@ class AgentTaskManager:
         with self._condition:
             if self._shutdown:
                 raise RuntimeError("Agent task manager is shut down.")
+            self._prune_terminal_tasks_locked()
             if work.task_id in self._tasks:
                 raise ValueError(f"Duplicate Agent task id: {work.task_id}")
             task = _ManagedAgentTask(
@@ -169,9 +170,11 @@ class AgentTaskManager:
             question_id = str(item.get("permission_question_id") or "")
             if question_id:
                 lines.append(f"  permission_question_id: {question_id}")
+                raw_options = item.get("permission_options")
+                options = raw_options if isinstance(raw_options, list) else []
                 lines.append(
                     "  permission_options: "
-                    + ", ".join(str(value) for value in item.get("permission_options") or [])
+                    + ", ".join(str(value) for value in options)
                 )
         return "\n".join(lines)
 
@@ -206,13 +209,13 @@ class AgentTaskManager:
                 snapshots.append(self._snapshot_locked(task))
             active_id = self._active_task_id
             if active_id:
-                task = self._tasks.get(active_id)
-                if task is not None:
-                    task.cancel_requested = True
-                    task.status = "cancelling"
-                    task.stage = "正在停止"
-                    task.updated_at = time.time()
-                    snapshots.append(self._snapshot_locked(task))
+                active_task = self._tasks.get(active_id)
+                if active_task is not None:
+                    active_task.cancel_requested = True
+                    active_task.status = "cancelling"
+                    active_task.stage = "正在停止"
+                    active_task.updated_at = time.time()
+                    snapshots.append(self._snapshot_locked(active_task))
             self._condition.notify_all()
         for snapshot in snapshots:
             self._publish(snapshot)
@@ -284,15 +287,20 @@ class AgentTaskManager:
 
     def _event_task_locked(self, event: RuntimeEvent) -> _ManagedAgentTask | None:
         task_id = str(event.payload.get("task_id") or "").strip()
-        if task_id:
-            return self._tasks.get(task_id)
-        if event.type in {
-            EventType.AGENT_CLI_OUTPUT_DELTA,
-            EventType.AGENT_CLI_ERROR_DELTA,
-            EventType.AGENT_CLI_PERMISSION_REQUIRED,
-        }:
-            return self._tasks.get(self._active_task_id)
-        return None
+        return self._tasks.get(task_id) if task_id else None
+
+    def _prune_terminal_tasks_locked(self) -> None:
+        terminal = sorted(
+            (
+                task
+                for task in self._tasks.values()
+                if task.status in TERMINAL_TASK_STATUSES
+            ),
+            key=lambda task: task.finished_at or task.updated_at,
+            reverse=True,
+        )
+        for task in terminal[MAX_RETAINED_TERMINAL_TASKS:]:
+            self._tasks.pop(task.work.task_id, None)
 
     def _ensure_worker_locked(self) -> None:
         if self._worker is not None and self._worker.is_alive():

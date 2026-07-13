@@ -4,17 +4,11 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-
 TASK_MODE_DECISION_PROTOCOL = """
-任务模式决策协议：你必须结合当前角色人设、关系状态、用户偏好、长期记忆和最近对话，判断这轮应该聊天、追问，还是执行本地任务。
-
-这是内部结构化决策阶段。前文关于最终回复形式、只输出角色台词或不暴露判断过程的要求，
-只约束 assistant_reply 字段里的内容；本轮整体输出必须严格使用下面的 JSON 格式。
-
-只输出一个 JSON 对象，禁止 Markdown 代码块和额外文字：
+根据当前消息、最近对话和实时任务状态，输出一个任务路由 JSON：
 {
   "route": "chat|clarify|task|task_control",
-  "assistant_reply": "展示给用户的自然回复",
+  "clarification_need": "仅 clarify 使用：执行前还缺少的关键信息",
   "task": null 或 {
     "goal": "清晰、可验证的任务目标",
     "instructions": "交给执行 CLI 的完整任务说明",
@@ -32,26 +26,18 @@ TASK_MODE_DECISION_PROTOCOL = """
 
 路由规则：
 - chat：用户在聊天、询问、讨论、设想、征求建议或解释概念，即使话题里出现“文件、运行、创建、删除”等词，也不执行。
-- clarify：用户确实想让你执行，但缺少会实质改变结果的关键信息；自然追问，不生成 task。
+- clarify：用户确实想让系统执行，但缺少会实质改变结果的关键信息；填写 clarification_need，不生成 task。
 - task：用户明确要求现在执行本地文件、命令或工作区操作。
 - task_control：用户在询问现有后台任务的进度、要求取消、追加后续工作，或回答当前授权问题；不把这些话误判成新的独立任务。
 
-assistant_reply 规则：
-- 填写前先判断一个真实的当前角色在这个情境下最自然会说什么；必须符合当前人设、双方关系和对话场景，不要工单口吻、固定模板或机械复述。
-- chat 时直接完整回答用户，回复可长可短，长度由当前对话真正需要的内容决定；clarify 时自然地只问最关键的问题。
-- task 时用一两句自然地告诉用户你会接手；如果已有任务，独立的新任务会进入队列，不能谎称已经同时开始。绝不能声称已经完成，也不要暴露 JSON、路由、CLI、内部工具或任务协议。
-- task_control 时必须严格依据 Runtime 提供的实时任务状态自然回答；status 不得猜测进度，cancel 表达正在停止，follow_up 明确说明会排在当前任务后继续，respond_permission 说明已经按用户选择回应授权。
-- 不要固定使用“我帮你……正在做”；根据语境自然变化措辞。
-
 task 规则：
-- instructions 必须足以让执行 CLI 独立完成任务，保留用户的具体要求、对象、格式、路径、成功标准和必要细节。
-- relevant_context 只选择对本任务有帮助的上下文；必须标明来源，不要把无关聊天或整份长期记忆塞进去。
-- 不得虚构上下文中不存在的要求、路径、文件或完成状态。
+- instructions 完整保留当前消息中的对象、格式、路径、成功标准和必要细节。
+- relevant_context 只承载最近对话中与该任务直接相关的内容并标明来源。
 
 task_control 规则：
 - status 不生成 task 或 follow_up_task。
 - cancel 必须指向存在的活动任务。
-- follow_up 必须提供完整 follow_up_task，作为当前任务结束后执行的独立任务，不得假装已向运行中的 CLI 临时注入指令。
+- follow_up 提供完整 follow_up_task，作为当前任务结束后执行的独立任务。
 - respond_permission 只有在实时状态包含 permission_question_id 和 permission_options 时才能使用；permission_answer 必须与其中一个可选值完全相同。
 """.strip()
 
@@ -123,7 +109,7 @@ class TaskControl:
 @dataclass(frozen=True)
 class TurnDecision:
     route: str
-    assistant_reply: str
+    clarification_need: str = ""
     task: TaskBrief | None = None
     task_control: TaskControl | None = None
     raw_response: str = ""
@@ -140,25 +126,28 @@ def parse_turn_decision(raw_response: str) -> TurnDecision:
     route = str(payload.get("route") or "").strip().lower()
     if route not in {"chat", "clarify", "task", "task_control"}:
         raise ValueError("TurnDecision route must be chat, clarify, task, or task_control.")
-    assistant_reply = _bounded_text(payload.get("assistant_reply"), limit=8000)
-    if not assistant_reply:
-        raise ValueError("TurnDecision assistant_reply is required.")
     if route != "task":
         task_control = (
             _parse_task_control(payload.get("task_control"))
             if route == "task_control"
             else None
         )
+        clarification_need = (
+            _bounded_text(payload.get("clarification_need"), limit=1000)
+            if route == "clarify"
+            else ""
+        )
+        if route == "clarify" and not clarification_need:
+            raise ValueError("Clarify route requires clarification_need.")
         return TurnDecision(
             route=route,
-            assistant_reply=assistant_reply,
+            clarification_need=clarification_need,
             task_control=task_control,
             raw_response=raw,
         )
     task = _parse_task_brief(payload.get("task"))
     return TurnDecision(
         route=route,
-        assistant_reply=assistant_reply,
         task=task,
         raw_response=raw,
     )
@@ -166,14 +155,9 @@ def parse_turn_decision(raw_response: str) -> TurnDecision:
 
 def fallback_chat_decision(raw_response: str, *, reason: str) -> TurnDecision:
     raw = str(raw_response or "").strip()
-    reply = raw
-    if raw.startswith("{") or raw.startswith("```"):
-        reply = "我刚才没把你的意思判断稳妥。你可以换种说法告诉我，是想聊聊，还是要我现在动手处理？"
-    if not reply:
-        reply = "我刚才没听清你的意思。你愿意再说一遍吗？"
     return TurnDecision(
         route="clarify",
-        assistant_reply=reply[:8000],
+        clarification_need="需要确认用户是想继续讨论，还是要求现在执行本地任务。",
         raw_response=raw,
         parse_error=reason,
     )

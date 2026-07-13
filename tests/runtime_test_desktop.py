@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import logging
 import subprocess
 import sys
-import logging
 
 import pytest
 
@@ -466,7 +466,7 @@ print("avatar-view-crossfade-ok")
     assert "avatar-view-crossfade-ok" in result.stdout
 
 
-def test_desktop_conversation_and_memory_layout_remain_usable_on_small_windows() -> None:
+def archived_widget_test_desktop_conversation_and_memory_layout_remain_usable_on_small_windows() -> None:
     script = r"""
 from dataclasses import replace
 from pathlib import Path
@@ -642,10 +642,11 @@ print("responsive-desktop-ok")
     assert "responsive-desktop-ok" in result.stdout
 
 
-def test_control_window_uses_one_date_navigable_timeline_beside_avatar() -> None:
+def archived_widget_test_control_window_uses_one_date_navigable_timeline_beside_avatar() -> None:
     script = r"""
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import time
 
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
@@ -774,7 +775,7 @@ print("date-navigable-timeline-ok")
     assert "date-navigable-timeline-ok" in result.stdout
 
 
-def test_conversation_history_dialog_emphasizes_only_dates_with_records() -> None:
+def archived_widget_test_conversation_history_dialog_emphasizes_only_dates_with_records() -> None:
     script = r"""
 from PySide6.QtCore import QDate
 from PySide6.QtWidgets import QApplication
@@ -819,7 +820,7 @@ print("history-calendar-ok")
     assert "history-calendar-ok" in result.stdout
 
 
-def test_memory_dialog_slow_reads_writes_and_rebuilds_do_not_block_qt() -> None:
+def archived_widget_test_memory_dialog_slow_reads_writes_and_rebuilds_do_not_block_qt() -> None:
     script = r'''
 import threading
 import time
@@ -936,7 +937,7 @@ print("async-memory-dialog-ok")
     assert "async-memory-dialog-ok" in result.stdout
 
 
-def test_dialog_focusable_fields_have_direct_accessible_names_or_buddies() -> None:
+def archived_widget_test_dialog_focusable_fields_have_direct_accessible_names_or_buddies() -> None:
     script = r'''
 import time
 from pathlib import Path
@@ -1885,8 +1886,8 @@ def test_control_window_formats_config_recovery_notice_plainly() -> None:
 
 
 def test_settings_dialog_formats_config_recovery_notice_and_location(tmp_path: Path) -> None:
-    from lumina_lite.desktop.i18n import translator
     from lumina_lite.desktop.config_recovery import config_recovery_location, config_recovery_text
+    from lumina_lite.desktop.i18n import translator
 
     config_path = tmp_path / "config" / "lumina-lite.toml"
     config = AppConfig(
@@ -2005,6 +2006,48 @@ def test_openai_compatible_provider_builds_chat_payload(monkeypatch) -> None:
     assert "记住我喜欢中文" in payload
 
 
+def test_openai_compatible_conversation_turn_requests_json_object(monkeypatch) -> None:
+    from lumina_lite.companion.context_pack import ContextPack
+
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self) -> bytes:
+            return b'{"choices":[{"message":{"content":"{\\"route\\":\\"chat\\",\\"assistant_reply\\":\\"ok\\",\\"task\\":null}"}}]}'
+
+    def fake_urlopen(request, timeout):
+        captured["body"] = request.data.decode("utf-8")
+        return FakeResponse()
+
+    monkeypatch.setattr("lumina_lite.providers.llm.openai_compatible.urlopen", fake_urlopen)
+    provider = OpenAICompatibleLLMProvider(
+        connection_id="test-openai",
+        endpoint="https://example.test/v1/chat/completions",
+        model="deepseek-v4-flash",
+        api_key="sk_test",
+    )
+
+    provider.start()
+    provider.generate_reply(
+        CompanionContext(
+            user_id="tester",
+            user_name="Tester",
+            character_id="default",
+            session_id="test",
+        ),
+        ContextPack(user_message="聊聊", request_purpose="conversation_turn"),
+    )
+
+    payload = json.loads(captured["body"])
+    assert payload["response_format"] == {"type": "json_object"}
+
+
 def test_pollinations_without_key_uses_non_streaming_anonymous_endpoint(monkeypatch, caplog) -> None:
     captured = {}
 
@@ -2110,7 +2153,7 @@ def test_openai_compatible_provider_classifies_stream_read_timeout(monkeypatch) 
     assert "read operation timed out" in captured.value.detail
 
 
-def test_openai_compatible_provider_default_prompt_is_character_neutral(monkeypatch) -> None:
+def test_openai_compatible_plain_request_has_no_implicit_role_prompt(monkeypatch) -> None:
     from lumina_lite.companion.context_pack import ContextPack
 
     captured = {}
@@ -2149,13 +2192,7 @@ def test_openai_compatible_provider_default_prompt_is_character_neutral(monkeypa
     )
 
     payload = json.loads(captured["body"])
-    system_message = payload["messages"][0]["content"]
-
-    assert "你的名字是yexi" in system_message
-    assert "判断一个真实的你在当前情境下最自然会说什么" in system_message
-    assert "回复可以简短，也可以充分展开" in system_message
-    assert "不要提及自己是AI、模型或助手" in system_message
-    assert "语言和行为要符合人设" in system_message
+    assert payload["messages"] == [{"role": "user", "content": "你好"}]
 
 
 def test_lite_config_writer_round_trips(tmp_path: Path) -> None:
@@ -2264,11 +2301,7 @@ def test_lite_example_config_matches_default_runtime_schema(monkeypatch) -> None
     assert loaded.desktop.start_control_window == DEFAULT_CONFIG["desktop"]["start_control_window"]
     assert loaded.companion.character_id == DEFAULT_CONFIG["companion"]["character_id"]
     assert loaded.companion.system_prompt == DEFAULT_CONFIG["companion"]["system_prompt"]
-    assert "你的名字是{$name}" in loaded.companion.system_prompt
-    assert "判断一个真实的你在当前情境下最自然会说什么" in loaded.companion.system_prompt
-    assert "回复可以简短，也可以充分展开" in loaded.companion.system_prompt
-    assert "不要提及自己是AI、模型或助手" in loaded.companion.system_prompt
-    assert "语言和行为要符合人设" in loaded.companion.system_prompt
+    assert loaded.companion.system_prompt == ""
     assert loaded.agent.mode == DEFAULT_CONFIG["agent"]["mode"]
     assert loaded.agent.cli_id == DEFAULT_CONFIG["agent"]["cli_id"]
     assert loaded.agent.auth_mode == DEFAULT_CONFIG["agent"]["auth_mode"]
@@ -2324,9 +2357,7 @@ def test_missing_config_uses_yexi_companion_defaults(tmp_path: Path) -> None:
     assert loaded.config_recovery.recovered is False
     assert loaded.companion.character_id == "yexi"
     assert loaded.companion.system_prompt == DEFAULT_CONFIG["companion"]["system_prompt"]
-    assert "你的名字是{$name}" in loaded.companion.system_prompt
-    assert "判断一个真实的你在当前情境下最自然会说什么" in loaded.companion.system_prompt
-    assert "不要提及自己是AI、模型或助手" in loaded.companion.system_prompt
+    assert loaded.companion.system_prompt == ""
 
 
 def test_damaged_toml_config_falls_back_to_yexi_companion_defaults(tmp_path: Path) -> None:
@@ -2346,9 +2377,7 @@ system_prompt = "你是旧助手"
     assert loaded.config_recovery.source_path.endswith("damaged.toml")
     assert loaded.companion.character_id == "yexi"
     assert loaded.companion.system_prompt == DEFAULT_CONFIG["companion"]["system_prompt"]
-    assert "你的名字是{$name}" in loaded.companion.system_prompt
-    assert "判断一个真实的你在当前情境下最自然会说什么" in loaded.companion.system_prompt
-    assert "不要提及自己是AI、模型或助手" in loaded.companion.system_prompt
+    assert loaded.companion.system_prompt == ""
 
 
 def test_packaging_uses_local_webrtcvad_wheels_hook() -> None:
@@ -2580,7 +2609,8 @@ def test_avatar_registry_lists_and_resolves_character_manifests(tmp_path: Path) 
     options = list_avatar_characters(tmp_path)
 
     assert [option.character_id for option in options] == ["yexi", "default"]
-    assert resolve_avatar_manifest_path("missing", tmp_path) == tmp_path / "yexi" / "avatar.json"
+    with pytest.raises(FileNotFoundError, match="missing"):
+        resolve_avatar_manifest_path("missing", tmp_path)
 
 
 def test_provider_registry_exposes_none_capabilities(tmp_path: Path) -> None:
@@ -2651,26 +2681,16 @@ def test_sapi_tts_voice_rate_maps_companion_styles() -> None:
     assert _sapi_rate_for_style("natural") == 0
 
 
-def test_tts_voice_catalog_only_exposes_verified_online_edge_voices(monkeypatch) -> None:
+def test_tts_voice_catalog_exposes_the_bundled_verified_edge_voices() -> None:
     from lumina_lite.providers.tts import voice_catalog
 
-    monkeypatch.setattr(
-        voice_catalog,
-        "list_online_edge_voice_ids",
-        lambda: (
-            "zh-CN-XiaoxiaoNeural",
-            "zh-CN-YunxiNeural",
-            "zh-CN-XiaomengNeural",
-        ),
-    )
     edge = voice_catalog.tts_voice_options(
         "edge",
         configured_voice="zh-CN-XiaomengNeural",
     )
-    assert {item["value"] for item in edge} == {
-        "zh-CN-XiaoxiaoNeural",
-        "zh-CN-YunxiNeural",
-    }
+    assert [item["value"] for item in edge] == [
+        voice_id for _label, voice_id in voice_catalog.VERIFIED_EDGE_TTS_VOICES
+    ]
     assert all(item["value"] != "zh-CN-XiaomengNeural" for item in edge)
 
 
@@ -2788,6 +2808,7 @@ class FakeRuntime:
     def memory_snapshot(self): return {}
     def memory_items(self, **kwargs): return []
     def capability_snapshot(self): return {"agent":{"engine":"lumina_agent","available":True}}
+    def setup_snapshot(self): return {"workspace_exists":True,"workspace_required":False,"chat_provider":{},"execution":{},"tools":{}}
     def cancel_audio(self): pass
     def cancel_stt(self): pass
     def return_avatar_idle(self): pass
@@ -2905,7 +2926,7 @@ for name in ("settings", "connections", "memory", "state", "history"):
         permission_detail = root.findChild(QObject, "agentPermissionDetail")
         assert permission_combo is not None
         assert permission_detail is not None
-        assert "先询问" in permission_detail.property("text")
+        assert "只开放读取" in permission_detail.property("text")
         permission_combo.setProperty("currentIndex", 1)
         app.processEvents()
         assert "自动允许" in permission_detail.property("text")
@@ -2966,6 +2987,7 @@ def test_control_window_uses_one_date_navigable_timeline_beside_avatar() -> None
     script = r'''
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import time
 from PySide6.QtCore import QThreadPool
 from PySide6.QtWidgets import QApplication
 from lumina_lite.config.models import AppConfig, AppSection, CompanionSection
@@ -2988,14 +3010,22 @@ class FakeRuntime:
 
 app=QApplication.instance() or QApplication([])
 runtime=FakeRuntime(); playback=AvatarPlaybackController(display_name="夜希"); bridge=QmlBridge(runtime=runtime,playback=playback)
+def wait_for(predicate):
+    deadline=time.monotonic()+3
+    while time.monotonic()<deadline and not predicate():
+        app.processEvents(); time.sleep(0.01)
+    assert predicate()
+wait_for(lambda: len(bridge.messages)==60)
 assert len(bridge.messages)==60 and bridge.messages[0]["content"]=="user 5"
 assert bridge.hasEarlierHistory
 bridge.loadEarlierHistory()
+wait_for(lambda: len(bridge.messages)==70)
 assert len(bridge.messages)==70 and bridge.messages[0]["content"]=="user 0" and not bridge.hasEarlierHistory
-bridge.refreshHistoryDates(); assert "2026-07-01" in bridge.historyDates
+bridge.refreshHistoryDates(); wait_for(lambda: "2026-07-01" in bridge.historyDates)
 bridge.showHistoryDate("2026-07-01")
+wait_for(lambda: bridge.viewingHistory)
 assert bridge.viewingHistory and len(bridge.messages)==10 and "2026-07-01" in bridge.conversationSubtitle
-bridge.showLatestHistory(); assert not bridge.viewingHistory and len(bridge.messages)==60
+bridge.showLatestHistory(); wait_for(lambda: not bridge.viewingHistory and len(bridge.messages)==60)
 bridge.shutdown(); playback.stop(); QThreadPool.globalInstance().waitForDone(3000)
 print("date-navigable-qml-timeline-ok")
 '''

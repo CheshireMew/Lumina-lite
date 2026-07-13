@@ -44,8 +44,8 @@ flowchart TD
   C --> E["Turn Decision"]
   D --> E
   E --> F["普通聊天 LLM Provider"]
-  E --> G["授权 AgentTaskService"]
-  G --> H["ToolRegistry / ActionExecutor"]
+  E --> G["授权 AgentTaskManager"]
+  G --> H["AgentRuntimeService / CLI backend"]
   F --> I["CompanionResponse"]
   H --> I
   I --> J["RuntimeEvent"]
@@ -401,7 +401,7 @@ Lumina 应吸收：
 | 单一 Agent loop | `CompanionRuntime` 单一入口 |
 | turn context 构造 | `ContextPack` / `MemoryContextPack` |
 | memory fence | prompt 中明确区分记忆和用户输入 |
-| tool registry | `ToolRegistry` |
+| Agent 工具能力 | 选定 CLI backend 的能力目录 |
 | tool guardrails | Agent workspace 边界和操作分类 |
 | tool result budget | 工具输出先摘要再回复和记忆 |
 | event stream | runtime event 驱动 UI / avatar / TTS |

@@ -27,14 +27,14 @@ class ObservabilityContext:
         }
 
 
-_CURRENT_CONTEXT: ContextVar[ObservabilityContext] = ContextVar(
+_CURRENT_CONTEXT: ContextVar[ObservabilityContext | None] = ContextVar(
     "lumina_observability_context",
-    default=ObservabilityContext(),
+    default=None,
 )
 
 
 def current_observability_context() -> ObservabilityContext:
-    return _CURRENT_CONTEXT.get()
+    return _CURRENT_CONTEXT.get() or ObservabilityContext()
 
 
 def new_trace_id(prefix: str = "trace") -> str:
@@ -65,7 +65,7 @@ def observability_scope(
         task_id=current.task_id if task_id is None else task_id,
         operation=current.operation if operation is None else operation,
     )
-    token: Token[ObservabilityContext] = _CURRENT_CONTEXT.set(next_context)
+    token: Token[ObservabilityContext | None] = _CURRENT_CONTEXT.set(next_context)
     try:
         yield next_context
     finally:

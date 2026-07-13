@@ -12,8 +12,8 @@ import lumina_lite.companion.action_executor as action_executor_module
 import lumina_lite.companion.agent_runtime as agent_runtime_module
 from lumina_lite.avatar.avatar_director import AvatarDirector
 from lumina_lite.companion.action_executor import ActionExecutor, ActionResult, AgentAction
+from lumina_lite.companion.agent_results import AgentArtifact, AgentTaskResult
 from lumina_lite.companion.agent_runtime import AgentExecutionRequest, AgentRuntimeService
-from lumina_lite.companion.agent_task_service import AgentArtifact, AgentTaskResult
 from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.runtime import CompanionRuntime
 from lumina_lite.config.models import (
@@ -31,7 +31,7 @@ from lumina_lite.config.service import ConfigService
 from lumina_lite.memory.markdown_store import MarkdownMemoryStore
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.providers.registry import ProviderRegistry
-from tests.runtime_test_support import TurnDecisionLLMProvider
+from tests.runtime_test_support import TurnEnvelopeLLMProvider
 
 
 def _memory(events: EventBus, root: Path) -> MemoryService:
@@ -42,11 +42,10 @@ def _memory(events: EventBus, root: Path) -> MemoryService:
     )
 
 
-def _task_decision_provider(goal: str, instructions: str) -> TurnDecisionLLMProvider:
-    return TurnDecisionLLMProvider(
+def _task_decision_provider(goal: str, instructions: str) -> TurnEnvelopeLLMProvider:
+    return TurnEnvelopeLLMProvider(
         {
             "route": "task",
-            "assistant_reply": "好，我去处理一下。",
             "task": {
                 "goal": goal,
                 "instructions": instructions,
@@ -54,7 +53,8 @@ def _task_decision_provider(goal: str, instructions: str) -> TurnDecisionLLMProv
                 "constraints": [],
                 "expected_outputs": [],
             },
-        }
+        },
+        chat_reply="好，我去处理一下。",
     )
 
 

@@ -12,7 +12,6 @@ from urllib.request import Request, urlopen
 
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextPack
-from lumina_lite.config.defaults import DEFAULT_SYSTEM_PROMPT, render_system_prompt
 from lumina_lite.providers.types import ProviderRequestError
 
 logger = logging.getLogger("lumina_lite.ai")
@@ -80,6 +79,8 @@ class OpenAICompatibleLLMProvider:
             "stream": False,
             "max_tokens": self.max_output_tokens,
         }
+        if pack.request_purpose in {"conversation_turn", "runtime_event_turn"}:
+            payload["response_format"] = {"type": "json_object"}
         started_at = time.perf_counter()
         self._log_request(prepared, payload, context=context, pack=pack)
         request = Request(
@@ -264,32 +265,21 @@ class OpenAICompatibleLLMProvider:
             self._active_responses.pop(prepared.request_id, None)
 
     def _messages(self, context: CompanionContext, pack: ContextPack) -> list[dict[str, str]]:
-        system_parts = [
-            pack.system_prompt.strip()
-            or render_system_prompt(DEFAULT_SYSTEM_PROMPT, name=context.character_id),
-            f"当前用户名：{context.user_name}",
-        ]
-        memory_sections = [
-            ("用户画像（由用户事实派生）", pack.user_profile_context),
-            ("角色成长画像（由长期互动派生）", pack.character_profile_context),
-            ("关系状态", pack.relationship_context),
-            ("相关事件", pack.episodes_context),
-        ]
-        structured_memory = "\n\n".join(
-            f"## {title}\n{text.strip()}"
-            for title, text in memory_sections
-            if text.strip()
-        )
-        if structured_memory:
-            system_parts.append("长期记忆：\n" + structured_memory)
-        if pack.continuity_context.strip():
-            system_parts.append("对话接续：\n" + pack.continuity_context.strip())
-        if pack.companion_state.strip():
-            system_parts.append("当前伴侣判断：\n" + pack.companion_state.strip())
-        if pack.capability_boundary.strip():
-            system_parts.append("能力边界：\n" + pack.capability_boundary.strip())
-
-        messages = [{"role": "system", "content": "\n\n".join(system_parts)}]
+        if pack.request_purpose in {"conversation_turn", "runtime_event_turn"}:
+            system_parts = [pack.system_prompt.strip()]
+            if pack.companion_state.strip():
+                system_parts.append(pack.companion_state.strip())
+            messages = [{"role": "system", "content": "\n\n".join(system_parts)}]
+            messages.extend(
+                {"role": message.role, "content": message.content}
+                for message in pack.conversation_messages
+                if message.role in {"user", "assistant"} and message.content.strip()
+            )
+            messages.append({"role": "user", "content": pack.user_message})
+            return messages
+        messages: list[dict[str, str]] = []
+        if pack.system_prompt.strip():
+            messages.append({"role": "system", "content": pack.system_prompt.strip()})
         messages.extend(
             {"role": message.role, "content": message.content}
             for message in pack.conversation_messages

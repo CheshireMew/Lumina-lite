@@ -5,7 +5,7 @@ import logging
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -51,9 +51,9 @@ from lumina_lite.desktop.workers import (
     connection_test_work,
 )
 from lumina_lite.diagnostics import create_diagnostic_bundle, log_file_path
+from lumina_lite.observability import new_trace_id, observability_scope
 from lumina_lite.providers.stt.audio_capture import list_input_devices
 from lumina_lite.providers.tts.voice_catalog import tts_voice_options
-from lumina_lite.observability import new_trace_id, observability_scope
 
 HISTORY_PAGE_TURNS = 30
 LOG_VIEW_TAIL_BYTES = 400_000
@@ -179,6 +179,7 @@ class QmlBridge(QObject):
     connectionTestFinished = Signal(bool, str)
     cliInstallFinished = Signal(str, bool, str)
     settingsSaved = Signal(str)
+    settingsOptionsChanged = Signal()
 
     def __init__(
         self,
@@ -231,12 +232,19 @@ class QmlBridge(QObject):
         self._voice_input_suppressed = False
         self._tasks: dict[str, WorkTask] = {}
         self._task_callbacks: dict[str, Any] = {}
+        self._audio_devices: list[Any] = []
+        self._tts_voice_options: dict[str, list[dict[str, str]]] = {}
         self._avatar_state_path = runtime.config.app.data_dir / "avatar_view_state.json"
         self._playback.frame_changed.connect(self._handle_avatar_frame)
         self._playback.metadata_changed.connect(self._handle_avatar_metadata)
         self._playback.motion_finished.connect(self._handle_motion_finished)
         self._load_initial_avatar_source()
         self._load_initial_history()
+        self._start_task(
+            "device-catalogs",
+            self._load_device_catalogs,
+            self._finish_device_catalogs,
+        )
         self.refresh_memory()
         self._agent_task_timer = QTimer(self)
         self._agent_task_timer.setInterval(1000)
@@ -268,7 +276,7 @@ class QmlBridge(QObject):
     def avatarMotion(self) -> str:
         return self._avatar_motion
 
-    @Property("QVariantList", notify=avatarMetadataChanged)
+    @Property("QVariantList", notify=avatarMetadataChanged)  # type: ignore[arg-type]
     def motionOptions(self) -> list[dict[str, str]]:
         try:
             manifest = load_avatar_manifest(
@@ -298,7 +306,7 @@ class QmlBridge(QObject):
     def avatarAnchorY(self) -> float:
         return self._avatar_anchor_y
 
-    @Property("QVariantList", notify=messagesChanged)
+    @Property("QVariantList", notify=messagesChanged)  # type: ignore[arg-type]
     def messages(self) -> list[dict[str, str]]:
         return list(self._messages)
 
@@ -306,7 +314,7 @@ class QmlBridge(QObject):
     def turnRunning(self) -> bool:
         return self._turn_running
 
-    @Property("QVariantList", notify=agentTasksChanged)
+    @Property("QVariantList", notify=agentTasksChanged)  # type: ignore[arg-type]
     def activeAgentTasks(self) -> list[dict[str, object]]:
         values = [
             self._decorate_agent_task(item)
@@ -366,15 +374,15 @@ class QmlBridge(QObject):
     def hasEarlierHistory(self) -> bool:
         return bool(self._oldest_history_time) and not self._history_exhausted
 
-    @Property("QVariantList", notify=historyChanged)
+    @Property("QVariantList", notify=historyChanged)  # type: ignore[arg-type]
     def historyDates(self) -> list[str]:
         return list(self._history_dates)
 
-    @Property("QVariantList", notify=memoryChanged)
+    @Property("QVariantList", notify=memoryChanged)  # type: ignore[arg-type]
     def memoryItems(self) -> list[dict[str, str]]:
         return list(self._memory_items)
 
-    @Property("QVariantMap", notify=memoryChanged)
+    @Property("QVariantMap", notify=memoryChanged)  # type: ignore[arg-type]
     def memorySnapshot(self) -> dict[str, str]:
         return dict(self._memory_snapshot)
 
@@ -388,16 +396,16 @@ class QmlBridge(QObject):
     def logText(self) -> str:
         return self._log_text
 
-    @Property("QVariantMap", notify=toastChanged)
+    @Property("QVariantMap", notify=toastChanged)  # type: ignore[arg-type]
     def toast(self) -> dict[str, str]:
         return dict(self._toast)
 
-    @Property("QVariantMap", notify=permissionChanged)
+    @Property("QVariantMap", notify=permissionChanged)  # type: ignore[arg-type]
     def permissionPrompt(self) -> dict[str, object]:
         return dict(self._permission_prompt)
 
     @Slot(str, result=str)
-    def tr(self, key: str) -> str:
+    def tr(self, key: str) -> str:  # type: ignore[override]
         return self._i18n.t(key)
 
     @Slot(str, result=str)
@@ -433,34 +441,25 @@ class QmlBridge(QObject):
 
     @Slot(result=str)
     def exportDiagnosticBundle(self) -> str:
-        try:
+        if "diagnostic-export" in self._tasks:
+            return ""
+
+        def work() -> Path:
             with observability_scope(
                 trace_id=new_trace_id("trace_diagnostic"),
                 session_id=self._runtime.session_id,
                 operation="diagnostic_export",
             ):
-                path = create_diagnostic_bundle(
+                return create_diagnostic_bundle(
                     data_dir=self._runtime.config.app.data_dir,
                     config=self._runtime.config,
                     config_path=self._runtime.config_path,
                     memory_root=self._runtime.config.memory.path,
                     runtime_snapshot=self._runtime.diagnostic_snapshot(),
                 )
-        except Exception as exc:
-            logger.exception("DIAGNOSTIC BUNDLE EXPORT FAILED")
-            self._show_toast(
-                "error",
-                self._i18n.t("main.logs.export"),
-                str(exc),
-            )
-            return ""
-        self._show_toast(
-            "success",
-            self._i18n.t("main.logs.export"),
-            self._i18n.t("main.logs.exported", path=str(path)),
-        )
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
-        return str(path)
+
+        self._start_task("diagnostic-export", work, self._finish_diagnostic_export)
+        return ""
 
     @Slot(str, "QVariantMap", result=str)
     def trv(self, key: str, values: dict[str, object]) -> str:
@@ -480,6 +479,8 @@ class QmlBridge(QObject):
     def _start_message_turn(self, message: str, *, parent_trace_id: str) -> bool:
         if self._history_view_date:
             self.showLatestHistory()
+            self._show_toast("info", self._i18n.t("history.button"), "已切回最新对话，请再次发送。")
+            return False
         self._set_turn_running(True)
         thread = TurnThread(
             runtime=self._runtime,
@@ -527,9 +528,23 @@ class QmlBridge(QObject):
 
     @Slot()
     def loadEarlierHistory(self) -> None:
-        if self._history_exhausted or not self._oldest_history_time:
+        if (
+            self._history_exhausted
+            or not self._oldest_history_time
+            or "history-earlier" in self._tasks
+        ):
             return
-        turns = self._runtime.recent_history(HISTORY_PAGE_TURNS, before=self._oldest_history_time)
+        cursor = self._oldest_history_time
+        self._start_task(
+            "history-earlier",
+            lambda: self._runtime.recent_history(HISTORY_PAGE_TURNS, before=cursor),
+            lambda result: self._finish_earlier_history(cursor, result),
+        )
+
+    def _finish_earlier_history(self, cursor: str, result: object) -> None:
+        if self._history_view_date or cursor != self._oldest_history_time:
+            return
+        turns = result if isinstance(result, list) else []
         if not turns:
             self._history_exhausted = True
             self.historyChanged.emit()
@@ -542,12 +557,25 @@ class QmlBridge(QObject):
 
     @Slot()
     def refreshHistoryDates(self) -> None:
-        self._history_dates = self._runtime.history_dates()
-        self.historyChanged.emit()
+        if "history-dates" not in self._tasks:
+            self._start_task(
+                "history-dates",
+                self._runtime.history_dates,
+                self._finish_history_dates,
+            )
 
     @Slot(str)
     def showHistoryDate(self, day: str) -> None:
-        turns = self._runtime.history_for_date(day)
+        token = f"history-date:{day}"
+        if token not in self._tasks:
+            self._start_task(
+                token,
+                lambda: self._runtime.history_for_date(day),
+                lambda result: self._finish_history_date(day, result),
+            )
+
+    def _finish_history_date(self, day: str, result: object) -> None:
+        turns = result if isinstance(result, list) else []
         if not turns:
             return
         self._history_view_date = day
@@ -563,14 +591,17 @@ class QmlBridge(QObject):
 
     @Slot(result=bool)
     def clearConversationHistory(self) -> bool:
-        if self._turn_running:
+        if self._turn_running or "history-clear" in self._tasks:
             return False
-        try:
-            cleared_turns = self._runtime.clear_conversation_history()
-        except (OSError, RuntimeError) as exc:
-            logger.exception("CONVERSATION HISTORY CLEAR FAILED")
-            self._show_toast("error", self._i18n.t("settings.clear_history"), str(exc))
-            return False
+        self._start_task(
+            "history-clear",
+            self._runtime.clear_conversation_history,
+            self._finish_clear_history,
+        )
+        return True
+
+    def _finish_clear_history(self, result: object) -> None:
+        cleared_turns = int(str(result))
         self._messages = []
         self._history_view_date = ""
         self._oldest_history_time = ""
@@ -583,16 +614,11 @@ class QmlBridge(QObject):
             self._i18n.t("settings.clear_history"),
             self._i18n.t("settings.clear_history.success", count=cleared_turns),
         )
-        return True
 
     @Slot(result="QVariantMap")
     def settingsSnapshot(self) -> dict[str, object]:
         config = self._runtime.config
-        try:
-            audio_devices = list_input_devices()
-        except Exception:
-            logger.exception("AUDIO DEVICE ENUMERATION FAILED")
-            audio_devices = []
+        audio_devices = self._audio_devices
         audio_options = [
             {"label": self._i18n.t("settings.default_mic"), "value": ""}
         ]
@@ -652,15 +678,10 @@ class QmlBridge(QObject):
                 ),
             },
             "characters": [asdict(item) | {"manifest_path": str(item.manifest_path)} for item in list_avatar_characters()],
-            "ttsVoices": {
-                provider_id: tts_voice_options(
-                    provider_id,
-                    configured_voice=(
-                        config.providers.tts_voice if current_tts == provider_id else ""
-                    ),
-                )
-                for provider_id in ("none", "edge", "sapi")
-            },
+            "ttsVoices": self._settings_voice_options(
+                current_tts=current_tts,
+                configured_voice=config.providers.tts_voice,
+            ),
             "audioDevices": audio_options,
             "recovery": {
                 "visible": config.config_recovery.recovered,
@@ -674,10 +695,12 @@ class QmlBridge(QObject):
         setup = self._runtime.setup_snapshot()
         settings = self.settingsSnapshot()
         provider = self.providerSnapshot()
-        selected_cli = next(
+        raw_clis = provider.get("clis")
+        clis = raw_clis if isinstance(raw_clis, list) else []
+        selected_cli: dict[str, object] = next(
             (
-                item
-                for item in provider.get("clis", [])
+                dict(item)
+                for item in clis
                 if isinstance(item, dict) and item.get("cli_id") == self._runtime.config.agent.cli_id
             ),
             {},
@@ -694,8 +717,12 @@ class QmlBridge(QObject):
             else []
         )
         workspace_ok = bool(setup.get("workspace_exists")) or not bool(setup.get("workspace_required"))
-        chat = setup.get("chat_provider") if isinstance(setup.get("chat_provider"), dict) else {}
-        execution = setup.get("execution") if isinstance(setup.get("execution"), dict) else {}
+        raw_chat = setup.get("chat_provider")
+        raw_execution = setup.get("execution")
+        chat: dict[str, object] = dict(raw_chat) if isinstance(raw_chat, dict) else {}
+        execution: dict[str, object] = (
+            dict(raw_execution) if isinstance(raw_execution, dict) else {}
+        )
         account_auth = (
             cli_auth_snapshot(self._runtime.config.agent.cli_id)
             if bool(execution.get("required")) and self._runtime.config.agent.auth_mode == "account"
@@ -770,19 +797,19 @@ class QmlBridge(QObject):
     def providerSnapshot(self) -> dict[str, object]:
         config = self._runtime.config
         definitions = []
-        for item in provider_definitions():
-            data = asdict(item)
-            data["profile_id"] = item.profile_id
+        for definition in provider_definitions():
+            data = asdict(definition)
+            data["profile_id"] = definition.profile_id
             definitions.append(data)
         profiles = []
-        for item in config.ai.profiles:
-            data = asdict(item)
-            data["chat_supported"] = bool(item.chat_endpoint and item.chat_model)
-            data["execution_supported"] = profile_supports_cli(item, config.agent.cli_id)
+        for profile in config.ai.profiles:
+            data = asdict(profile)
+            data["chat_supported"] = bool(profile.chat_endpoint and profile.chat_model)
+            data["execution_supported"] = profile_supports_cli(profile, config.agent.cli_id)
             data["supported_cli_ids"] = [
                 cli.cli_id
                 for cli in cli_definitions()
-                if profile_supports_cli(item, cli.cli_id)
+                if profile_supports_cli(profile, cli.cli_id)
             ]
             profiles.append(data)
         return {
@@ -812,8 +839,8 @@ class QmlBridge(QObject):
                 api_key=str(raw.get("api_key") or ""),
                 chat_endpoint=str(raw.get("chat_endpoint") or ""),
                 chat_model=str(raw.get("chat_model") or ""),
-                context_window_tokens=int(raw.get("context_window_tokens") or 16_384),
-                max_output_tokens=int(raw.get("max_output_tokens") or 2_048),
+                context_window_tokens=int(str(raw.get("context_window_tokens") or 16_384)),
+                max_output_tokens=int(str(raw.get("max_output_tokens") or 2_048)),
                 openai_base_url=str(raw.get("openai_base_url") or ""),
                 anthropic_base_url=str(raw.get("anthropic_base_url") or ""),
                 execution_model=str(raw.get("execution_model") or ""),
@@ -1102,7 +1129,7 @@ class QmlBridge(QObject):
         elif event.type is EventType.ASSISTANT_MESSAGE_STARTED:
             if str(payload.get("phase") or "") == "task_result" and self._history_view_date:
                 self.showLatestHistory()
-            self._append_message(self.characterName, "", "assistant", state="typing")
+            self._append_message(cast(str, self.characterName), "", "assistant", state="typing")
         elif event.type is EventType.ASSISTANT_MESSAGE_DELTA:
             self._assistant_text = str(payload.get("content") or "")
             self._replace_last_assistant(self._assistant_text)
@@ -1196,6 +1223,7 @@ class QmlBridge(QObject):
         if self._capability_thread is not None and self._capability_thread.isRunning():
             self._capability_thread.wait(5_000)
         self._capability_thread = None
+        QThreadPool.globalInstance().waitForDone(10_000)
 
     def _load_initial_avatar_source(self) -> None:
         try:
@@ -1256,7 +1284,7 @@ class QmlBridge(QObject):
         if self._messages and self._messages[-1].get("role") == "assistant":
             self._messages[-1]["content"] = content
         else:
-            self._append_message(self.characterName, content, "assistant")
+            self._append_message(cast(str, self.characterName), content, "assistant")
             return
         self.messagesChanged.emit()
 
@@ -1269,13 +1297,76 @@ class QmlBridge(QObject):
                 return
 
     def _load_initial_history(self) -> None:
-        turns = self._runtime.recent_history(HISTORY_PAGE_TURNS)
+        if "history-latest" in self._tasks:
+            return
+        self._start_task(
+            "history-latest",
+            lambda: self._runtime.recent_history(HISTORY_PAGE_TURNS),
+            self._finish_initial_history,
+        )
+
+    def _finish_initial_history(self, result: object) -> None:
+        turns = result if isinstance(result, list) else []
         self._history_view_date = ""
         self._messages = self._history_turn_messages(turns)
         self._oldest_history_time = str(turns[0].get("time") or "") if turns else ""
         self._history_exhausted = len(turns) < HISTORY_PAGE_TURNS
         self.messagesChanged.emit()
         self.historyChanged.emit()
+
+    def _finish_history_dates(self, result: object) -> None:
+        self._history_dates = [str(value) for value in result] if isinstance(result, list) else []
+        self.historyChanged.emit()
+
+    @staticmethod
+    def _load_device_catalogs() -> dict[str, object]:
+        try:
+            audio_devices = list_input_devices()
+        except Exception:
+            logger.exception("AUDIO DEVICE ENUMERATION FAILED")
+            audio_devices = []
+        return {
+            "audio_devices": audio_devices,
+            "tts_voices": {
+                provider_id: tts_voice_options(provider_id)
+                for provider_id in ("none", "edge", "sapi")
+            },
+        }
+
+    def _finish_device_catalogs(self, result: object) -> None:
+        if not isinstance(result, dict):
+            return
+        audio_devices = result.get("audio_devices")
+        voices = result.get("tts_voices")
+        self._audio_devices = audio_devices if isinstance(audio_devices, list) else []
+        self._tts_voice_options = voices if isinstance(voices, dict) else {}
+        self.settingsOptionsChanged.emit()
+
+    def _settings_voice_options(
+        self,
+        *,
+        current_tts: str,
+        configured_voice: str,
+    ) -> dict[str, list[dict[str, str]]]:
+        options = {
+            provider_id: [dict(item) for item in self._tts_voice_options.get(provider_id, [])]
+            for provider_id in ("none", "edge", "sapi")
+        }
+        configured = configured_voice.strip()
+        current = options.setdefault(current_tts, [])
+        if configured and all(item.get("value") != configured for item in current):
+            current.append({"label": f"{configured}（当前配置）", "value": configured})
+        return options
+
+    def _finish_diagnostic_export(self, result: object) -> None:
+        if not isinstance(result, Path):
+            return
+        self._show_toast(
+            "success",
+            self._i18n.t("main.logs.export"),
+            self._i18n.t("main.logs.exported", path=str(result)),
+        )
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(result.parent)))
 
     def _history_turn_messages(self, turns: list[dict[str, object]]) -> list[dict[str, str]]:
         messages: list[dict[str, str]] = []
@@ -1287,7 +1378,7 @@ class QmlBridge(QObject):
             if user_message:
                 messages.append({"speaker": self._i18n.t("main.you"), "content": user_message, "role": "user", "time": created_at, "turn_id": turn_id})
             if assistant_message:
-                messages.append({"speaker": self.characterName, "content": assistant_message, "role": "assistant", "time": created_at, "turn_id": turn_id})
+                messages.append({"speaker": cast(str, self.characterName), "content": assistant_message, "role": "assistant", "time": created_at, "turn_id": turn_id})
         return messages
 
     def _handle_turn_thread_completed(self) -> None:
@@ -1409,7 +1500,7 @@ class QmlBridge(QObject):
                 "cancelling",
                 "finalizing",
             }:
-                item["elapsed_seconds"] = int(item.get("elapsed_seconds") or 0) + 1
+                item["elapsed_seconds"] = int(str(item.get("elapsed_seconds") or 0)) + 1
                 active = True
         if active:
             self.agentTasksChanged.emit()
@@ -1418,7 +1509,7 @@ class QmlBridge(QObject):
         item = dict(raw)
         status = str(item.get("status") or "")
         item["status_label"] = self._i18n.t(f"main.agent_task.status.{status}")
-        elapsed = max(0, int(item.get("elapsed_seconds") or 0))
+        elapsed = max(0, int(str(item.get("elapsed_seconds") or 0)))
         minutes, seconds = divmod(elapsed, 60)
         item["elapsed_text"] = f"{minutes}:{seconds:02d}"
         item["can_cancel"] = status in {

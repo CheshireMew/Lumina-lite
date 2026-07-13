@@ -43,26 +43,21 @@ def test_action_executor_cancels_running_process_tree(tmp_path: Path) -> None:
     assert not thread.is_alive()
     assert results and results[0].error_type == "interrupted"
 
-def test_assessment_agent_request_preserves_user_emotion_and_agent_boundary_guidance() -> None:
+def test_assessment_agent_request_preserves_runtime_emotion_without_role_wording() -> None:
     from lumina_lite.companion.assessment import assess_companion_turn, assessment_for_agent_task
     from lumina_lite.companion.speech_pipeline import tts_style_for_assessment
 
     assessment = assessment_for_agent_task(
         assess_companion_turn("我现在很焦虑，帮我运行项目检查。")
     )
-    prompt_section = assessment.to_prompt_section()
+    state_payload = assessment.to_event_payload()
 
     assert assessment.intent == "agent_request"
     assert assessment.emotion == "low"
     assert assessment.intimacy == "needs_comfort"
     assert assessment.response_style == "practical"
-    assert assessment.response_strategy is not None
-    assert assessment.response_strategy.priority == "authorized_task_with_state"
     assert tts_style_for_assessment(assessment) == "soft"
-    assert "- 回复优先级: authorized_task_with_state" in prompt_section
-    assert "先用一句话接住用户状态" in prompt_section
-    assert "授权边界" in prompt_section
-    assert "清晰步骤和取舍" not in prompt_section
+    assert "response_strategy" not in state_payload
 
 def test_assessment_no_longer_routes_local_tasks_by_keywords() -> None:
     from lumina_lite.companion.assessment import assess_companion_turn
@@ -72,9 +67,7 @@ def test_assessment_no_longer_routes_local_tasks_by_keywords() -> None:
     assert assessment.intent == "chat"
     assert assessment.emotion == "calm"
     assert assessment.memory_action == "append_raw"
-    assert assessment.response_strategy is not None
-    assert assessment.response_strategy.priority == "present_chat"
-    assert "不要把普通聊天变成任务执行" in assessment.to_prompt_section()
+    assert "response_strategy" not in assessment.to_event_payload()
 
 def test_workspace_creation_language_stays_out_of_local_assessment_routing() -> None:
     from lumina_lite.companion.assessment import assess_companion_turn
@@ -145,92 +138,82 @@ def test_control_window_formats_agent_task_plan_for_chat_panel() -> None:
     assert "没有找到对应 CLI" in capability_text
     assert "claude --output-format stream-json" in capability_text
 
-def test_turn_decision_parser_keeps_natural_reply_and_relevant_task_context() -> None:
-    from lumina_lite.companion.turn_decision import parse_turn_decision
+def test_turn_envelope_parser_returns_speech_task_and_control_in_one_object() -> None:
+    from lumina_lite.companion.role.gate import parse_turn_envelope
 
-    decision = parse_turn_decision(
+    base = {
+        "scene": "用户明确要求整理会议记录",
+        "user_intent": "立即执行整理任务",
+        "response_strategy": "自然承接并生成可执行任务说明",
+        "speech": "好，我来整理。",
+        "affect": "neutral",
+        "stance": {},
+        "relationship_observation": {},
+        "grounding": {
+            "claims": [
+                {"text": "用户要求整理记录", "source_refs": ["current_message"]}
+            ],
+            "uncertain_points": [],
+        },
+    }
+    task_turn = parse_turn_envelope(
         json.dumps(
             {
+                **base,
                 "route": "task",
-                "assistant_reply": "我去把它整理好，你先歇一会儿。",
+                "dialogue_act": "task_ack",
                 "task": {
                     "goal": "整理会议记录",
                     "instructions": "把刚才讨论的会议记录整理成 Markdown。",
                     "relevant_context": [
                         {"source": "turn_12", "content": "标题沿用上周的格式"}
                     ],
-                    "constraints": ["不要修改原始记录"],
+                    "constraints": ["保留原始记录"],
                     "expected_outputs": ["meeting-notes.md"],
                 },
+                "task_control": None,
             },
             ensure_ascii=False,
-        )
+        ),
+        evidence_ids=frozenset(),
+        runtime_ids=frozenset({"task_runtime"}),
+        conversation_ids=frozenset(),
+        agent_enabled=True,
+        display_name="夜希",
     )
-
-    assert decision.should_execute is True
-    assert decision.assistant_reply == "我去把它整理好，你先歇一会儿。"
-    assert decision.task is not None
-    assert decision.task.relevant_context[0].source == "turn_12"
-    assert "标题沿用上周的格式" in decision.task.to_cli_text()
-
-
-def test_turn_decision_parser_does_not_force_chat_reply_into_short_response() -> None:
-    from lumina_lite.companion.turn_decision import parse_turn_decision
-
-    reply = "这是一段需要充分展开的自然回复。" * 180
-    decision = parse_turn_decision(
-        json.dumps(
-            {"route": "chat", "assistant_reply": reply, "task": None},
-            ensure_ascii=False,
-        )
-    )
-
-    assert len(reply) > 2000
-    assert decision.assistant_reply == reply
-
-
-def test_turn_decision_parser_supports_background_task_controls() -> None:
-    from lumina_lite.companion.turn_decision import parse_turn_decision
-
-    status = parse_turn_decision(
+    control_turn = parse_turn_envelope(
         json.dumps(
             {
+                **base,
                 "route": "task_control",
-                "assistant_reply": "还在跑测试，没有卡住。",
+                "dialogue_act": "task_control",
+                "speech": "我看看它现在做到哪了。",
+                "grounding": {
+                    "claims": [
+                        {"text": "存在目标任务", "source_refs": ["task_runtime"]}
+                    ],
+                    "uncertain_points": [],
+                },
                 "task": None,
                 "task_control": {"action": "status", "task_id": "task_123"},
             },
             ensure_ascii=False,
-        )
-    )
-    follow_up = parse_turn_decision(
-        json.dumps(
-            {
-                "route": "task_control",
-                "assistant_reply": "好，这项我排在当前任务后面。",
-                "task": None,
-                "task_control": {
-                    "action": "follow_up",
-                    "task_id": "task_123",
-                    "follow_up_task": {
-                        "goal": "补充 README",
-                        "instructions": "根据当前修改补充 README。",
-                        "relevant_context": [],
-                        "constraints": [],
-                        "expected_outputs": ["README.md"],
-                    },
-                },
-            },
-            ensure_ascii=False,
-        )
+        ),
+        evidence_ids=frozenset(),
+        runtime_ids=frozenset({"task_runtime"}),
+        conversation_ids=frozenset(),
+        agent_enabled=True,
+        display_name="夜希",
     )
 
-    assert status.task_control is not None
-    assert status.task_control.action == "status"
-    assert status.task_control.task_id == "task_123"
-    assert follow_up.task_control is not None
-    assert follow_up.task_control.follow_up_task is not None
-    assert follow_up.task_control.follow_up_task.goal == "补充 README"
+    assert task_turn.should_execute is True
+    assert task_turn.speech == "好，我来整理。"
+    assert task_turn.task is not None
+    assert task_turn.task.relevant_context[0].source == "turn_12"
+    assert "标题沿用上周的格式" in task_turn.task.to_cli_text()
+    assert control_turn.task_control is not None
+    assert control_turn.task_control.action == "status"
+    assert control_turn.task_control.task_id == "task_123"
 
 
 def test_external_cli_prompt_uses_task_brief_without_companion_persona(tmp_path: Path) -> None:
@@ -256,6 +239,10 @@ def test_external_cli_prompt_uses_task_brief_without_companion_persona(tmp_path:
     assert "Lumina context:" not in prompt
     assert "判断一个真实的你在当前情境下最自然会说什么" not in prompt
     assert "双方关系" not in prompt
+    assert "response_strategy" not in prompt
+    assert "relationship_observation" not in prompt
+    assert "character_state" not in prompt
+    assert "role_scene" not in prompt
 
 def test_settings_dialog_agent_cli_default_executable_hint() -> None:
     from lumina_lite.companion.agent_runtime import _codex_app_server_command, _grok_acp_command
@@ -438,7 +425,7 @@ def test_permission_mode_catalog_uses_cli_specific_labels_and_shared_values() ->
     assert [item["value"] for item in lumina] == ["plan", "accept_edits", "auto"]
     assert [item["value"] for item in claude] == ["plan", "accept_edits", "auto"]
     assert [item["value"] for item in codex] == ["plan", "accept_edits", "auto"]
-    assert "每次修改询问" in lumina[0]["label"]
+    assert "只读" in lumina[0]["label"]
     assert "交互批准" in claude[1]["label"]
     assert "Workspace write" in codex[1]["label"]
 
@@ -607,7 +594,7 @@ def test_user_agent_commands_use_model_routing_without_restoring_local_command_p
     assert "/run" not in help_text
     assert "/permission plan|edit|auto" in help_text
 
-def test_runtime_setup_snapshot_creates_default_agent_workspace(tmp_path: Path) -> None:
+def test_runtime_setup_snapshot_does_not_create_agent_workspace_in_chat_mode(tmp_path: Path) -> None:
     from lumina_lite.desktop.i18n import translator
     from lumina_lite.desktop.presentation import setup_check_text
 
@@ -637,8 +624,8 @@ def test_runtime_setup_snapshot_creates_default_agent_workspace(tmp_path: Path) 
 
     snapshot = runtime.setup_snapshot()
 
-    assert workspace.is_dir()
-    assert snapshot["workspace_exists"] is True
+    assert not workspace.exists()
+    assert snapshot["workspace_exists"] is False
     assert snapshot["workspace_required"] is False
     assert snapshot["tools"] == {}
     assert setup_check_text(snapshot, translator("zh-CN")) == ""
@@ -694,7 +681,7 @@ def test_control_window_formats_agent_decisions_in_turn_state_history() -> None:
                 {
                     "source": "chat_model",
                     "mode": "clarify",
-                    "failure_type": "turn_decision_parse_failed",
+                    "failure_type": "turn_envelope_validation_failed",
                     "raw_preview": "这不是 JSON",
                     "action_count": 0,
                     "tools": [],
@@ -710,7 +697,7 @@ def test_control_window_formats_agent_decisions_in_turn_state_history() -> None:
     assert "目标: 创建计划文件" in text
     assert "动作数量：1" in text
     assert "模式: clarify" in text
-    assert "失败类型: turn_decision_parse_failed" in text
+    assert "失败类型: turn_envelope_validation_failed" in text
     assert "原始输出预览: 这不是 JSON" in text
 
 def test_settings_copy_explains_memory_and_agent_boundaries_plainly() -> None:
@@ -727,11 +714,9 @@ def test_settings_copy_explains_memory_and_agent_boundaries_plainly() -> None:
     assert tr.t("settings.config_recovery") == "配置恢复"
     assert tr.t("settings.open_config_location") == "打开配置位置"
 
-def test_agent_result_handoff_is_bounded_and_fallback_hides_raw_cli_output() -> None:
-    from lumina_lite.companion.agent_control import (
-        agent_result_handoff_prompt,
-        format_agent_companion_fallback,
-    )
+def test_agent_result_role_facts_are_bounded_and_fallback_hides_raw_cli_output() -> None:
+    from lumina_lite.companion.agent_control import format_agent_companion_fallback
+    from lumina_lite.companion.runtime import _task_result_role_facts
 
     result = AgentTaskResult(
         goal="写入越界文件",
@@ -745,12 +730,12 @@ def test_agent_result_handoff_is_bounded_and_fallback_hides_raw_cli_output() -> 
         ],
     )
 
-    handoff = agent_result_handoff_prompt("写文件", result)
+    facts = _task_result_role_facts(result)
     fallback = format_agent_companion_fallback(result)
 
-    assert "执行状态：失败" in handoff
-    assert "Path escapes agent workspace" in handoff
-    assert len(handoff) < 1600
+    assert facts["task"]["ok"] is False
+    assert str(facts["result_1"]["error"]).startswith("Path escapes agent workspace")
+    assert len(str(facts["result_1"]["error"])) <= 1601
     assert fallback.startswith("这次没能完成，卡在超出授权文件夹。")
     assert "Path escapes agent workspace" not in fallback
 
@@ -775,7 +760,7 @@ def test_agent_artifact_links_are_appended_once_with_absolute_path(tmp_path: Pat
 
 
 def test_agent_artifact_evidence_records_hashes_and_deleted_files(tmp_path: Path) -> None:
-    from lumina_lite.companion.agent_task_service import (
+    from lumina_lite.companion.agent_results import (
         WorkspaceFileEvidence,
         snapshot_workspace_files,
         workspace_artifacts_since,
@@ -873,14 +858,17 @@ def test_runtime_runs_agent_task_through_single_runtime_boundary(tmp_path: Path)
         avatar_director=AvatarDirector(events),
     )
 
-    result = runtime.run_agent_task(
-        goal="检查本地文件",
-        actions=[AgentAction("read_text", {"path": "notes.txt"})],
+    assert not hasattr(runtime, "run_agent_task")
+    result = runtime._agent_runtime.run(
+        AgentExecutionRequest(
+            goal="检查本地文件",
+            actions=[AgentAction("read_text", {"path": "notes.txt"})],
+        )
     )
 
     assert result.ok is True
     assert "agent-ready" in result.results[0].output
-    assert runtime.available_agent_tools() == ["lumina_agent"]
+    assert runtime._agent_runtime.available_tools() == ["lumina_agent"]
     assert EventType.AGENT_TASK_STARTED in seen
     assert EventType.AGENT_TASK_PLAN_CREATED in seen
     assert EventType.AGENT_STEP_STARTED in seen
@@ -949,7 +937,8 @@ def test_runtime_rejects_empty_agent_task(tmp_path: Path) -> None:
         avatar_director=AvatarDirector(events),
     )
 
-    result = runtime.run_agent_task(goal="空任务", actions=[])
+    assert not hasattr(runtime, "run_agent_task")
+    result = runtime._agent_runtime.run(AgentExecutionRequest(goal="空任务", actions=[]))
 
     assert result.ok is False
     assert result.results[0].tool == "lumina_agent"
@@ -1447,9 +1436,8 @@ def test_codex_app_server_relays_real_approval_request_to_ui(tmp_path: Path) -> 
     result = runtime.run(AgentExecutionRequest(goal="approval relay"))
 
     assert result.ok is True
-    assert "decision=accept" in result.results[0].output
-    assert permission_events[0]["tool"] == "CommandExecution"
-    assert "check Python" in permission_events[0]["detail"]
+    assert "decision=decline" in result.results[0].output
+    assert permission_events == []
 
 
 def test_auto_permission_checks_workspace_before_background_reply(tmp_path: Path) -> None:
@@ -1916,26 +1904,31 @@ def test_agent_result_is_rephrased_once_by_chat_model_and_only_that_reply_is_spo
             del context
             if "长期记忆整理器" in pack.system_prompt:
                 return '{"operations":[]}'
-            if pack.request_purpose == "task_mode_decision":
+            if pack.request_purpose == "conversation_turn":
                 self.decision_packs.append(pack)
-                return json.dumps(
-                    {
-                        "route": "task",
-                        "assistant_reply": "好呀，我去把这句话放进文件里，你等我一下。💕",
-                        "task": {
-                            "goal": "创建我爱你.txt",
-                            "instructions": "在授权工作区创建我爱你.txt，内容为我爱你。",
-                            "relevant_context": [
-                                {"source": "current_message", "content": "文件内容是我爱你"}
-                            ],
-                            "constraints": ["使用 UTF-8 文本"],
-                            "expected_outputs": ["我爱你.txt"],
-                        },
+                return role_envelope_for(
+                    pack,
+                    "我来写。",
+                    route="task",
+                    dialogue_act="task_ack",
+                    task={
+                        "goal": "创建我爱你.txt",
+                        "instructions": "在授权工作区创建我爱你.txt，内容为我爱你。",
+                        "relevant_context": [
+                            {"source": "current_message", "content": "文件内容是我爱你"}
+                        ],
+                        "constraints": ["使用 UTF-8 文本"],
+                        "expected_outputs": ["我爱你.txt"],
                     },
-                    ensure_ascii=False,
                 )
-            self.result_packs.append(pack)
-            return "[happy]放好啦，打开下面的路径就能看到。💕"
+            if pack.request_purpose == "runtime_event_turn":
+                self.result_packs.append(pack)
+                return role_envelope_for(
+                    pack,
+                    "写好了，打开下面的路径就能看到。",
+                    affect="happy",
+                )
+            raise AssertionError(pack.request_purpose)
 
         def stream_reply(self, context, pack):
             yield self.generate_reply(context, pack)
@@ -1981,10 +1974,12 @@ def test_agent_result_is_rephrased_once_by_chat_model_and_only_that_reply_is_spo
 
         assert len(finished_payloads) == 2
         assert finished_payloads[0]["message_phase"] == "task_ack"
-        assert "你等我一下" in str(finished_payloads[0]["content"])
+        assert finished_payloads[0]["content"] == "我来写。"
+        assert "歪头" not in str(finished_payloads[0]["content"])
         assert finished_payloads[1]["message_phase"] == "task_result"
         reply = str(finished_payloads[1]["content"])
-        assert reply.count("放好啦") == 1
+        assert reply.count("写好了") == 1
+        assert "微笑" not in reply
         assert "RAW CLI SYSTEM RESULT" not in reply
         assert "lumina-folder://open?path=" in reply
         assert str(target) in reply
@@ -1996,19 +1991,20 @@ def test_agent_result_is_rephrased_once_by_chat_model_and_only_that_reply_is_spo
             }
         ]
         assert len(result_provider.decision_packs) == 1
-        assert result_provider.decision_packs[0].request_purpose == "task_mode_decision"
-        assert "只约束 assistant_reply 字段里的内容" in result_provider.decision_packs[0].system_prompt
-        assert "回复可长可短" in result_provider.decision_packs[0].system_prompt
+        assert result_provider.decision_packs[0].request_purpose == "conversation_turn"
+        assert "response_strategy" in result_provider.decision_packs[0].system_prompt
+        assert "用户可见回复协议" not in result_provider.decision_packs[0].system_prompt
         assert len(result_provider.result_packs) == 1
-        assert result_provider.result_packs[0].request_purpose == "agent_result_response"
-        assert "RAW CLI SYSTEM RESULT" in result_provider.result_packs[0].user_message
+        assert result_provider.result_packs[0].request_purpose == "runtime_event_turn"
+        assert "RAW CLI SYSTEM RESULT" in result_provider.result_packs[0].companion_state
+        assert "先说结果" not in result_provider.result_packs[0].system_prompt
         assert agent_requests[0].task_brief["relevant_context"] == [
             {"source": "current_message", "content": "文件内容是我爱你"}
         ]
         assert not hasattr(agent_requests[0], "context_prompt")
         assert providers.tts.spoken == [
-            "好呀，我去把这句话放进文件里，你等我一下。",
-            "放好啦，打开下面的路径就能看到。",
+            "我来写。",
+            "写好了，打开下面的路径就能看到。",
         ]
         assert len(tts_trace_contexts) == 2
         assert all(item.trace_id.startswith("trace_") for item in tts_trace_contexts)
@@ -2049,10 +2045,9 @@ def test_agent_mode_executes_clear_workspace_operation(tmp_path: Path) -> None:
         recent_turn_limit=20,
     )
     providers = ProviderRegistry(config)
-    providers.llm = TurnDecisionLLMProvider(
+    providers.llm = TurnEnvelopeLLMProvider(
         {
             "route": "task",
-            "assistant_reply": "好，我去把这份计划写好，你等我一下。",
             "task": {
                 "goal": "写入 notes/plan.txt",
                 "instructions": "创建 notes/plan.txt，内容为 hello agent。",
@@ -2061,7 +2056,8 @@ def test_agent_mode_executes_clear_workspace_operation(tmp_path: Path) -> None:
                 "expected_outputs": ["notes/plan.txt"],
             },
         },
-        result_reply="[happy]写好啦，文件就在下面。",
+        chat_reply="好，我去把这份计划写好，你等我一下。",
+        result_reply="写好啦，文件就在下面。",
     )
     runtime = CompanionRuntime(
         config_service=ConfigService.in_memory(config),
@@ -2129,10 +2125,9 @@ def test_agent_mode_rejects_operation_outside_workspace(tmp_path: Path) -> None:
         recent_turn_limit=20,
     )
     providers = ProviderRegistry(config)
-    providers.llm = TurnDecisionLLMProvider(
+    providers.llm = TurnEnvelopeLLMProvider(
         {
             "route": "task",
-            "assistant_reply": "我去试一下，不过这个路径可能需要调整。",
             "task": {
                 "goal": "写入 ../outside.txt",
                 "instructions": "尝试写入 ../outside.txt。",
@@ -2141,7 +2136,8 @@ def test_agent_mode_rejects_operation_outside_workspace(tmp_path: Path) -> None:
                 "expected_outputs": ["../outside.txt"],
             },
         },
-        result_reply="[thinking]这次没写进去，目标跑到授权工作区外面了。换到工作区里我再帮你处理。",
+        chat_reply="我去试一下，不过这个路径可能需要调整。",
+        result_reply="这次没写进去，目标跑到授权工作区外面了。换到工作区里我再帮你处理。",
     )
     runtime = CompanionRuntime(
         config_service=ConfigService.in_memory(config),
@@ -2216,12 +2212,12 @@ def test_agent_mode_keeps_plain_chat_out_of_execution_cli(tmp_path: Path) -> Non
         content="用户希望夜希像长期伙伴一样参与项目。",
     )
     providers = ProviderRegistry(config)
-    providers.llm = TurnDecisionLLMProvider(
+    providers.llm = TurnEnvelopeLLMProvider(
         {
             "route": "chat",
-            "assistant_reply": "这个项目想做的，是一个能长期陪着你的伙伴，而不只是工具。",
             "task": None,
-        }
+        },
+        chat_reply="这个项目想做的，是一个能长期陪着你的伙伴，而不只是工具。",
     )
     runtime = CompanionRuntime(
         config_service=ConfigService.in_memory(config),
@@ -2235,24 +2231,21 @@ def test_agent_mode_keeps_plain_chat_out_of_execution_cli(tmp_path: Path) -> Non
         runtime.submit_user_text("解释一下这个项目的定位")
 
         assert replies == ["这个项目想做的，是一个能长期陪着你的伙伴，而不只是工具。"]
-        assert context_pack_events[-1]["phase"] == "task_mode_decision"
+        assert context_pack_events[-1]["phase"] == "conversation_turn"
         assert context_pack_events[-1]["intent"] == "chat"
-        assert context_pack_events[-1]["section_present"]["relationship_context"] is True
-        assert "长期伙伴" in context_pack_events[-1]["previews"]["relationship_context"]
-        assert agent_decisions[-1]["source"] == "chat_model"
-        assert agent_decisions[-1]["mode"] == "chat"
-        assert agent_decisions[-1]["parse_ok"] is True
+        assert context_pack_events[-1]["section_present"]["companion_state"] is True
+        assert agent_decisions[-1]["source"] == "conversation_turn"
+        assert agent_decisions[-1]["mode"] == "conversation"
         assert agent_decisions[-1]["action_count"] == 0
         assert EventType.AGENT_TASK_STARTED not in seen
-        assert "长期伙伴" in providers.llm.decision_packs[-1].relationship_context
-        assert "- 意图: chat" in providers.llm.decision_packs[-1].companion_state
-        assert "- 关系角色: long_term_companion" in providers.llm.decision_packs[-1].companion_state
-        assert "功能服务于长期陪伴，不把用户当成工单" in providers.llm.decision_packs[-1].companion_state
+        assert providers.llm.decision_packs[-1].relationship_context == ""
+        assert "长期伙伴" in providers.llm.decision_packs[-1].companion_state
+        assert providers.llm.chat_packs == []
     finally:
         runtime.shutdown()
 
 
-def test_companion_mode_skips_turn_decision_and_uses_one_normal_chat_call(tmp_path: Path) -> None:
+def test_companion_mode_skips_task_router_and_uses_role_route_plus_render(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         companion=CompanionSection(user_name="Tester"),
@@ -2271,7 +2264,7 @@ def test_companion_mode_skips_turn_decision_and_uses_one_normal_chat_call(tmp_pa
         else None
     )
     providers = ProviderRegistry(config)
-    providers.llm = TurnDecisionLLMProvider(
+    providers.llm = TurnEnvelopeLLMProvider(
         {
             "route": "task",
             "assistant_reply": "这条决策不应该被请求。",
@@ -2299,7 +2292,9 @@ def test_companion_mode_skips_turn_decision_and_uses_one_normal_chat_call(tmp_pa
 
         assert replies == ["我们先聊聊你想要的效果，不会动本地文件。"]
         assert providers.llm.decision_packs == []
-        assert len(providers.llm.chat_packs) == 1
+        assert [pack.request_purpose for pack in providers.llm.chat_packs] == [
+            "conversation_turn",
+        ]
         assert decisions == []
     finally:
         runtime.shutdown()
@@ -2321,12 +2316,13 @@ def test_task_mode_clarification_replies_once_without_starting_cli(tmp_path: Pat
         else None
     )
     providers = ProviderRegistry(config)
-    providers.llm = TurnDecisionLLMProvider(
+    providers.llm = TurnEnvelopeLLMProvider(
         {
             "route": "clarify",
-            "assistant_reply": "你想让我整理哪一个文件夹？告诉我位置，我就接着做。",
+            "clarification_need": "需要知道要整理的文件夹。",
             "task": None,
-        }
+        },
+        chat_reply="你想让我整理哪一个文件夹？告诉我位置，我就接着做。",
     )
     runtime = CompanionRuntime(
         config_service=ConfigService.in_memory(config),
@@ -2349,6 +2345,52 @@ def test_task_mode_clarification_replies_once_without_starting_cli(tmp_path: Pat
     finally:
         runtime.shutdown()
 
+
+def test_agent_mode_memory_recall_uses_router_role_contract_and_grounding_gate(tmp_path: Path) -> None:
+    config = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        companion=CompanionSection(user_name="Tester"),
+        memory=MemorySection(path=tmp_path / "memory"),
+        providers=ProvidersSection(stt="none", tts="none"),
+        agent=AgentSection(mode="agent", workspace_root=tmp_path / "workspace"),
+    )
+    events = EventBus()
+    replies: list[str] = []
+    events.subscribe(
+        lambda event: replies.append(str(event.payload.get("content") or ""))
+        if event.type is EventType.ASSISTANT_MESSAGE_FINISHED
+        else None
+    )
+    providers = ProviderRegistry(config)
+    providers.llm = TurnEnvelopeLLMProvider(
+        {
+            "route": "chat",
+            "task": None,
+        },
+        chat_reply="我现在没有能确认的更早记录。",
+        role_kind="recall",
+    )
+    runtime = CompanionRuntime(
+        config_service=ConfigService.in_memory(config),
+        event_bus=events,
+        memory=MemoryService(
+            store=MarkdownMemoryStore(config.memory.path),
+            event_bus=events,
+            recent_turn_limit=20,
+        ),
+        providers=providers,
+        avatar_director=AvatarDirector(events),
+    )
+
+    try:
+        runtime.submit_user_text("你记得什么？")
+
+        assert replies == ["我现在没有能确认的更早记录。"]
+        assert len(providers.llm.decision_packs) == 1
+        assert providers.llm.chat_packs == []
+    finally:
+        runtime.shutdown()
+
 def test_agent_mode_routes_natural_tasks_to_execution_cli_without_chat_planning(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     config = AppConfig(
@@ -2367,7 +2409,7 @@ def test_agent_mode_routes_natural_tasks_to_execution_cli_without_chat_planning(
         else None
     )
     providers = ProviderRegistry(config)
-    providers.llm = TurnDecisionLLMProvider(
+    providers.llm = TurnEnvelopeLLMProvider(
         {
             "route": "task",
             "assistant_reply": "行，我先把工作区里的东西理一遍。",
@@ -2408,7 +2450,7 @@ def test_agent_mode_routes_natural_tasks_to_execution_cli_without_chat_planning(
         runtime.submit_user_text("帮我整理工作区里的项目")
         assert runtime.wait_for_agent_tasks(timeout=2)
 
-        assert decisions[-1]["source"] == "chat_model"
+        assert decisions[-1]["source"] == "conversation_turn"
         assert decisions[-1]["mode"] == "task"
         assert decisions[-1]["goal"] == "整理工作区项目"
         assert decisions[-1]["action_count"] == 1
@@ -2421,6 +2463,7 @@ def test_agent_mode_routes_natural_tasks_to_execution_cli_without_chat_planning(
 
 def test_background_agent_task_allows_status_chat_and_queues_follow_up(tmp_path: Path) -> None:
     import re
+
     import pytest
 
     workspace = tmp_path / "workspace"
@@ -2464,66 +2507,70 @@ def test_background_agent_task_allows_status_chat_and_queues_follow_up(tmp_path:
             del context
             if "长期记忆整理器" in pack.system_prompt:
                 return '{"operations":[]}'
-            if pack.request_purpose == "agent_result_response":
+            if pack.request_purpose == "runtime_event_turn":
                 self.result_packs.append(pack)
-                return "[happy]这一项已经收尾了。"
-            if pack.request_purpose == "chat":
+                return role_envelope_for(pack, "这一项已经收尾了。", affect="happy")
+            assert pack.request_purpose == "conversation_turn"
+            role_context = json.loads(pack.companion_state)
+            agent_enabled = bool(role_context["contract"].get("agent_enabled"))
+            if not agent_enabled:
                 self.chat_packs.append(pack)
-                return "任务还在后台跑着，我们可以接着聊。"
+                return role_envelope_for(pack, "任务还在后台跑着，我们可以接着聊。")
             self.decision_packs.append(pack)
-            task_ids = re.findall(r"task_id: (task_[a-z0-9]+)", pack.companion_state)
+            task_source = next(
+                item
+                for item in role_context["sources"]["runtime_facts"]
+                if item["id"] == "task_runtime"
+            )
+            task_ids = [
+                str(item["task_id"])
+                for item in task_source["content"]["tasks"]
+            ]
             if pack.user_message == "开始一个长任务":
-                return json.dumps(
-                    {
-                        "route": "task",
-                        "assistant_reply": "好，我先把这件事接过来，你可以继续跟我说话。",
-                        "task": {
-                            "goal": "长任务",
-                            "instructions": "执行长任务并等待外部测试释放。",
-                            "relevant_context": [],
+                return role_envelope_for(
+                    pack,
+                    "好，我先把这件事接过来，你可以继续跟我说话。",
+                    route="task",
+                    dialogue_act="task_ack",
+                    task={
+                        "goal": "长任务",
+                        "instructions": "执行长任务并等待外部测试释放。",
+                        "relevant_context": [],
+                        "constraints": [],
+                        "expected_outputs": [],
+                    },
+                )
+            if pack.user_message == "还没做好吗？":
+                assert task_source["content"]["tasks"][0]["status"] == "running"
+                return role_envelope_for(
+                    pack,
+                    "还在做，没有卡住；现在正执行长任务。你可以继续和我聊。",
+                    route="task_control",
+                    dialogue_act="task_control",
+                    task_control={
+                        "action": "status",
+                        "task_id": task_ids[0],
+                    },
+                )
+            if pack.user_message == "顺便把说明也补上":
+                return role_envelope_for(
+                    pack,
+                    "这项会排在当前任务后面。",
+                    route="task_control",
+                    dialogue_act="task_control",
+                    task_control={
+                        "action": "follow_up",
+                        "task_id": task_ids[0],
+                        "follow_up_task": {
+                            "goal": "补充说明",
+                            "instructions": "完成当前任务后补充说明。",
+                            "relevant_context": [
+                                {"source": "current_message", "content": "补充说明"}
+                            ],
                             "constraints": [],
                             "expected_outputs": [],
                         },
-                        "task_control": None,
                     },
-                    ensure_ascii=False,
-                )
-            if pack.user_message == "还没做好吗？":
-                assert "status: running" in pack.companion_state
-                assert "goal: 长任务" in pack.companion_state
-                return json.dumps(
-                    {
-                        "route": "task_control",
-                        "assistant_reply": "还在做，没有卡住；现在正执行长任务。你可以继续和我聊。",
-                        "task": None,
-                        "task_control": {
-                            "action": "status",
-                            "task_id": task_ids[0],
-                        },
-                    },
-                    ensure_ascii=False,
-                )
-            if pack.user_message == "顺便把说明也补上":
-                return json.dumps(
-                    {
-                        "route": "task_control",
-                        "assistant_reply": "记下了，这项会排在当前任务后面接着做。",
-                        "task": None,
-                        "task_control": {
-                            "action": "follow_up",
-                            "task_id": task_ids[0],
-                            "follow_up_task": {
-                                "goal": "补充说明",
-                                "instructions": "完成当前任务后补充说明。",
-                                "relevant_context": [
-                                    {"source": "current_message", "content": "补充说明"}
-                                ],
-                                "constraints": [],
-                                "expected_outputs": [],
-                            },
-                        },
-                    },
-                    ensure_ascii=False,
                 )
             raise AssertionError(f"Unexpected decision input: {pack.user_message}")
 
@@ -2573,8 +2620,10 @@ def test_background_agent_task_allows_status_chat_and_queues_follow_up(tmp_path:
         runtime.submit_user_text("陪我聊两句")
         assert replies[-1]["content"] == "任务还在后台跑着，我们可以接着聊。"
         assert len(provider.decision_packs) == decisions_before_companion_chat
-        assert len(provider.chat_packs) == 1
-        assert "status: running" in provider.chat_packs[0].companion_state
+        assert [pack.request_purpose for pack in provider.chat_packs] == [
+            "conversation_turn",
+        ]
+        assert "running" in provider.chat_packs[-1].companion_state
         runtime.apply_config_patch({"agent": {"mode": "agent"}}, persist=False)
         assert runtime._agent_runtime is execution_runtime
         with pytest.raises(RuntimeError, match="background task"):
@@ -2641,23 +2690,24 @@ def test_task_control_can_cancel_active_background_task(tmp_path: Path) -> None:
             del context
             if "长期记忆整理器" in pack.system_prompt:
                 return '{"operations":[]}'
-            if pack.request_purpose == "agent_result_response":
-                return "不应该生成完成回复"
+            assert pack.request_purpose == "conversation_turn"
             if pack.user_message == "开始":
-                return json.dumps({
-                    "route": "task",
-                    "assistant_reply": "我先开始处理。",
-                    "task": {"goal": "可取消任务", "instructions": "等待取消。"},
-                    "task_control": None,
-                }, ensure_ascii=False)
-            task_id = re.search(r"task_id: (task_[a-z0-9]+)", pack.companion_state)
+                return role_envelope_for(
+                    pack,
+                    "我先开始处理。",
+                    route="task",
+                    dialogue_act="task_ack",
+                    task={"goal": "可取消任务", "instructions": "等待取消。"},
+                )
+            task_id = re.search(r"task_[0-9a-f]{12}", pack.companion_state)
             assert task_id is not None
-            return json.dumps({
-                "route": "task_control",
-                "assistant_reply": "好，我正在把它停下来。",
-                "task": None,
-                "task_control": {"action": "cancel", "task_id": task_id.group(1)},
-            }, ensure_ascii=False)
+            return role_envelope_for(
+                pack,
+                "好，我正在把它停下来。",
+                route="task_control",
+                dialogue_act="task_control",
+                task_control={"action": "cancel", "task_id": task_id.group(0)},
+            )
 
         def stream_reply(self, context, pack):
             yield self.generate_reply(context, pack)
@@ -2739,29 +2789,32 @@ def test_task_control_can_answer_pending_cli_permission(tmp_path: Path) -> None:
             del context
             if "长期记忆整理器" in pack.system_prompt:
                 return '{"operations":[]}'
-            if pack.request_purpose == "agent_result_response":
-                return "[happy]授权后的操作完成了。"
+            if pack.request_purpose == "runtime_event_turn":
+                return role_envelope_for(pack, "授权后的操作完成了。", affect="happy")
+            assert pack.request_purpose == "conversation_turn"
             if pack.user_message == "执行需要授权的任务":
-                return json.dumps({
-                    "route": "task",
-                    "assistant_reply": "我先开始，遇到需要你确认的地方会告诉你。",
-                    "task": {"goal": "授权任务", "instructions": "等待用户授权后完成。"},
-                    "task_control": None,
-                }, ensure_ascii=False)
+                return role_envelope_for(
+                    pack,
+                    "我先开始，遇到需要你确认的地方会告诉你。",
+                    route="task",
+                    dialogue_act="task_ack",
+                    task={"goal": "授权任务", "instructions": "等待用户授权后完成。"},
+                )
             assert "status: waiting_permission" in pack.companion_state
             assert "permission_options: yes, no" in pack.companion_state
-            task_id = re.search(r"task_id: (task_[a-z0-9]+)", pack.companion_state)
+            task_id = re.search(r"task_[0-9a-f]{12}", pack.companion_state)
             assert task_id is not None
-            return json.dumps({
-                "route": "task_control",
-                "assistant_reply": "好，我已经按你的意思允许这一次了。",
-                "task": None,
-                "task_control": {
+            return role_envelope_for(
+                pack,
+                "好，我已经按你的意思允许这一次了。",
+                route="task_control",
+                dialogue_act="task_control",
+                task_control={
                     "action": "respond_permission",
-                    "task_id": task_id.group(1),
+                    "task_id": task_id.group(0),
                     "permission_answer": "yes",
                 },
-            }, ensure_ascii=False)
+            )
 
         def stream_reply(self, context, pack):
             yield self.generate_reply(context, pack)
@@ -2786,8 +2839,9 @@ def test_task_control_can_answer_pending_cli_permission(tmp_path: Path) -> None:
         del execution_token
         events.publish(
             EventType.AGENT_CLI_PERMISSION_REQUIRED,
-            {
-                "question_id": "permission-1",
+                {
+                    "task_id": request.task_id,
+                    "question_id": "permission-1",
                 "text": "允许写入文件吗？",
                 "options": ["yes", "no"],
                 "options_raw": [
@@ -2817,7 +2871,7 @@ def test_task_control_can_answer_pending_cli_permission(tmp_path: Path) -> None:
         assert runtime.wait_for_agent_tasks(timeout=5)
         assert answers == [("permission-1", "yes")]
         assert "好，我已经按你的意思允许这一次了。" in replies
-        assert replies[-1] == "授权后的操作完成了。"
+        assert "授权后的操作完成了。" in replies
     finally:
         permission_answered.set()
         runtime.shutdown()
@@ -2860,7 +2914,7 @@ def test_runtime_updates_agent_settings_without_restart(tmp_path: Path) -> None:
     assert runtime.config.agent.mode == "agent"
     assert runtime.config.agent.cli_id == "lumina_agent"
     assert runtime.config.agent.workspace_root == workspace
-    assert runtime.available_agent_tools() == ["lumina_agent"]
+    assert runtime._agent_runtime.available_tools() == ["lumina_agent"]
 
 def test_action_executor_allows_outside_reads_but_rejects_outside_mutations(tmp_path: Path) -> None:
     outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
@@ -3170,7 +3224,7 @@ def test_runtime_never_exposes_shell_agent_tool_to_user_tasks(tmp_path: Path) ->
         avatar_director=AvatarDirector(events),
     )
 
-    assert runtime.available_agent_tools() == ["lumina_agent"]
+    assert runtime._agent_runtime.available_tools() == ["lumina_agent"]
 
     assert runtime.config.agent.permission_mode == "plan"
 

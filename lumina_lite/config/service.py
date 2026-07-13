@@ -5,13 +5,14 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from lumina_lite.avatar.registry import resolve_avatar_manifest_path
 from lumina_lite.config.ai_connections import provider_definitions
 from lumina_lite.config.cli_catalog import get_cli_definition
 from lumina_lite.config.loader import load_config
 from lumina_lite.config.models import AiSection, AppConfig, ModelProviderProfile
 from lumina_lite.config.paths import AppPaths
-from lumina_lite.config.writer import save_config
 from lumina_lite.config.voice_settings import valid_tts_pitch, valid_tts_rate
+from lumina_lite.config.writer import save_config
 
 
 class ConfigService:
@@ -48,9 +49,16 @@ class ConfigService:
         return self._path
 
     def update(self, patch: dict[str, object], *, persist: bool = True) -> AppConfig:
+        candidate = self.prepare_update(patch)
+        return self.commit(candidate, persist=persist)
+
+    def prepare_update(self, patch: dict[str, object]) -> AppConfig:
         with self._lock:
             candidate = apply_config_patch(self._config, patch)
-            next_config = self._paths.normalize_update(candidate, previous=self._config, patch=patch)
+            return self._paths.normalize_update(candidate, previous=self._config, patch=patch)
+
+    def commit(self, next_config: AppConfig, *, persist: bool = True) -> AppConfig:
+        with self._lock:
             if persist:
                 if self._path is None:
                     raise RuntimeError("in-memory config cannot be persisted")
@@ -138,6 +146,10 @@ def _validate_section(section: Any) -> None:
     elif name == "CompanionSection":
         if not section.character_id.strip():
             raise ValueError("character_id must not be empty")
+        try:
+            resolve_avatar_manifest_path(section.character_id)
+        except FileNotFoundError as exc:
+            raise ValueError(f"unknown character_id: {section.character_id}") from exc
     elif name == "MemorySection":
         if section.recent_turn_limit < 1:
             raise ValueError("recent_turn_limit must be positive")

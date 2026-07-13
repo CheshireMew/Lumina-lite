@@ -6,4 +6,5 @@ from tests.runtime_test_events import *  # noqa: F401,F403
 from tests.runtime_test_iteration import *  # noqa: F401,F403
 from tests.runtime_test_llm_cancellation import *  # noqa: F401,F403
 from tests.runtime_test_memory import *  # noqa: F401,F403
+from tests.runtime_test_role_harness import *  # noqa: F401,F403
 from tests.runtime_test_runtime import *  # noqa: F401,F403

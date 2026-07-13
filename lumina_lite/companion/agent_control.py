@@ -5,22 +5,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from lumina_lite.companion.agent_task_service import (
+from lumina_lite.companion.agent_results import (
     AgentTaskResult,
     agent_failure_label,
     agent_failure_next_step,
 )
 from lumina_lite.config.models import AppConfig
-
-
-AGENT_RESULT_RESPONSE_PROTOCOL = (
-    "Agent 执行结果转述协议：本轮本地操作已经由 CompanionRuntime 执行完毕，下面提供的结果是真实边界。"
-    "请以角色本人身份，用自然、有生活感的话回应用户；先直接说结果，再根据任务复杂程度说明真正有用的关键细节或下一步。"
-    "简单结果可以简短，复杂结果可以充分展开，不要为了简洁遗漏用户需要知道的内容。"
-    "不要照抄原始 CLI 输出，不要使用工具名、内部状态、编号式执行报告或‘我已经处理好了：’模板，"
-    "不要重复同一句话，也不要虚构结果中没有发生的操作。文件链接由程序追加，不要自行编造链接。"
-)
-
 
 @dataclass(frozen=True)
 class RuntimeCommand:
@@ -92,7 +82,7 @@ def runtime_command_help_text(*, cli_id: str = "codex_cli") -> str:
             "/chat：切回陪伴模式。",
             "/agent 或 /task：切到任务模式。",
             permission_help,
-            "/read <path>、/write <path>: <content>、/list [path]、/delete <path>、/move <source> <target>：执行授权文件夹内任务。",
+            "进入任务模式后，直接用自然语言说明任务；所有任务都进入同一后台任务队列。",
             "附件按钮会把文件复制到授权文件夹 uploads/ 下，再把相对路径放进输入框。",
         ]
     )
@@ -127,36 +117,6 @@ def normalize_agent_mode(value: str) -> str:
     return "agent" if str(value).strip().lower() == "agent" else "chat"
 
 
-def agent_result_handoff_prompt(
-    user_message: str,
-    task_result: AgentTaskResult,
-) -> str:
-    lines = [
-        "请根据以下真实 Agent 执行结果，生成面向用户的自然回复。",
-        f"用户原始请求：{user_message.strip()}",
-        f"执行目标：{task_result.goal}",
-        f"执行状态：{'成功' if task_result.ok else '失败'}",
-        "执行结果：",
-    ]
-    for item in task_result.results:
-        lines.append(
-            f"- {item.tool}: {'成功' if item.ok else '失败'}"
-            + (f"；步骤：{item.summary}" if item.summary else "")
-        )
-        detail = item.output if item.ok else item.error
-        if detail:
-            lines.append(f"  详情：{_brief_detail(detail, limit=1200)}")
-        if item.error_type:
-            lines.append(f"  失败类型：{agent_failure_label(item.error_type)}")
-    if task_result.artifacts:
-        lines.append("本轮产生或修改的文件：")
-        lines.extend(f"- {artifact.path}" for artifact in task_result.artifacts)
-    if not task_result.ok:
-        failure = next((item for item in task_result.results if not item.ok), None)
-        lines.append(f"建议下一步：{agent_failure_next_step(failure)}")
-    return "\n".join(lines)
-
-
 def format_agent_companion_fallback(task_result: AgentTaskResult) -> str:
     if task_result.ok:
         return f"已经弄好了，{task_result.goal.rstrip('。')}。"
@@ -174,10 +134,3 @@ def append_agent_artifact_links(message: str, task_result: AgentTaskResult) -> s
         target = "lumina-folder://open?path=" + quote(artifact.path, safe="")
         links.append(f"- [{label}]({target})")
     return message.strip() + "\n\n文件路径（点击打开所在文件夹）：\n" + "\n".join(links)
-
-
-def _brief_detail(detail: str, limit: int = 600) -> str:
-    text = detail.strip()
-    if len(text) <= limit:
-        return text
-    return text[:limit].rstrip() + "\n...(已截断)"

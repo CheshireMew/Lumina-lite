@@ -48,7 +48,7 @@ Agent 任务结果
   -> CompanionRuntime
   -> TurnService
   -> MemoryService
-  -> LLM / AgentTaskService / AvatarDirector
+  -> LLM / AgentTaskManager + AgentRuntimeService / AvatarDirector
 ```
 
 禁止新增第二套聊天入口、第二套任务入口、第二套记忆入口。Agent 任务不是另一个助手；它只是同一个伴侣在用户授权后做事的能力。

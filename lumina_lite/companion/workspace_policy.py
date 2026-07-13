@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-
 READ_ONLY_TOOLS = frozenset(
     {"read", "readtext", "listdir", "ls", "glob", "grep", "webfetch", "websearch"}
 )

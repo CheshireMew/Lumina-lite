@@ -103,7 +103,7 @@ User input
   -> CompanionRuntime
   -> CompanionTurnAssessment
   -> MemoryContextPack
-  -> chat reply OR authorized AgentTaskService
+  -> chat reply OR authorized AgentTaskManager
   -> CompanionResponse
   -> avatar / tts / memory events
 ```
@@ -246,8 +246,8 @@ Lumina 不应吸收：
 Lumina 的工具边界应更简单：
 
 ```text
-AgentTaskService
-  -> ToolRegistry
+AgentTaskManager
+  -> AgentRuntimeService / selected CLI backend
   -> ActionExecutor
   -> Authorized workspace root
   -> RuntimeEvent agent_step_started / agent_step_finished
@@ -435,7 +435,7 @@ Desktop UI
        -> CompanionTurnAssessment
        -> MemoryService
        -> TurnService
-       -> AgentTaskService
+       -> AgentTaskManager -> AgentRuntimeService
        -> CompanionResponse
        -> RuntimeEvent
     -> AvatarDirector
@@ -450,7 +450,7 @@ Desktop UI
 3. CompanionTurnAssessment 判断意图、情绪、亲近度、记忆动作、回复风格、角色动作。
 4. MemoryService 构造 MemoryContextPack。
 5. 如果普通聊天：TurnService 组装 prompt 并调用 LLM。
-6. 如果明确 Agent 任务且 Agent 模式开启：AgentTaskService 在授权目录内执行。
+6. 如果明确 Agent 任务且 Agent 模式开启：AgentTaskManager 排队，并由唯一 AgentRuntimeService 在授权目录内执行。
 7. CompanionResponse 统一返回 text、emotion、avatar_motion、tts_style、memory_updates、task_state。
 8. RuntimeEvent 驱动 UI、角色动作、TTS 和记忆面板刷新。
 9. MemoryService 追加 raw turn；整理器把消息级证据支持的原子事实写入 profile / relationship / preference / instruction / character / episode，再派生用户画像与角色画像。

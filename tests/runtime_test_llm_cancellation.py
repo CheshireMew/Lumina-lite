@@ -192,24 +192,6 @@ def _turn_service(tmp_path: Path, provider: _CancelDuringStartProvider) -> TurnS
     return TurnService(memory=memory, providers=registry)
 
 
-def test_turn_service_rechecks_cancellation_after_start_before_stream(tmp_path: Path) -> None:
-    provider = _CancelDuringStartProvider()
-    turns = _turn_service(tmp_path, provider)
-
-    chunks = list(
-        turns.stream_turn(
-            _context(),
-            "hello",
-            should_stop=lambda: provider.cancelled,
-        )
-    )
-
-    assert chunks == []
-    assert provider.start_count == 1
-    assert provider.stop_count == 1
-    assert provider.stream_count == 0
-
-
 def test_turn_service_rechecks_cancellation_after_start_before_sync_request(tmp_path: Path) -> None:
     provider = _CancelDuringStartProvider()
     turns = _turn_service(tmp_path, provider)

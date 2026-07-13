@@ -24,27 +24,12 @@ MOTION_BY_EMOTION_TAG = {
 }
 EMOTION_TAGS = frozenset(MOTION_BY_EMOTION_TAG)
 
-COMPANION_RESPONSE_PROTOCOL = (
-    "形象动作协议：每次普通聊天回复开头只输出一个动作标签，可用标签为 "
-    "[happy]、[sad]、[sleepy]、[thinking]、[wave]、[listening]、[neutral]。"
-    "标签只用于驱动形象，不属于正文。除上述动作标签外，不要用圆括号、方括号或星号输出"
-    "（轻轻点头）、(叹气) 一类自然语言舞台动作描述。"
-)
-
-_SILENT_ASIDE_PATTERNS = (
-    re.compile(r"\([^()]*\)", re.DOTALL),
-    re.compile(r"（[^（）]*）", re.DOTALL),
-    re.compile(r"\[[^\[\]]*\]", re.DOTALL),
-    re.compile(r"【[^【】]*】", re.DOTALL),
-)
-
 SPEECH_CHUNK_TARGET_CHARS = 80
 SPEECH_CHUNK_HARD_LIMIT_CHARS = 140
 
 
 def clean_spoken_text(text: str) -> str:
-    cleaned = re.sub(r"<\|.*?\|>", " ", text, flags=re.DOTALL)
-    cleaned = _strip_silent_asides(cleaned)
+    cleaned = str(text or "")
     cleaned = _strip_emoji(cleaned)
     cleaned = cleaned.replace("&", "")
     cleaned = re.sub(r"[ \t]+", " ", cleaned)
@@ -65,16 +50,6 @@ def _is_emoji_codepoint(codepoint: int) -> bool:
         or 0x1F3FB <= codepoint <= 0x1F3FF
         or codepoint in {0x200D, 0x20E3, 0xFE0E, 0xFE0F}
     )
-
-
-def _strip_silent_asides(text: str) -> str:
-    cleaned = text
-    while True:
-        previous = cleaned
-        for pattern in _SILENT_ASIDE_PATTERNS:
-            cleaned = pattern.sub(" ", cleaned)
-        if cleaned == previous:
-            return cleaned
 
 
 def speech_chunks(text: str) -> list[str]:
@@ -196,18 +171,6 @@ def should_ignore_stt_text(text: str) -> bool:
         "字幕由aigenerated",
     }
     return normalized in filler_tokens or normalized in hallucinated_silence
-
-
-def strip_emotion_tags(text: str) -> str:
-    cleaned = re.sub(r"<\|[A-Z_]+\|>", "", text, flags=re.IGNORECASE)
-    tags = "|".join(sorted(EMOTION_TAGS))
-    cleaned = re.sub(
-        rf"\s*[\[\(（<]({tags})[\]\)）>]\s*",
-        " ",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    return re.sub(r"[ \t]+", " ", cleaned).strip()
 
 
 def motion_hint_from_text(text: str) -> str:

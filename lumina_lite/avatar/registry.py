@@ -45,13 +45,6 @@ def resolve_avatar_manifest_path(
     requested = characters_root / character_id / "avatar.json"
     if requested.exists():
         return requested
-
-    for fallback_id in (DEFAULT_CHARACTER_ID, "default"):
-        fallback = characters_root / fallback_id / "avatar.json"
-        if fallback.exists():
-            return fallback
-
-    options = list_avatar_characters(characters_root)
-    if options:
-        return options[0].manifest_path
-    raise FileNotFoundError(f"No avatar manifest found under {characters_root}")
+    raise FileNotFoundError(
+        f"Avatar character {character_id!r} has no manifest under {characters_root}"
+    )

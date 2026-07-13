@@ -147,12 +147,30 @@ class MemoryService:
         visible_items = [item for item in items if item.get("status") in allowed_statuses]
         return _annotate_memory_items(visible_items, all_items=items)
 
+    def list_role_evidence_candidates(self) -> list[dict[str, object]]:
+        """Expose active Markdown memories with provenance for Role Harness."""
+
+        snapshot = self._store.read_snapshot()
+        return [
+            {
+                "id": item.id,
+                "category": item.category,
+                "status": item.status,
+                "source": item.source,
+                "content": item.content,
+                "evidence": [evidence.to_dict() for evidence in item.evidence],
+            }
+            for item in snapshot.items
+            if item.status == "active"
+        ]
+
     def record_turn(
         self,
         *,
         context: CompanionContext,
         user_message: str,
         assistant_message: str,
+        role_metadata: dict[str, object] | None = None,
     ) -> str:
         created_at = self._next_turn_created_at()
         turn_id = self._store.append_history_turn(
@@ -160,6 +178,7 @@ class MemoryService:
             user_message=user_message,
             assistant_message=assistant_message,
             created_at=created_at,
+            role_metadata=role_metadata,
         )
         self._events.publish(
             EventType.MEMORY_TURN_RECORDED,
@@ -341,10 +360,10 @@ class MemoryService:
     def memory_audit(self) -> list[dict[str, object]]:
         return self._store.list_memory_audit()
 
-    def _memory_item_by_id(self, memory_id: str) -> dict[str, str] | None:
+    def _memory_item_by_id(self, memory_id: str) -> dict[str, object] | None:
         return next(
             (
-                item
+                dict(item)
                 for item in self._store.list_memory_items(include_archived=True)
                 if item.get("id") == memory_id
             ),
@@ -467,6 +486,8 @@ def _select_pending_memory_item(
 def _contains_any(text: str, markers: tuple[str, ...]) -> bool:
     lowered = text.lower()
     return any(marker in text or marker in lowered for marker in markers)
+
+
 
 
 def _dedupe_texts(values: Iterable[str]) -> list[str]:

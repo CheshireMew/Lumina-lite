@@ -12,6 +12,7 @@ from lumina_lite.avatar.manifest import load_avatar_manifest
 from lumina_lite.avatar.registry import list_avatar_characters, resolve_avatar_manifest_path
 from lumina_lite.avatar.sprite_player import SpritePlayer
 from lumina_lite.companion.action_executor import ActionExecutor, ActionResult, AgentAction
+from lumina_lite.companion.agent_results import AgentArtifact, AgentTaskResult
 from lumina_lite.companion.agent_runtime import (
     AgentExecutionRequest,
     AgentRuntimeService,
@@ -21,7 +22,6 @@ from lumina_lite.companion.agent_runtime import (
     build_agent_backend,
     default_agent_cli_argv,
 )
-from lumina_lite.companion.agent_task_service import AgentArtifact, AgentTaskResult
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.iteration_controller import (
@@ -160,6 +160,68 @@ class NoopLLMRequestLifecycle:
         return None
 
 
+def role_envelope_for(
+    pack,
+    speech: str,
+    *,
+    affect: str = "neutral",
+    route: str = "conversation",
+    dialogue_act: str = "respond",
+    task: dict[str, object] | None = None,
+    task_control: dict[str, object] | None = None,
+    uncertain_points: list[str] | None = None,
+) -> str:
+    if str(getattr(pack, "request_purpose", "")) not in {
+        "conversation_turn",
+        "runtime_event_turn",
+    }:
+        return speech
+    try:
+        role_context = json.loads(str(getattr(pack, "companion_state", "") or "{}"))
+    except json.JSONDecodeError:
+        role_context = {}
+    contract = role_context.get("contract", {})
+    forced_act = str(contract.get("forced_dialogue_act") or "")
+    if forced_act:
+        route = "runtime_event"
+        dialogue_act = forced_act
+    runtime_sources = role_context.get("sources", {}).get("runtime_facts", [])
+    runtime_refs = [
+        str(item.get("id") or "")
+        for item in runtime_sources
+        if isinstance(item, dict) and item.get("id")
+    ]
+    source_refs = (
+        runtime_refs[:1]
+        if forced_act or route == "task_control"
+        else ["current_message"]
+    )
+    return json.dumps(
+        {
+            "route": route,
+            "dialogue_act": dialogue_act,
+            "scene": "当前消息正在等待回应",
+            "user_intent": "获得与当前消息相符的回应",
+            "response_strategy": "直接回应当前消息",
+            "speech": speech,
+            "affect": affect,
+            "stance": {},
+            "relationship_observation": {},
+            "grounding": {
+                "claims": (
+                    [{"text": "本轮所回应的信息", "source_refs": source_refs}]
+                    if source_refs
+                    else []
+                ),
+                "uncertain_points": uncertain_points or [],
+            },
+            "task": task,
+            "task_control": task_control,
+        },
+        ensure_ascii=False,
+    )
+
+
 class BrokenLLMProvider(NoopLLMRequestLifecycle):
     provider_id = "broken"
 
@@ -203,7 +265,7 @@ class MemoryBatchRuntimeLLMProvider(NoopLLMRequestLifecycle):
     def generate_reply(self, context, pack) -> str:
         del context
         if "长期记忆整理器" not in pack.system_prompt:
-            return "我在。"
+            return role_envelope_for(pack, "我在。")
         self.curator_packs.append(pack)
         return self.curator_response
 
@@ -224,7 +286,7 @@ class CompanionStateCaptureLLMProvider(NoopLLMRequestLifecycle):
         self.last_companion_state = pack.companion_state
         self.last_relationship_context = pack.relationship_context
         self.last_capability_boundary = pack.capability_boundary
-        return "我在。"
+        return role_envelope_for(pack, "我在。")
 
     def stream_reply(self, context, pack):
         self.last_companion_state = pack.companion_state
@@ -232,8 +294,8 @@ class CompanionStateCaptureLLMProvider(NoopLLMRequestLifecycle):
         self.last_capability_boundary = pack.capability_boundary
         yield "我在。"
 
-class TurnDecisionLLMProvider(NoopLLMRequestLifecycle):
-    provider_id = "turn_decision_test"
+class TurnEnvelopeLLMProvider(NoopLLMRequestLifecycle):
+    provider_id = "turn_envelope_test"
     context_window_tokens = 16_384
     max_output_tokens = 2_048
 
@@ -241,12 +303,14 @@ class TurnDecisionLLMProvider(NoopLLMRequestLifecycle):
         self,
         decision: dict[str, object] | str,
         *,
-        result_reply: str = "[happy]任务处理好了。",
+        result_reply: str = "任务处理好了。",
         chat_reply: str = "普通聊天回复。",
+        role_kind: str = "chat",
     ) -> None:
         self.decision = decision
         self.result_reply = result_reply
         self.chat_reply = chat_reply
+        self.role_kind = role_kind
         self.decision_packs = []
         self.result_packs = []
         self.chat_packs = []
@@ -255,14 +319,51 @@ class TurnDecisionLLMProvider(NoopLLMRequestLifecycle):
         del context
         if "长期记忆整理器" in pack.system_prompt:
             return '{"operations":[]}'
-        if pack.request_purpose == "task_mode_decision":
-            self.decision_packs.append(pack)
-            return self.decision if isinstance(self.decision, str) else json.dumps(self.decision, ensure_ascii=False)
-        if pack.request_purpose == "agent_result_response":
+        if pack.request_purpose == "runtime_event_turn":
             self.result_packs.append(pack)
-            return self.result_reply
-        self.chat_packs.append(pack)
-        return self.chat_reply
+            return role_envelope_for(pack, self.result_reply, affect="happy")
+        if pack.request_purpose != "conversation_turn":
+            return self.chat_reply
+        try:
+            role_context = json.loads(pack.companion_state or "{}")
+        except json.JSONDecodeError:
+            role_context = {}
+        agent_enabled = bool(role_context.get("contract", {}).get("agent_enabled"))
+        if agent_enabled:
+            self.decision_packs.append(pack)
+        else:
+            self.chat_packs.append(pack)
+            return role_envelope_for(pack, self.chat_reply)
+        if isinstance(self.decision, str):
+            return self.decision
+        route = str(self.decision.get("route") or "conversation")
+        route = "conversation" if route == "chat" else route
+        act = {
+            "conversation": self.role_kind if self.role_kind in {"recall", "repair"} else "respond",
+            "clarify": "clarify",
+            "task": "task_ack",
+            "task_control": "task_control",
+        }.get(route, "respond")
+        speech = str(self.decision.get("assistant_reply") or "")
+        if not speech:
+            speech = self.chat_reply
+        return role_envelope_for(
+            pack,
+            speech,
+            route=route,
+            dialogue_act=act,
+            task=self.decision.get("task") if isinstance(self.decision.get("task"), dict) else None,
+            task_control=(
+                self.decision.get("task_control")
+                if isinstance(self.decision.get("task_control"), dict)
+                else None
+            ),
+            uncertain_points=(
+                ["没有可确认的记忆来源"]
+                if act == "recall" and route == "conversation"
+                else None
+            ),
+        )
 
     def stream_reply(self, context, pack):
         yield self.generate_reply(context, pack)
@@ -271,7 +372,7 @@ class SlowStreamingLLMProvider(NoopLLMRequestLifecycle):
     provider_id = "slow"
 
     def generate_reply(self, context, pack) -> str:
-        return "first second third"
+        return role_envelope_for(pack, "first second third")
 
     def stream_reply(self, context, pack):
         for chunk in ("first ", "second ", "third"):
@@ -282,7 +383,7 @@ class EmotionLLMProvider(NoopLLMRequestLifecycle):
     provider_id = "emotion"
 
     def generate_reply(self, context, pack) -> str:
-        return "[happy]你好。"
+        return role_envelope_for(pack, "你好。", affect="happy")
 
     def stream_reply(self, context, pack):
         yield "[happy]"
@@ -292,7 +393,7 @@ class ProtocolMarkupLLMProvider(NoopLLMRequestLifecycle):
     provider_id = "protocol_markup"
 
     def generate_reply(self, context, pack) -> str:
-        return "<|HAPPY|>[love]我在这里。"
+        return role_envelope_for(pack, "我在这里。", affect="happy")
 
     def stream_reply(self, context, pack):
         yield "<|HAPPY|>"
@@ -303,7 +404,7 @@ class MultiSentenceLLMProvider(NoopLLMRequestLifecycle):
     provider_id = "multi_sentence"
 
     def generate_reply(self, context, pack) -> str:
-        return "你好呀！有什么可以帮你的吗？"
+        return role_envelope_for(pack, "你好呀！有什么可以帮你的吗？")
 
     def stream_reply(self, context, pack):
         yield "你好呀！"
@@ -313,7 +414,7 @@ class PunctuatedLLMProvider(NoopLLMRequestLifecycle):
     provider_id = "punctuated"
 
     def generate_reply(self, context, pack) -> str:
-        return "你好，我在，稍等&马上来。"
+        return role_envelope_for(pack, "你好，我在，稍等&马上来。")
 
     def stream_reply(self, context, pack):
         yield "你好，"
@@ -333,7 +434,7 @@ class LongReplyLLMProvider(NoopLLMRequestLifecycle):
     )
 
     def generate_reply(self, context, pack) -> str:
-        return self.REPLY
+        return role_envelope_for(pack, self.REPLY)
 
     def stream_reply(self, context, pack):
         yield self.REPLY
@@ -342,7 +443,7 @@ class ShortSentenceLLMProvider(NoopLLMRequestLifecycle):
     provider_id = "short"
 
     def generate_reply(self, context, pack) -> str:
-        return "你好。"
+        return role_envelope_for(pack, "你好。")
 
     def stream_reply(self, context, pack):
         yield "你好。"

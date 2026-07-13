@@ -223,7 +223,7 @@ OverlayShell {
                             anchors.horizontalCenter: parent.horizontalCenter
                             spacing: 14
                             SectionTitle { width:parent.width; title:bridge.tr("memory.write_memory"); subtitle:bridge.tr("memory.write_memory.detail") }
-                            LabeledCombo { id:newCategory; width:parent.width; label:bridge.tr("memory.type"); model:["preference","profile","relationship","instruction","character","episode"] }
+                            LabeledCombo { id:newCategory; width:parent.width; label:bridge.tr("memory.type"); model:["preference","profile","relationship","instruction","episode"] }
                             TextArea { id:newMemory; width:parent.width; height:240; color:Theme.text; placeholderText:bridge.tr("memory.placeholder"); placeholderTextColor:Theme.textFaint; wrapMode:TextArea.Wrap; font.family:Theme.font; font.pixelSize:14; padding:16; background:Rectangle{radius:16;color:"#0CFFFFFF";border.width:1;border.color:newMemory.activeFocus?Theme.accent:Theme.border} }
                             PrimaryButton { anchors.right:parent.right; text:bridge.tr("memory.write"); glyph:"\uE70F"; enabled:newMemory.text.trim().length>0; onClicked:{bridge.createMemory(newCategory.combo.currentText,newMemory.text);newMemory.clear();root.tab=1} }
                         }

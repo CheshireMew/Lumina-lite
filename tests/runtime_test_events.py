@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-import logging
-import threading
 import json
+import logging
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
-from zipfile import ZipFile
 from typing import cast
+from zipfile import ZipFile
 
 import pytest
 

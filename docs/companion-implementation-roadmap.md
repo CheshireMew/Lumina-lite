@@ -29,8 +29,9 @@
 - `MemoryService` 和 `MarkdownMemoryStore` 已经把长期记忆收束到 Markdown。
 - `MemoryContextPack` 已经把派生用户画像、派生角色画像、关系状态、相关事件和最近事件分开。
 - `ContextPack` 只把派生用户画像、派生角色画像、关系状态、相关事件、当前判断和能力边界交给 LLM provider；原子事实、偏好和指令不会重复注入。
+- 所有用户可见的模型回复统一经过 `VISIBLE_REPLY_PROTOCOL` 和 `normalize_visible_reply()`；陪伴聊天、任务模式 `assistant_reply`、任务确认与结果转述共享同一边界，舞台动作不会进入显示、历史或角色特质证据。
 - `CompanionResponse` 已经携带 text、emotion、avatar_motion、tts_style、memory_updates、task_state。
-- Agent 模式已经有 `AgentTaskService`、授权 workspace 和普通聊天/任务执行的路由边界。
+- Agent 模式已经有唯一 `AgentTaskManager`、`AgentRuntimeService`、授权 workspace 和普通聊天/任务执行的路由边界。
 - Agent 任务结果已经能沉淀为“完成了什么、遇到什么、下一步是什么”的共同任务 episode。
 - relationship prompt 摘要已经能区分关系事实、用户偏好、相处约定和共同目标，完整 Markdown 仍作为可追溯真源保留。
 - UI 已经有记忆面板、设置页、聊天控制台、角色窗口、TTS/STT 可选 provider。
@@ -55,7 +56,7 @@ User input
   -> CompanionTurnAssessment
   -> MemoryContextPack
   -> ContextPack
-  -> chat reply OR authorized AgentTaskService
+  -> chat reply OR authorized AgentTaskManager
   -> CompanionResponse
   -> RuntimeEvent
   -> UI / Avatar / TTS / Memory
@@ -147,7 +148,7 @@ CompanionTurnAssessment
 期望：
   intent = agent_request
   普通聊天模式下不执行。
-  Agent 模式且 workspace 有效时才进入 AgentTaskService。
+  Agent 模式且 workspace 有效时才进入 AgentTaskManager，并由唯一 AgentRuntimeService 执行。
 ```
 
 ## 5. 阶段三：关系记忆生命周期
@@ -306,17 +307,17 @@ CompanionTurnAssessment
 当前边界：
 
 - 默认 `mode = "chat"`。
-- `mode = "chat"` 完全跳过任务判断，只进行一次普通聊天请求；`mode = "agent"` 才调用聊天模型生成结构化 `TurnDecision`。
-- `TurnDecision` 允许 `chat`、`clarify`、`task`、`task_control`；任务路由同时携带自然的首次角色回复和包含相关上下文的 `TaskBrief`，任务控制覆盖状态查询、取消、排队追加和授权回答。
+- `mode = "chat"` 与 `mode = "agent"` 都只生成一次结构化 `ConversationTurnEnvelope`；chat 模式只允许 `conversation` route，agent 模式额外允许 `clarify`、`task`、`task_control`。
+- `ConversationTurnEnvelope` 同时携带场景、意图、回复策略、来源声明、自然台词和可选的 `TaskBrief` / `TaskControl`；任务控制覆盖状态查询、取消、排队追加和授权回答。
 - 首次任务回复后立即释放聊天回合；`AgentTaskManager` 是后台任务状态和队列的唯一真源，CLI 执行期间用户仍可聊天，完成结果以带 `task_id` 的异步角色消息返回。
 - Agent 必须有授权 workspace。
 - 写文件和命令执行必须限制在授权 workspace 内。
-- `TurnDecision` 无法解析时只自然追问或聊天，不得猜测并启动 CLI。
+- `ConversationTurnEnvelope` 无法解析时使用最小聊天回退，不猜测并启动 CLI。
 - 失败已经有统一分类标签，聊天回复和任务 episode 都使用同一套用户可读分类；debug 区仍保留原始 `failure_type` 方便定位。
-- AgentTaskService 会在执行前发布 `agent_task_plan_created`，包含 goal、step_count、工具、风险级别和安全参数摘要；写入内容只暴露字符数，避免把正文提前塞进调试事件。
+- AgentRuntimeService 会发布带 task_id 的执行事件；AgentTaskManager 只消费同一 task_id 的状态，避免并发任务串线。
 - 每个工具步骤都有同一来源生成的用户可读摘要，并进入 task plan、step started/finished 事件和任务 episode 的关键步骤。
 - 桌面聊天面板只展示角色的首次任务回复和最终结果回复；Agent plan、step 和决策详情保留在状态区与调试面板，不再插入系统聊天气泡。
-- 命令失败会进一步区分 `test_failed` 和 `dependency_missing`；决策解析失败会在 `agent_decision_made` 中标为 `turn_decision_parse_failed`，但不会启动 CLI。
+- 命令失败会进一步区分 `test_failed` 和 `dependency_missing`；结构化回合解析失败会在 `agent_decision_made` 中标为 `turn_envelope_validation_failed`，但不会启动 CLI。
 - 命令失败分类已继续细化 `packaging_failed`、`config_missing`、`provider_unavailable`，聊天回复和任务 episode 会给出同一套用户可读标签与下一步建议，debug 区保留原始 `failure_type`。
 - 任务结果会写入 episodes，并先形成共同任务摘要，避免把大日志直接当长期记忆。
 

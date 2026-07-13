@@ -14,7 +14,7 @@ class CompanionResponse:
     memory_update_details: list[dict[str, str]] = field(default_factory=list)
     task_state: str = "chat_completed"
     assessment: dict[str, object] = field(default_factory=dict)
-    artifacts: list[dict[str, str]] = field(default_factory=list)
+    artifacts: list[dict[str, object]] = field(default_factory=list)
     message_phase: str = "final"
     task_id: str = ""
 

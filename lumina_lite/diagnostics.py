@@ -1,15 +1,15 @@
 from __future__ import annotations
 
+import faulthandler
+import hashlib
 import json
 import logging
 import os
 import platform
 import re
-import sys
 import subprocess
+import sys
 import threading
-import faulthandler
-import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
@@ -170,10 +170,15 @@ def install_global_exception_logging(data_dir: str | Path) -> Path:
             )
 
         def log_thread_uncaught(args: threading.ExceptHookArgs) -> None:
+            exc_info = (
+                (args.exc_type, args.exc_value, args.exc_traceback)
+                if args.exc_value is not None
+                else None
+            )
             logging.getLogger("lumina_lite.crash").critical(
                 "UNCAUGHT THREAD EXCEPTION | thread=%s",
                 getattr(args.thread, "name", "unknown"),
-                exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+                exc_info=exc_info,
             )
 
         sys.excepthook = log_uncaught

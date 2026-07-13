@@ -4,8 +4,8 @@ import json
 import os
 import shutil
 import subprocess
-from pathlib import Path
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -38,24 +38,24 @@ CLI_DEFINITIONS: tuple[CliDefinition, ...] = (
         permission_modes=(
             PermissionModeDefinition(
                 "plan",
-                "每次修改询问",
-                "Ask before changes",
-                "读取直接执行；写入、移动、删除和命令操作先询问。",
-                "Read directly; ask before writes, moves, deletes, and commands.",
+                "Plan（只读）",
+                "Plan (read-only)",
+                "只开放读取、搜索和分析工具，不执行修改。",
+                "Expose only read, search, and analysis tools; do not modify files.",
             ),
             PermissionModeDefinition(
                 "accept_edits",
                 "自动允许修改",
                 "Allow changes",
-                "自动允许授权工作区内的写入、移动和命令；删除仍询问。",
-                "Allow writes, moves, and commands in the workspace; still ask before deletes.",
+                "自动允许授权工作区内的写入和移动；删除仍询问。",
+                "Allow writes and moves in the workspace; still ask before deletes.",
             ),
             PermissionModeDefinition(
                 "auto",
                 "工作区内自动执行",
                 "Automatic in workspace",
-                "授权工作区内的创建、修改、移动、删除和命令全部后台批准；工作区外写操作始终拒绝。",
-                "Automatically approve creates, edits, moves, deletes, and commands inside the workspace; writes outside it are always denied.",
+                "授权工作区内的创建、修改、移动和删除全部后台批准；工作区外写操作始终拒绝。",
+                "Automatically approve creates, edits, moves, and deletes inside the workspace; writes outside it are always denied.",
             ),
         ),
         bundled=True,
@@ -150,14 +150,7 @@ CLI_DEFINITIONS: tuple[CliDefinition, ...] = (
                 "Have Lumina approve requests inside the workspace and always deny writes outside it.",
             ),
         ),
-        install_command=(
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            "Invoke-RestMethod https://x.ai/cli/install.ps1 | Invoke-Expression",
-        ),
+        install_command=("npm", "install", "-g", "@xai-official/grok"),
         install_help_url="https://docs.x.ai/build/overview",
     ),
 )
@@ -230,12 +223,21 @@ def install_cli(cli_id: str, *, timeout_seconds: float = 300.0) -> dict[str, obj
         return {"ok": True, "cli_id": cli_id, "path": existing, "message": "CLI is already installed."}
     if not definition.install_command:
         return {"ok": False, "cli_id": cli_id, "message": "No automatic installer is available."}
+    install_env = dict(os.environ)
+    if os.name == "nt" and definition.install_command[0].lower() in {"npm", "npm.cmd"}:
+        npm_prefix = Path("D:/Tools/npm-global")
+        npm_cache = Path("D:/Tools/npm-cache")
+        npm_prefix.mkdir(parents=True, exist_ok=True)
+        npm_cache.mkdir(parents=True, exist_ok=True)
+        install_env["NPM_CONFIG_PREFIX"] = str(npm_prefix)
+        install_env["NPM_CONFIG_CACHE"] = str(npm_cache)
     completed = subprocess.run(
         list(definition.install_command),
         text=True,
         capture_output=True,
         timeout=timeout_seconds,
         check=False,
+        env=install_env,
     )
     resolved = resolve_cli_executable(definition)
     output = "\n".join(part for part in (completed.stdout.strip(), completed.stderr.strip()) if part)
@@ -257,6 +259,7 @@ def cli_auth_snapshot(cli_id: str) -> dict[str, object]:
     resolved = resolve_cli_executable(definition)
     if not resolved:
         return {"authenticated": False, "reason": "not_installed", "detail": ""}
+    arguments: tuple[str, ...]
     if cli_id == "claude_code":
         arguments = ("auth", "status", "--json")
     elif cli_id == "grok_build":

@@ -46,6 +46,8 @@ class MarkdownMemoryStore:
         self._lock = threading.RLock()
         self._index = MarkdownMemoryIndex(self.root)
         self._snapshot: MarkdownMemorySnapshot | None = None
+        self._history_source_stamp: tuple[tuple[str, int, int], ...] = ()
+        self._history_turns: tuple[dict[str, Any], ...] = ()
 
     def ensure_initialized(self) -> None:
         with self._lock:
@@ -131,25 +133,20 @@ class MarkdownMemoryStore:
         if limit <= 0:
             return []
         with self._lock:
-            turns: list[dict[str, Any]] = []
-            for path in sorted(self.history_dir.glob("*.jsonl"), reverse=True):
-                if len(turns) >= limit:
-                    break
-                day_turns: list[dict[str, Any]] = []
-                for item in _read_history_file(path):
-                    if before is None or _is_before(item.get("time"), before):
-                        day_turns.append(item)
-                turns.extend(reversed(day_turns[-(limit - len(turns)) :]))
-        return list(reversed(turns[:limit]))
+            turns = [
+                item
+                for item in self._read_history_turns_locked()
+                if before is None or _is_before(item.get("time"), before)
+            ]
+        return turns[-limit:]
 
     def list_history_dates(self) -> list[str]:
         dates: set[str] = set()
         with self._lock:
-            for path in self.history_dir.glob("*.jsonl"):
-                for item in _read_history_file(path):
-                    local_day = _local_history_day(item.get("time"))
-                    if local_day:
-                        dates.add(local_day)
+            for item in self._read_history_turns_locked():
+                local_day = _local_history_day(item.get("time"))
+                if local_day:
+                    dates.add(local_day)
         return sorted(dates, reverse=True)
 
     def list_history_turns_for_date(self, day: str) -> list[dict[str, Any]]:
@@ -159,12 +156,11 @@ class MarkdownMemoryStore:
             return []
         turns: list[dict[str, Any]] = []
         with self._lock:
-            for path in self.history_dir.glob("*.jsonl"):
-                turns.extend(
-                    item
-                    for item in _read_history_file(path)
-                    if _local_history_day(item.get("time")) == target
-                )
+            turns.extend(
+                item
+                for item in self._read_history_turns_locked()
+                if _local_history_day(item.get("time")) == target
+            )
         return sorted(turns, key=lambda item: str(item.get("time") or ""))
 
     def list_history_turns_after(
@@ -174,11 +170,7 @@ class MarkdownMemoryStore:
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         with self._lock:
-            turns = [
-                item
-                for path in sorted(self.history_dir.glob("*.jsonl"))
-                for item in _read_history_file(path)
-            ]
+            turns = list(self._read_history_turns_locked())
         cursor = turn_id.strip()
         start = 0
         if cursor:
@@ -199,6 +191,7 @@ class MarkdownMemoryStore:
                 temporary = path.with_suffix(path.suffix + ".clear.tmp")
                 temporary.write_text("", encoding="utf-8", newline="\n")
                 os.replace(temporary, path)
+            self._invalidate_history_cache_locked()
         return cleared_turns
 
     def search_episodes(
@@ -230,16 +223,15 @@ class MarkdownMemoryStore:
             return []
         matches: list[tuple[int, str, dict[str, Any]]] = []
         with self._lock:
-            for path in sorted(self.history_dir.glob("*.jsonl"), reverse=True):
-                for item in _read_history_file(path):
-                    searchable = (
-                        str(item.get("user_message") or "")
-                        + "\n"
-                        + str(item.get("assistant_message") or "")
-                    ).casefold()
-                    score = sum(1 for term in terms if term in searchable)
-                    if score:
-                        matches.append((score, str(item.get("time") or ""), item))
+            for item in self._read_history_turns_locked():
+                searchable = (
+                    str(item.get("user_message") or "")
+                    + "\n"
+                    + str(item.get("assistant_message") or "")
+                ).casefold()
+                score = sum(1 for term in terms if term in searchable)
+                if score:
+                    matches.append((score, str(item.get("time") or ""), item))
         matches.sort(key=lambda match: (match[0], match[1]), reverse=True)
         selected = [item for _, _, item in matches[:limit]]
         return sorted(selected, key=lambda item: str(item.get("time") or ""))
@@ -266,6 +258,7 @@ class MarkdownMemoryStore:
         user_message: str,
         assistant_message: str,
         created_at: datetime,
+        role_metadata: dict[str, object] | None = None,
     ) -> str:
         day = created_at.strftime("%Y-%m-%d")
         turn_id = context.turn_id.strip() or f"turn_{created_at.strftime('%Y%m%d_%H%M%S_%f')}"
@@ -280,6 +273,7 @@ class MarkdownMemoryStore:
             "parent_trace_id": context.parent_trace_id,
             "user_message": user_message,
             "assistant_message": assistant_message,
+            **(dict(role_metadata) if role_metadata else {}),
         }
         with self._lock:
             self.history_dir.mkdir(parents=True, exist_ok=True)
@@ -287,7 +281,31 @@ class MarkdownMemoryStore:
                 handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
+            self._invalidate_history_cache_locked()
         return turn_id
+
+    def _read_history_turns_locked(self) -> tuple[dict[str, Any], ...]:
+        stamp: list[tuple[str, int, int]] = []
+        paths = sorted(self.history_dir.glob("*.jsonl"))
+        for path in paths:
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            stamp.append((path.name, stat.st_mtime_ns, stat.st_size))
+        source_stamp = tuple(stamp)
+        if source_stamp != self._history_source_stamp:
+            self._history_turns = tuple(
+                item
+                for path in paths
+                for item in _read_history_file(path)
+            )
+            self._history_source_stamp = source_stamp
+        return self._history_turns
+
+    def _invalidate_history_cache_locked(self) -> None:
+        self._history_source_stamp = ()
+        self._history_turns = ()
 
     def append_memory_item(
         self,

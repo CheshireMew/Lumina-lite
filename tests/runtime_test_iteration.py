@@ -42,14 +42,11 @@ def test_runtime_uses_existing_curated_project_relationship_on_later_echo_turn(t
     )
     runtime.submit_user_text("你还记得这个项目的方向吗？")
 
-    assert "我记得我们的相处方式：" in replies[-1]
-    assert "有记忆、有温度" in replies[-1]
-    assert "虚拟伴侣" in replies[-1]
-    assert "我会把这轮对话放回这个重点里：" in replies[-1]
-    assert "用户正在把 Lumina Lite 建成有记忆、有温度的 AI 虚拟伴侣" in replies[-1]
-    assert "我会按我们的相处契约：" in replies[-1]
-    assert "功能服务于长期陪伴，不把用户当成工单" in replies[-1]
-    assert "主动利用已记录记忆，但不要编造未记录事实" in replies[-1]
+    evidence = runtime._role_harness._evidence.evidence_for("你还记得这个项目的方向吗？")
+    evidence_text = "\n".join(item.content for item in evidence)
+    assert "有记忆、有温度" in evidence_text
+    assert "虚拟伴侣" in evidence_text
+    assert "功能服务于长期陪伴" in evidence_text
 
 def test_runtime_runs_project_iteration_checks_without_polluting_memory(tmp_path: Path) -> None:
     config = AppConfig(
@@ -99,7 +96,7 @@ def test_runtime_runs_project_iteration_checks_without_polluting_memory(tmp_path
     assert result.ok is True
     assert all(item.ok for item in result.results)
     assert "iteration-ok" in result.results[0].output
-    assert EventType.AGENT_TASK_FINISHED in seen
+    assert EventType.AGENT_TASK_FINISHED not in seen
     assert memory.build_context("Run") == ""
     assert memory.list_memory_items() == []
 
@@ -135,7 +132,7 @@ def test_runtime_runs_project_iteration_checks_without_polluting_memory(tmp_path
     assert artifacts["iteration_status"]["ok"] is True
     assert artifacts["iteration_status"]["skipped_checks"] == []
 
-def test_project_iteration_checks_use_selected_execution_cli(tmp_path: Path) -> None:
+def test_project_iteration_checks_use_internal_verifier_not_selected_cli(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path / "data"),
         desktop=DesktopSection(),
@@ -174,13 +171,13 @@ def test_project_iteration_checks_use_selected_execution_cli(tmp_path: Path) -> 
     )
 
     assert runtime.config.agent.cli_id == "lumina_agent"
-    assert runtime.available_agent_tools() == ["lumina_agent"]
+    assert runtime._agent_runtime.available_tools() == ["lumina_agent"]
     assert result.ok is True
-    assert result.results[0].tool == "lumina_agent"
+    assert result.results[0].tool == "run_command"
     assert "local-check" in result.results[0].output
     assert "999" not in result.results[0].output
 
-def test_project_iteration_report_keeps_running_checks_after_failure(tmp_path: Path) -> None:
+def test_project_iteration_report_stops_after_failure(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path / "data"),
         desktop=DesktopSection(),
@@ -224,21 +221,21 @@ def test_project_iteration_report_keeps_running_checks_after_failure(tmp_path: P
     assert [check["name"] for check in report["checks"]] == ["first_failure", "should_be_skipped"]
     assert report["checks"][0]["ok"] is False
     assert report["checks"][0]["skipped"] is False
-    assert report["checks"][1]["ok"] is True
-    assert report["checks"][1]["skipped"] is False
-    assert "not-run" in report["checks"][1]["output"]
+    assert report["checks"][1]["ok"] is False
+    assert report["checks"][1]["skipped"] is True
+    assert "not-run" not in report["checks"][1]["output"]
     assert report["diagnosis"]["failed_checks"] == ["first_failure"]
-    assert report["diagnosis"]["skipped_checks"] == []
+    assert report["diagnosis"]["skipped_checks"] == ["should_be_skipped"]
     assert "### should_be_skipped" in markdown
-    assert "not-run" in markdown
+    assert "Skipped because an earlier iteration check failed." in markdown
 
     artifacts = write_project_iteration_artifacts(result, output_dir=tmp_path / "artifacts", base_dir=tmp_path)
     status = artifacts["iteration_status"]
 
     assert status["ok"] is True
     assert status["failed_checks"] == ["first_failure"]
-    assert status["skipped_checks"] == []
-    assert status["check_statuses"][1]["skipped"] is False
+    assert status["skipped_checks"] == ["should_be_skipped"]
+    assert status["check_statuses"][1]["skipped"] is True
 
 def test_project_iteration_action_result_status_labels_skipped() -> None:
     skipped = ActionResult(
@@ -691,7 +688,7 @@ def test_iteration_status_marks_clean_next_scope_ready(tmp_path: Path) -> None:
     assert status["next_scope_candidates"][0]["primary_paths"] == [
         "lumina_lite/companion/runtime.py",
         "lumina_lite/companion/turn_service.py",
-        "lumina_lite/companion/agent_task_service.py",
+        "lumina_lite/companion/agent_results.py",
         "tests/test_lumina_lite_runtime.py",
     ]
     assert written_status["can_start_next_scope"] is True

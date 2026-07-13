@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-
 MEMORY_EVIDENCE_ROLES = frozenset({"user", "assistant"})
 
 

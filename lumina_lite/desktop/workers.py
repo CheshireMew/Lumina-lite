@@ -11,9 +11,8 @@ from PySide6.QtCore import QObject, QRunnable, QThread, Signal, Slot
 from lumina_lite.companion.runtime import CompanionRuntime
 from lumina_lite.config.connection_test import ConnectionTestResult, test_openai_chat_connection
 from lumina_lite.desktop import attachments
-from lumina_lite.providers.stt.audio_capture import MicrophoneCapture
 from lumina_lite.observability import new_trace_id, observability_scope
-
+from lumina_lite.providers.stt.audio_capture import MicrophoneCapture
 
 logger = logging.getLogger("lumina_lite.desktop.workers")
 

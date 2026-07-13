@@ -19,7 +19,7 @@ from lumina_lite.companion.action_executor import (
     AgentAction,
     _terminate_process_tree,
 )
-from lumina_lite.companion.agent_task_service import (
+from lumina_lite.companion.agent_results import (
     AgentTaskResult,
     interrupted_task_result,
     snapshot_workspace_files,
@@ -27,8 +27,8 @@ from lumina_lite.companion.agent_task_service import (
 )
 from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.workspace_policy import evaluate_tool_request
-from lumina_lite.config.models import CliProviderConfig
 from lumina_lite.config.cli_catalog import get_cli_definition, resolve_cli_executable
+from lumina_lite.config.models import CliProviderConfig
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.observability import (
     current_observability_context,
@@ -309,21 +309,6 @@ class AgentRuntimeService:
         token = self.prepare_execution() if execution_token is None else execution_token
         return self._backend.run(request, execution_token=token)
 
-    def run_actions(
-        self,
-        *,
-        goal: str,
-        actions: list[AgentAction],
-        execution_token: int | None = None,
-    ) -> AgentTaskResult:
-        return self.run(
-            AgentExecutionRequest(
-                goal=goal.strip(),
-                actions=actions,
-            ),
-            execution_token=execution_token,
-        )
-
     def answer_permission(self, question_id: str, answer: str) -> bool:
         return self._backend.answer_permission(question_id, answer)
 
@@ -351,6 +336,7 @@ def build_agent_backend(
             events=events,
             memory=memory,
             workspace_root=workspace_root,
+            allow_shell=allow_shell,
             timeout_seconds=command_timeout_seconds,
             cli_config=cli_config,
             permission_mode=permission_mode,
@@ -360,6 +346,7 @@ def build_agent_backend(
             events=events,
             memory=memory,
             workspace_root=workspace_root,
+            allow_shell=allow_shell,
             timeout_seconds=command_timeout_seconds,
             cli_config=cli_config,
             permission_mode=permission_mode,
@@ -369,6 +356,7 @@ def build_agent_backend(
             events=events,
             memory=memory,
             workspace_root=workspace_root,
+            allow_shell=allow_shell,
             timeout_seconds=command_timeout_seconds,
             cli_config=cli_config,
             permission_mode=permission_mode,
@@ -377,6 +365,7 @@ def build_agent_backend(
         events=events,
         memory=memory,
         workspace_root=workspace_root,
+        allow_shell=allow_shell,
         timeout_seconds=command_timeout_seconds,
         cli_config=cli_config,
         permission_mode=permission_mode,
@@ -404,6 +393,7 @@ class ExternalCliBackendBase:
         events: EventBus,
         memory: MemoryService,
         workspace_root: str | Path,
+        allow_shell: bool = True,
         timeout_seconds: float,
         cli_config: CliProviderConfig | None = None,
         permission_mode: str = "plan",
@@ -412,6 +402,7 @@ class ExternalCliBackendBase:
         self._events = events
         self._memory = memory
         self._workspace_root = Path(workspace_root).resolve()
+        self._allow_shell = allow_shell
         self._timeout_seconds = timeout_seconds
         self._cli_config = cli_config or CliProviderConfig()
         self._permission_mode = _normalize_permission_mode(permission_mode)
@@ -972,6 +963,17 @@ class ExternalCliBackendBase:
                 self._permission_answers.pop(question.question_id, None)
 
     def _automatic_permission_answer(self, question: CliPermissionQuestion) -> str | None:
+        normalized_tool = question.tool.strip().lower().replace("_", "").replace("-", "")
+        if not self._allow_shell and normalized_tool in {
+            "bash",
+            "powershell",
+            "runcommand",
+            "commandexecution",
+            "shell",
+            "terminal",
+        }:
+            question.tool_input["lumina_denial_reason"] = "Agent shell execution is disabled."
+            return "no"
         if question.tool:
             decision = evaluate_tool_request(question.tool, question.tool_input, self._workspace_root)
             if not decision.allowed:
@@ -1001,7 +1003,7 @@ class ExternalCliBackendBase:
                 state.append_error(line)
                 self._events.publish(
                     EventType.AGENT_CLI_ERROR_DELTA,
-                    {"engine": self._engine, "delta": _limit_cli_output(line, limit=4000)},
+                    self._event_payload(delta=_limit_cli_output(line, limit=4000)),
                 )
                 continue
             self._handle_stdout_line(line, state)
@@ -1016,19 +1018,19 @@ class ExternalCliBackendBase:
             state.append_output(trimmed)
             self._events.publish(
                 EventType.AGENT_CLI_OUTPUT_DELTA,
-                {"engine": self._engine, "delta": _limit_cli_output(trimmed, limit=4000)},
+                self._event_payload(delta=_limit_cli_output(trimmed, limit=4000)),
             )
             return
         if not isinstance(message, dict):
             state.append_output(trimmed)
             self._events.publish(
                 EventType.AGENT_CLI_OUTPUT_DELTA,
-                {"engine": self._engine, "delta": _limit_cli_output(trimmed, limit=4000)},
+                self._event_payload(delta=_limit_cli_output(trimmed, limit=4000)),
             )
             return
         state.saw_json = True
         _collect_cli_metadata(message, state)
-        self._events.publish(EventType.AGENT_CLI_JSON, {"engine": self._engine, "message": message})
+        self._events.publish(EventType.AGENT_CLI_JSON, self._event_payload(message=message))
         self._handle_json_message(message, state)
 
     def _handle_json_message(self, message: dict[str, Any], state: CliRunState) -> None:
@@ -1041,7 +1043,14 @@ class ExternalCliBackendBase:
             return
         for text in _generic_json_text(message):
             state.append_output(text)
-            self._events.publish(EventType.AGENT_CLI_OUTPUT_DELTA, {"engine": self._engine, "delta": text})
+            self._events.publish(EventType.AGENT_CLI_OUTPUT_DELTA, self._event_payload(delta=text))
+
+    def _event_payload(self, **payload: Any) -> dict[str, Any]:
+        return {
+            "task_id": current_observability_context().task_id,
+            "engine": self._engine,
+            **payload,
+        }
 
     def _command(self) -> list[str]:
         return []
@@ -1107,6 +1116,7 @@ class LuminaAgentBackend(ExternalCliBackendBase):
         events: EventBus,
         memory: MemoryService,
         workspace_root: str | Path,
+        allow_shell: bool = True,
         timeout_seconds: float,
         cli_config: CliProviderConfig | None = None,
         permission_mode: str = "plan",
@@ -1116,6 +1126,7 @@ class LuminaAgentBackend(ExternalCliBackendBase):
             events=events,
             memory=memory,
             workspace_root=workspace_root,
+            allow_shell=allow_shell,
             timeout_seconds=timeout_seconds,
             cli_config=cli_config,
             permission_mode=permission_mode,
@@ -1155,6 +1166,7 @@ class LuminaAgentBackend(ExternalCliBackendBase):
                     for action in (request.actions or [])
                 ],
                 "workspace": str(self._workspace_root),
+                "allow_shell": self._allow_shell,
                 "permission_mode": self._permission_mode,
                 "timeout_seconds": self._timeout_seconds,
                 "provider": {
@@ -1194,6 +1206,7 @@ class ClaudeCodeBackend(ExternalCliBackendBase):
         events: EventBus,
         memory: MemoryService,
         workspace_root: str | Path,
+        allow_shell: bool = True,
         timeout_seconds: float,
         cli_config: CliProviderConfig | None = None,
         permission_mode: str = "plan",
@@ -1203,6 +1216,7 @@ class ClaudeCodeBackend(ExternalCliBackendBase):
             events=events,
             memory=memory,
             workspace_root=workspace_root,
+            allow_shell=allow_shell,
             timeout_seconds=timeout_seconds,
             cli_config=cli_config,
             permission_mode=permission_mode,
@@ -1214,6 +1228,7 @@ class ClaudeCodeBackend(ExternalCliBackendBase):
             command,
             self._cli_config,
             permission_mode=self._permission_mode,
+            allow_shell=self._allow_shell,
             session_id=self._cli_session_id,
         )
 
@@ -1303,7 +1318,10 @@ class ClaudeCodeBackend(ExternalCliBackendBase):
         if message_type == "assistant":
             for text in _assistant_text_blocks(message):
                 state.append_output(text)
-                self._events.publish(EventType.AGENT_CLI_OUTPUT_DELTA, {"engine": self._engine, "delta": text})
+                self._events.publish(
+                    EventType.AGENT_CLI_OUTPUT_DELTA,
+                    self._event_payload(delta=text),
+                )
             return
         if message_type == "system":
             return
@@ -1329,6 +1347,7 @@ class CodexCliBackend(ExternalCliBackendBase):
         events: EventBus,
         memory: MemoryService,
         workspace_root: str | Path,
+        allow_shell: bool = True,
         timeout_seconds: float,
         cli_config: CliProviderConfig | None = None,
         permission_mode: str = "plan",
@@ -1338,6 +1357,7 @@ class CodexCliBackend(ExternalCliBackendBase):
             events=events,
             memory=memory,
             workspace_root=workspace_root,
+            allow_shell=allow_shell,
             timeout_seconds=timeout_seconds,
             cli_config=cli_config,
             permission_mode=permission_mode,
@@ -1380,7 +1400,7 @@ class CodexCliBackend(ExternalCliBackendBase):
                 state.append_output(delta)
                 self._events.publish(
                     EventType.AGENT_CLI_OUTPUT_DELTA,
-                    {"engine": self._engine, "delta": delta},
+                    self._event_payload(delta=delta),
                 )
             return
         if method == "turn/completed":
@@ -1649,6 +1669,7 @@ class GrokBuildBackend(ExternalCliBackendBase):
         events: EventBus,
         memory: MemoryService,
         workspace_root: str | Path,
+        allow_shell: bool = True,
         timeout_seconds: float,
         cli_config: CliProviderConfig | None = None,
         permission_mode: str = "plan",
@@ -1658,6 +1679,7 @@ class GrokBuildBackend(ExternalCliBackendBase):
             events=events,
             memory=memory,
             workspace_root=workspace_root,
+            allow_shell=allow_shell,
             timeout_seconds=timeout_seconds,
             cli_config=cli_config,
             permission_mode=permission_mode,
@@ -1700,7 +1722,7 @@ class GrokBuildBackend(ExternalCliBackendBase):
                 state.append_output(delta)
                 self._events.publish(
                     EventType.AGENT_CLI_OUTPUT_DELTA,
-                    {"engine": self._engine, "delta": delta},
+                    self._event_payload(delta=delta),
                 )
         elif update_type == "usage_update":
             state.usage_records.append(dict(update))
@@ -2011,6 +2033,7 @@ def _augment_claude_command(
     config: CliProviderConfig,
     *,
     permission_mode: str,
+    allow_shell: bool = True,
     session_id: str,
 ) -> list[str]:
     policy = CLAUDE_CLI_ARGV_POLICY
@@ -2026,7 +2049,7 @@ def _augment_claude_command(
     claude_permission = _claude_permission_mode(permission_mode)
     if claude_permission:
         _append_owned_option(augmented, policy, "--permission-mode", claude_permission)
-    tools = _claude_tools(permission_mode)
+    tools = _claude_tools(permission_mode, allow_shell=allow_shell)
     if tools:
         _append_owned_option(augmented, policy, "--tools", ",".join(tools))
     allowed_tools = _claude_allowed_tools(permission_mode)
@@ -2121,10 +2144,12 @@ def _claude_permission_mode(permission_mode: str) -> str:
     return "plan"
 
 
-def _claude_tools(permission_mode: str) -> list[str]:
+def _claude_tools(permission_mode: str, *, allow_shell: bool = True) -> list[str]:
     tools = ["Read", "Grep", "Glob", "LS"]
     if permission_mode in {"accept_edits", "auto"}:
-        tools.extend(("Edit", "Write", "Bash"))
+        tools.extend(("Edit", "Write"))
+        if allow_shell:
+            tools.append("Bash")
     return tools
 
 

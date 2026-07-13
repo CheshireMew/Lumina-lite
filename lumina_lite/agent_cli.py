@@ -42,11 +42,12 @@ def _run_task(request: dict[str, Any]) -> str:
     prompt = str(request.get("prompt") or "").strip()
     workspace = Path(str(request.get("workspace") or ".")).resolve()
     permission_mode = str(request.get("permission_mode") or "plan")
+    allow_shell = bool(request.get("allow_shell", False))
     timeout = float(request.get("timeout_seconds") or 120.0)
     workspace.mkdir(parents=True, exist_ok=True)
     executor = ActionExecutor(
         workspace_root=workspace,
-        allow_shell=True,
+        allow_shell=allow_shell,
         default_timeout_seconds=timeout,
     )
     direct_actions = request.get("actions")
@@ -56,6 +57,8 @@ def _run_task(request: dict[str, Any]) -> str:
             if not isinstance(item, dict) or not isinstance(item.get("arguments"), dict):
                 raise ValueError("invalid structured action")
             action = AgentAction(str(item.get("tool") or ""), item["arguments"])
+            if action.tool == "run_command" and not allow_shell:
+                raise ValueError("run_command is disabled for conversational Agent tasks")
             if action.tool in MUTATING_TOOLS:
                 if permission_mode == "plan":
                     results.append(f"{action.tool}: 只读计划模式拒绝修改")
@@ -93,7 +96,7 @@ def _run_task(request: dict[str, Any]) -> str:
     ]
     always_allowed: set[str] = set()
     for _ in range(MAX_STEPS):
-        message = _chat_completion(base_url, api_key, model, messages)
+        message = _chat_completion(base_url, api_key, model, messages, allow_shell=allow_shell)
         messages.append(message)
         tool_calls = message.get("tool_calls")
         if not isinstance(tool_calls, list) or not tool_calls:
@@ -137,13 +140,15 @@ def _chat_completion(
     api_key: str,
     model: str,
     messages: list[dict[str, Any]],
+    *,
+    allow_shell: bool,
 ) -> dict[str, Any]:
     endpoint = _chat_endpoint(base_url)
     body = json.dumps(
         {
             "model": model,
             "messages": messages,
-            "tools": _tool_schemas(),
+            "tools": _tool_schemas(allow_shell=allow_shell),
             "tool_choice": "auto",
             "temperature": 0.1,
         },
@@ -225,7 +230,7 @@ def _ask_permission(action: AgentAction) -> str:
     return str(payload).strip().lower()
 
 
-def _tool_schemas() -> list[dict[str, Any]]:
+def _tool_schemas(*, allow_shell: bool = False) -> list[dict[str, Any]]:
     def tool(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
         return {
             "type": "function",
@@ -242,7 +247,7 @@ def _tool_schemas() -> list[dict[str, Any]]:
         }
 
     path = {"type": "string", "description": "Path relative to the authorized workspace"}
-    return [
+    tools = [
         tool("list_dir", "List a directory", {"path": path}, ["path"]),
         tool("read_text", "Read a UTF-8 text file", {"path": path}, ["path"]),
         tool(
@@ -258,16 +263,24 @@ def _tool_schemas() -> list[dict[str, Any]]:
             {"source": path, "target": path},
             ["source", "target"],
         ),
-        tool(
-            "run_command",
-            "Run a command without a shell inside the workspace",
-            {
-                "command": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                "cwd": path,
-            },
-            ["command"],
-        ),
     ]
+    if allow_shell:
+        tools.append(
+            tool(
+                "run_command",
+                "Run a command without a shell inside the workspace",
+                {
+                    "command": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                    },
+                    "cwd": path,
+                },
+                ["command"],
+            )
+        )
+    return tools
 
 
 def _emit(payload: dict[str, Any]) -> None:

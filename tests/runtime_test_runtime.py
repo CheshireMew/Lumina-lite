@@ -5,6 +5,301 @@ import pytest
 from tests.runtime_test_support import *  # noqa: F403
 
 
+def test_role_state_reducer_moves_gradually_and_persists_markdown(tmp_path: Path) -> None:
+    from lumina_lite.companion.role.models import CharacterState, RelationshipState
+    from lumina_lite.companion.role.state_store import RoleStateStore
+
+    store = RoleStateStore(tmp_path / "memory")
+    after = store.observe(
+        character=CharacterState(assertiveness=1.0, warmth=-1.0),
+        relationship=RelationshipState(familiarity=1.0, friction=1.0),
+        turn_id="turn_role_state",
+        reply_kind="chat",
+    )
+
+    assert after.character.assertiveness == 0.05
+    assert after.character.warmth == -0.05
+    assert after.relationship.familiarity == 0.02
+    assert after.relationship.friction == 0.02
+    assert store.read() == after
+    assert store.path.suffix == ".md"
+    assert "lumina-role-state" in store.path.read_text(encoding="utf-8")
+
+
+def test_role_state_can_record_shared_outcome_without_training_character(
+    tmp_path: Path,
+) -> None:
+    from lumina_lite.companion.role.models import CharacterState, RelationshipState
+    from lumina_lite.companion.role.state_store import RoleStateStore
+
+    store = RoleStateStore(tmp_path / "memory")
+    after = store.observe(
+        character=CharacterState(assertiveness=1.0, candor=1.0),
+        relationship=RelationshipState(trust=1.0),
+        turn_id="turn_task_result",
+        reply_kind="task_result",
+        learn_character=False,
+        learn_relationship=True,
+    )
+
+    assert after.character == CharacterState()
+    assert after.relationship.trust == 0.02
+
+
+def test_role_evidence_never_promotes_assistant_history_to_fact(tmp_path: Path) -> None:
+    from lumina_lite.companion.role.evidence import RoleEvidenceCompiler
+
+    memory = MemoryService(
+        store=MarkdownMemoryStore(tmp_path / "memory"),
+        event_bus=EventBus(),
+        recent_turn_limit=20,
+    )
+    memory.create_memory_item(
+        category="profile",
+        content="用户正在开发 Lumina Lite。",
+        source="control_window",
+    )
+    memory.record_turn(
+        context=CompanionContext(
+            user_id="tester",
+            user_name="Tester",
+            character_id="default",
+            session_id="test",
+            turn_id="turn_false_assistant_fact",
+        ),
+        user_message="你记得什么？",
+        assistant_message="你下午吃了提拉米苏。",
+    )
+
+    compiler = RoleEvidenceCompiler(memory)
+    evidence = compiler.evidence_for("你记得什么？")
+    conversation = compiler.conversation()
+
+    assert [item.content for item in evidence] == ["用户正在开发 Lumina Lite。"]
+    assert any(message.content == "你下午吃了提拉米苏。" for message in conversation)
+    assert all("提拉米苏" not in item.content for item in evidence)
+
+
+def test_turn_envelope_gate_rejects_non_speech_and_unknown_sources() -> None:
+    from lumina_lite.companion.role.gate import (
+        TurnEnvelopeError,
+        parse_turn_envelope,
+    )
+    from lumina_lite.companion.role.models import DialogueAct
+
+    base = {
+        "route": "conversation",
+        "dialogue_act": "respond",
+        "scene": "正在讨论一个值得思考的问题",
+        "user_intent": "听取夜希的看法",
+        "response_strategy": "直接给出当前判断",
+        "speech": "我觉得这件事值得再想一下。",
+        "affect": "thinking",
+        "stance": {"assertiveness": 0.4},
+        "relationship_observation": {},
+        "grounding": {
+            "claims": [{"text": "已有相关记录", "source_refs": ["mem_known"]}],
+            "uncertain_points": [],
+        },
+        "task": None,
+        "task_control": None,
+    }
+    envelope = parse_turn_envelope(
+        json.dumps(base, ensure_ascii=False),
+        evidence_ids=frozenset({"mem_known"}),
+        runtime_ids=frozenset(),
+        conversation_ids=frozenset(),
+        agent_enabled=False,
+        display_name="夜希",
+    )
+    assert envelope.speech == "我觉得这件事值得再想一下。"
+
+    with pytest.raises(TurnEnvelopeError, match="speech_contains_non_speech_content"):
+        parse_turn_envelope(
+            json.dumps({**base, "speech": "（歪头看你）我觉得可以。"}, ensure_ascii=False),
+            evidence_ids=frozenset({"mem_known"}),
+            runtime_ids=frozenset(),
+            conversation_ids=frozenset(),
+            agent_enabled=False,
+            display_name="夜希",
+        )
+    with pytest.raises(TurnEnvelopeError, match="speech_contains_non_speech_content"):
+        parse_turn_envelope(
+            json.dumps(
+                {**base, "speech": "夜希微微抬眼，语气平静地看着你。"},
+                ensure_ascii=False,
+            ),
+            evidence_ids=frozenset({"mem_known"}),
+            runtime_ids=frozenset(),
+            conversation_ids=frozenset(),
+            agent_enabled=False,
+            display_name="夜希",
+        )
+    with pytest.raises(TurnEnvelopeError, match="unknown_source_ref"):
+        parse_turn_envelope(
+            json.dumps(
+                {
+                    **base,
+                    "grounding": {
+                        "claims": [
+                            {"text": "虚构记录", "source_refs": ["mem_invented"]}
+                        ],
+                        "uncertain_points": [],
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            evidence_ids=frozenset({"mem_known"}),
+            runtime_ids=frozenset(),
+            conversation_ids=frozenset(),
+            agent_enabled=False,
+            display_name="夜希",
+        )
+
+    with pytest.raises(TurnEnvelopeError, match="recall_requires_source_or_uncertainty"):
+        parse_turn_envelope(
+            json.dumps(
+                {
+                    **base,
+                    "dialogue_act": "recall",
+                    "grounding": {"claims": [], "uncertain_points": []},
+                },
+                ensure_ascii=False,
+            ),
+            evidence_ids=frozenset({"mem_known"}),
+            runtime_ids=frozenset(),
+            conversation_ids=frozenset(),
+            agent_enabled=False,
+            display_name="夜希",
+        )
+    unknown_recall = parse_turn_envelope(
+        json.dumps(
+            {
+                **base,
+                "dialogue_act": "recall",
+                "speech": "这个我现在确实想不起来。",
+                "grounding": {
+                    "claims": [],
+                    "uncertain_points": ["昨晚吃过的甜点"],
+                },
+            },
+            ensure_ascii=False,
+        ),
+        evidence_ids=frozenset({"mem_known"}),
+        runtime_ids=frozenset(),
+        conversation_ids=frozenset(),
+        agent_enabled=False,
+        display_name="夜希",
+    )
+    assert unknown_recall.grounding.uncertain_points == ("昨晚吃过的甜点",)
+    with pytest.raises(TurnEnvelopeError, match="runtime_event_requires_runtime_source"):
+        parse_turn_envelope(
+            json.dumps(
+                {
+                    **base,
+                    "route": "runtime_event",
+                    "dialogue_act": "task_result",
+                    "grounding": {"claims": [], "uncertain_points": []},
+                },
+                ensure_ascii=False,
+            ),
+            evidence_ids=frozenset(),
+            runtime_ids=frozenset({"task_result"}),
+            conversation_ids=frozenset(),
+            agent_enabled=False,
+            display_name="夜希",
+            forced_act=DialogueAct.TASK_RESULT,
+        )
+
+
+def test_role_harness_uses_state_and_evidence_without_legacy_prompt_policy(tmp_path: Path) -> None:
+    from lumina_lite.companion.role.harness import RoleHarness
+
+    class RoleProvider(NoopLLMRequestLifecycle):
+        provider_id = "role_test"
+
+        def __init__(self) -> None:
+            self.packs = []
+
+        def generate_reply(self, context, pack) -> str:
+            del context
+            self.packs.append(pack)
+            return json.dumps(
+                {
+                    "route": "conversation",
+                    "dialogue_act": "recall",
+                    "scene": "用户正在询问已有记忆",
+                    "user_intent": "确认夜希实际记得什么",
+                    "response_strategy": "只依据已有记忆作答",
+                    "speech": "我记得你正在做 Lumina Lite。",
+                    "affect": "neutral",
+                    "stance": {"assertiveness": 0.3, "candor": 0.2},
+                    "relationship_observation": {"familiarity": 0.4},
+                    "grounding": {
+                        "claims": [
+                            {
+                                "text": "用户正在做 Lumina Lite",
+                                "source_refs": [self.memory_id],
+                            }
+                        ],
+                        "uncertain_points": [],
+                    },
+                    "task": None,
+                    "task_control": None,
+                },
+                ensure_ascii=False,
+            )
+
+        def stream_reply(self, context, pack):
+            yield self.generate_reply(context, pack)
+
+    config = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        companion=CompanionSection(user_name="Tester"),
+        memory=MemorySection(path=tmp_path / "memory"),
+        providers=ProvidersSection(stt="none", tts="none"),
+        agent=AgentSection(workspace_root=tmp_path),
+    )
+    events = EventBus()
+    memory = MemoryService(
+        store=MarkdownMemoryStore(config.memory.path),
+        event_bus=events,
+        recent_turn_limit=20,
+    )
+    memory_id = memory.create_memory_item(
+        category="profile",
+        content="用户正在开发 Lumina Lite。",
+        source="control_window",
+    )
+    providers = ProviderRegistry(config)
+    provider = RoleProvider()
+    provider.memory_id = memory_id
+    providers.llm = provider
+    harness = RoleHarness(memory=memory, providers=providers, display_name="夜希")
+
+    envelope = harness.respond(
+        CompanionContext(
+            user_id="tester",
+            user_name="Tester",
+            character_id="yexi",
+            session_id="test",
+            turn_id="turn_role_render",
+        ),
+        user_message="你记得什么？",
+        fallback="我现在没有能确认的记录。",
+    )
+
+    assert envelope.speech == "我记得你正在做 Lumina Lite。"
+    assert len(provider.packs) == 1
+    pack = provider.packs[0]
+    assert pack.request_purpose == "conversation_turn"
+    assert "先接住" not in pack.system_prompt
+    assert "不要" not in pack.system_prompt
+    assert "豆包" not in pack.system_prompt
+    assert memory_id in pack.companion_state
+    assert harness.state_store.read().revision == 1
+
+
 def _build_lifecycle_runtime(tmp_path: Path):
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
@@ -298,6 +593,10 @@ def test_turn_token_cancelled_before_worker_submit_never_calls_llm(tmp_path: Pat
         def start(self) -> None:
             return None
 
+        def generate_reply(self, context, pack):
+            self.calls += 1
+            return role_envelope_for(pack, "done")
+
         def stream_reply(self, context, pack):
             self.calls += 1
             yield "done"
@@ -332,54 +631,7 @@ def test_turn_token_cancelled_before_worker_submit_never_calls_llm(tmp_path: Pat
         runtime.shutdown()
 
 
-def test_turn_service_checks_cancellation_before_creating_provider_stream(
-    tmp_path: Path,
-) -> None:
-    from lumina_lite.companion.turn_service import TurnService
-
-    runtime, providers, _events = _build_lifecycle_runtime(tmp_path)
-
-    class CountingLLM:
-        provider_id = "counting"
-
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def start(self) -> None:
-            return None
-
-        def stream_reply(self, context, pack):
-            self.calls += 1
-            yield "must not run"
-
-        def stop(self) -> None:
-            return None
-
-    llm = CountingLLM()
-    providers.llm = llm
-    turns = TurnService(memory=runtime._memory, providers=providers)
-
-    try:
-        chunks = list(
-            turns.stream_turn(
-                CompanionContext(
-                    user_id="user",
-                    user_name="Tester",
-                    character_id="default",
-                    session_id="session",
-                ),
-                "cancel before provider",
-                should_stop=lambda: True,
-            )
-        )
-
-        assert chunks == []
-        assert llm.calls == 0
-    finally:
-        runtime.shutdown()
-
-
-def test_runtime_character_switch_keeps_director_and_rebuilds_identity_prompt(
+def test_runtime_character_switch_keeps_director_and_rebuilds_role_identity(
     tmp_path: Path,
 ) -> None:
     runtime, providers, _events = _build_lifecycle_runtime(tmp_path)
@@ -393,14 +645,18 @@ def test_runtime_character_switch_keeps_director_and_rebuilds_identity_prompt(
         provider_id = "prompt_capture"
 
         def __init__(self) -> None:
-            self.system_prompts: list[str] = []
+            self.identity_names: list[str] = []
 
         def start(self) -> None:
             return None
 
+        def generate_reply(self, context, pack):
+            role_context = json.loads(pack.companion_state)
+            self.identity_names.append(role_context["identity"]["name"])
+            return role_envelope_for(pack, "ok")
+
         def stream_reply(self, context, pack):
-            self.system_prompts.append(pack.system_prompt)
-            yield "ok"
+            yield self.generate_reply(context, pack)
 
         def stop(self) -> None:
             return None
@@ -427,10 +683,7 @@ def test_runtime_character_switch_keeps_director_and_rebuilds_identity_prompt(
 
         assert runtime._avatar is director
         assert director.display_name == "小夜"
-        assert "你的名字是Lumina" in llm.system_prompts[0]
-        assert "你的名字是夜希" in llm.system_prompts[1]
-        assert "你的名字是小夜" in llm.system_prompts[2]
-        assert all("{$name}" not in prompt for prompt in llm.system_prompts)
+        assert llm.identity_names == ["Lumina", "夜希", "小夜"]
     finally:
         runtime.shutdown()
 
@@ -456,7 +709,7 @@ def test_user_runtime_exposes_only_selected_cli_boundary(tmp_path: Path) -> None
     )
 
     try:
-        assert runtime.available_agent_tools() == ["lumina_agent"]
+        assert runtime._agent_runtime.available_tools() == ["lumina_agent"]
     finally:
         runtime.shutdown()
 
@@ -571,29 +824,46 @@ def test_speech_chunks_keep_short_reply_and_split_long_reply() -> None:
     assert all(len(chunk) <= 180 for chunk in chunks)
 
 
-def test_spoken_text_removes_stage_directions_but_keeps_display_text() -> None:
-    from lumina_lite.companion.speech_pipeline import clean_spoken_text, strip_emotion_tags
-
-    response = (
-        "[thinking]（轻轻点头，语气关切）嗯，台风天要当心呢。"
-        "手机和充电宝提前充满电，还有……（稍作停顿）别站在窗边看热闹哦。"
-    )
-
-    assert strip_emotion_tags(response) == (
-        "（轻轻点头，语气关切）嗯，台风天要当心呢。"
-        "手机和充电宝提前充满电，还有……（稍作停顿）别站在窗边看热闹哦。"
-    )
-    assert clean_spoken_text(response) == (
-        "嗯，台风天要当心呢。手机和充电宝提前充满电，还有…… 别站在窗边看热闹哦。"
-    )
-
-
-def test_spoken_text_removes_all_supported_bracket_asides_including_nested_text() -> None:
+def test_role_gate_rejects_stage_directions_before_display_or_tts() -> None:
+    from lumina_lite.companion.role.gate import TurnEnvelopeError, parse_turn_envelope
     from lumina_lite.companion.speech_pipeline import clean_spoken_text
 
-    assert clean_spoken_text(
-        "开始[动作提示]继续 (softly) 再说【旁白（低声）】结束<|HAPPY|>。"
-    ) == "开始 继续 再说 结束。"
+    payload = json.dumps(
+        {
+            "route": "conversation",
+            "dialogue_act": "respond",
+            "scene": "正在谈论天气",
+            "user_intent": "获得提醒",
+            "response_strategy": "直接提醒安全事项",
+            "speech": "（轻轻点头）台风天要当心。",
+            "grounding": {"claims": [], "uncertain_points": []},
+        },
+        ensure_ascii=False,
+    )
+    with pytest.raises(TurnEnvelopeError):
+        parse_turn_envelope(
+            payload,
+            evidence_ids=frozenset(),
+            runtime_ids=frozenset(),
+            conversation_ids=frozenset(),
+            agent_enabled=False,
+            display_name="夜希",
+        )
+    assert clean_spoken_text("台风天要当心。") == "台风天要当心。"
+
+
+def test_turn_kernel_uses_positive_direct_speech_contract() -> None:
+    from lumina_lite.companion.role.contracts import CONVERSATION_TURN_KERNEL
+
+    assert "直接说出口" in CONVERSATION_TURN_KERNEL
+    assert "不要" not in CONVERSATION_TURN_KERNEL
+
+
+def test_spoken_text_no_longer_silently_rewrites_role_output() -> None:
+    from lumina_lite.companion.speech_pipeline import clean_spoken_text
+
+    source = "建议使用 Python（3.10 或更高版本）。"
+    assert clean_spoken_text(source) == source
 
 
 def test_spoken_text_removes_emoji_and_joiners_without_changing_display_text() -> None:
@@ -611,19 +881,19 @@ def test_motion_hint_uses_last_tag_and_maps_neutral_to_idle() -> None:
     assert motion_hint_from_text("<|HAPPY|>说完了（neutral）") == "idle"
 
 
-def test_runtime_appends_fixed_avatar_response_protocol_to_chat_prompt(tmp_path: Path) -> None:
+def test_runtime_uses_role_harness_instead_of_legacy_visible_reply_prompt(tmp_path: Path) -> None:
     runtime, _providers, _events = _build_lifecycle_runtime(tmp_path)
     try:
-        prompt = runtime._effective_chat_system_prompt()
+        from lumina_lite.companion.role.contracts import CONVERSATION_TURN_KERNEL
 
-        assert "每次普通聊天回复开头只输出一个动作标签" in prompt
-        assert "[happy]" in prompt
-        assert "除上述动作标签外，不要用圆括号、方括号或星号输出" in prompt
-        assert "形象动作协议" not in runtime._effective_system_prompt()
+        assert runtime._role_harness is not None
+        assert "不要" not in CONVERSATION_TURN_KERNEL
+        assert "用户可见回复协议" not in CONVERSATION_TURN_KERNEL
+        assert not hasattr(runtime, "_effective_chat_system_prompt")
     finally:
         runtime.shutdown()
 
-def test_runtime_streams_deltas_and_can_interrupt(tmp_path: Path) -> None:
+def test_runtime_publishes_validated_role_envelope_atomically(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         desktop=DesktopSection(),
@@ -654,17 +924,10 @@ def test_runtime_streams_deltas_and_can_interrupt(tmp_path: Path) -> None:
         avatar_director=AvatarDirector(events),
     )
 
-    thread = threading.Thread(target=lambda: runtime.submit_user_text("hello"))
-    thread.start()
-    deadline = time.time() + 1
-    while not deltas and time.time() < deadline:
-        time.sleep(0.005)
-    runtime.interrupt()
-    thread.join(timeout=2)
+    runtime.submit_user_text("hello")
 
-    assert deltas
-    assert "".join(deltas) != "first second third"
-    assert not list((tmp_path / "memory" / "history").glob("*.jsonl"))
+    assert deltas == ["first second third"]
+    assert list((tmp_path / "memory" / "history").glob("*.jsonl"))
 
 
 def test_runtime_rejects_service_graph_changes_while_turn_is_active(tmp_path: Path) -> None:
@@ -678,10 +941,15 @@ def test_runtime_rejects_service_graph_changes_while_turn_is_active(tmp_path: Pa
         def start(self) -> None:
             return None
 
+        def generate_reply(self, context, pack):
+            if pack.request_purpose == "conversation_turn":
+                self.started.set()
+                self.release.wait(2)
+                return role_envelope_for(pack, "done")
+            return role_envelope_for(pack, "done")
+
         def stream_reply(self, context, pack):
-            self.started.set()
-            self.release.wait(2)
-            yield "done"
+            yield self.generate_reply(context, pack)
 
         def stop(self) -> None:
             self.release.set()
@@ -732,7 +1000,7 @@ def test_runtime_rejects_service_graph_changes_while_turn_is_active(tmp_path: Pa
     assert any(change["field"] == "app.language" for change in config_audit["changes"])
     runtime.shutdown()
 
-def test_runtime_assesses_emotional_support_turn_and_injects_prompt_state(tmp_path: Path) -> None:
+def test_runtime_keeps_emotion_for_avatar_without_injecting_wording_strategy(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         desktop=DesktopSection(),
@@ -782,32 +1050,27 @@ def test_runtime_assesses_emotional_support_turn_and_injects_prompt_state(tmp_pa
         "has_planning": False,
         "wants_direct_answer": False,
     }
-    assert assessments[-1]["response_strategy"]["priority"] == "comfort_first"
-    assert assessments[-1]["response_strategy"]["opening"] == "先用短句接住用户状态"
+    assert "response_strategy" not in assessments[-1]
     assert emotions[-1] == "low"
-    assert context_pack_events[-1]["phase"] == "chat"
+    assert context_pack_events[-1]["phase"] == "conversation_turn"
     assert context_pack_events[-1]["intent"] == "emotional_support"
     assert context_pack_events[-1]["emotion"] == "low"
-    assert context_pack_events[-1]["response_strategy"]["priority"] == "comfort_first"
     assert context_pack_events[-1]["section_present"]["companion_state"] is True
-    assert context_pack_events[-1]["section_present"]["capability_boundary"] is True
+    assert context_pack_events[-1]["section_present"]["capability_boundary"] is False
     assert context_pack_events[-1]["section_lengths"]["companion_state"] > 0
     assert "relationship_context" in context_pack_events[-1]["section_lengths"]
     assert "continuity_context" in context_pack_events[-1]["section_lengths"]
     assert len(str(context_pack_events[-1]["previews"]["companion_state"])) <= 160
     assert providers.llm.last_companion_state is not None
-    assert "- 意图: emotional_support" in providers.llm.last_companion_state
-    assert "- 回复风格: gentle" in providers.llm.last_companion_state
-    assert "- 回复优先级: comfort_first" in providers.llm.last_companion_state
-    assert "- 开场方式: 先用短句接住用户状态" in providers.llm.last_companion_state
-    assert "不要把低落当成效率问题" in providers.llm.last_companion_state
-    assert "wants_local_task" not in providers.llm.last_companion_state
-    assert "has_planning" not in providers.llm.last_companion_state
-    assert "回应要求:" in providers.llm.last_companion_state
-    assert "先用短句接住用户状态" in providers.llm.last_companion_state
-    assert "不要立刻展开任务清单" in providers.llm.last_companion_state
-    assert providers.llm.last_capability_boundary is not None
-    assert "默认作为普通陪伴聊天回应" in providers.llm.last_capability_boundary
+    role_context = json.loads(providers.llm.last_companion_state)
+    assert (
+        role_context["sources"]["current_message"]["content"]
+        == "我今天有点焦虑，也有点难受。"
+    )
+    assert role_context["character_state"]["warmth"] == 0.0
+    assert "response_strategy" not in role_context
+    assert "先接住" not in providers.llm.last_companion_state
+    assert providers.llm.last_capability_boundary == ""
 
 def test_assessment_detects_common_tired_and_pressure_phrases() -> None:
     from lumina_lite.companion.assessment import assess_companion_turn
@@ -865,40 +1128,30 @@ def test_assessment_intent_boundary_matrix_is_stable() -> None:
         assert assessment.intimacy == intimacy
         assert assessment.response_style == response_style
         assert assessment.to_event_payload()["signals"] == signals.to_dict()
-        assert "has_planning" not in assessment.to_prompt_section()
 
-def test_assessment_prompt_guidance_changes_with_practical_planning() -> None:
+def test_assessment_planning_exposes_state_without_wording_guidance() -> None:
     from lumina_lite.companion.assessment import assess_companion_turn
 
     assessment = assess_companion_turn("下一步具体怎么做？")
-    prompt_section = assessment.to_prompt_section()
+    state_payload = assessment.to_event_payload()
 
     assert assessment.intent == "planning"
     assert assessment.response_style == "practical"
-    assert assessment.response_strategy is not None
-    assert assessment.response_strategy.priority == "shared_progress"
-    assert "回应要求:" in prompt_section
-    assert "- 回复优先级: shared_progress" in prompt_section
-    assert "- 展开节奏: 给清晰步骤、关键取舍和下一步" in prompt_section
-    assert "清晰步骤和取舍" in prompt_section
-    assert "不要把用户当成工单" in prompt_section
+    assert "response_strategy" not in state_payload
 
 def test_assessment_prioritizes_comfort_when_emotion_and_planning_overlap() -> None:
     from lumina_lite.companion.assessment import assess_companion_turn
     from lumina_lite.companion.speech_pipeline import tts_style_for_assessment
 
     assessment = assess_companion_turn("我现在很焦虑，但这个项目下一步具体怎么做？")
-    prompt_section = assessment.to_prompt_section()
+    state_payload = assessment.to_event_payload()
 
     assert assessment.intent == "emotional_support"
     assert assessment.emotion == "low"
     assert assessment.intimacy == "needs_comfort"
     assert assessment.response_style == "gentle"
-    assert assessment.response_strategy is not None
-    assert assessment.response_strategy.priority == "comfort_first"
     assert tts_style_for_assessment(assessment) == "soft"
-    assert "- 回复优先级: comfort_first" in prompt_section
-    assert "先用短句接住用户状态" in prompt_section
+    assert "response_strategy" not in state_payload
 
 def test_assessment_respects_direct_answer_request_without_losing_state() -> None:
     from lumina_lite.companion.assessment import assess_companion_turn
@@ -907,19 +1160,14 @@ def test_assessment_respects_direct_answer_request_without_losing_state() -> Non
     assessment = assess_companion_turn(
         "我现在很焦虑，别安慰我，直接告诉我下一步怎么做。",
     )
-    prompt_section = assessment.to_prompt_section()
+    state_payload = assessment.to_event_payload()
 
     assert assessment.intent == "emotional_support"
     assert assessment.emotion == "low"
     assert assessment.intimacy == "needs_space"
     assert assessment.response_style == "practical"
-    assert assessment.response_strategy is not None
-    assert assessment.response_strategy.priority == "direct_but_warm"
     assert tts_style_for_assessment(assessment) == "clear"
-    assert "- 回复优先级: direct_but_warm" in prompt_section
-    assert "不要过度安慰" in prompt_section
-    assert "尊重用户想直接推进" in prompt_section
-    assert "少安慰和少铺垫" in prompt_section
+    assert "response_strategy" not in state_payload
 
 def test_assessment_uses_recent_user_state_episode_as_prompt_cue() -> None:
     from lumina_lite.companion.assessment import assess_companion_turn
@@ -928,12 +1176,10 @@ def test_assessment_uses_recent_user_state_episode_as_prompt_cue() -> None:
         "下一步怎么做？",
         episodes_context="用户状态：我最近总是焦虑\n\n当时回应：我先听你说完。",
     )
-    prompt_section = assessment.to_prompt_section()
 
     assert assessment.intent == "planning"
     assert assessment.recent_user_state == "我最近总是焦虑"
-    assert "- 近期状态: 我最近总是焦虑" in prompt_section
-    assert "注意近期用户状态，先放轻节奏再推进" in prompt_section
+    assert assessment.to_event_payload()["recent_user_state"] == "我最近总是焦虑"
 
 def test_runtime_uses_existing_curated_preferences_on_later_turn(tmp_path: Path) -> None:
     config = AppConfig(
@@ -973,10 +1219,10 @@ def test_runtime_uses_existing_curated_preferences_on_later_turn(tmp_path: Path)
 
     runtime.submit_user_text("下一步怎么做？")
 
-    assert "我记得我们的相处方式：" in replies[-1]
-    assert "长期伙伴" in replies[-1]
-    assert "我会按你已经说明的偏好来回应。" in replies[-1]
-    assert "我会遵守你留下的长期指令。" not in replies[-1]
+    evidence = runtime._role_harness._evidence.evidence_for("下一步怎么做？")
+    evidence_text = "\n".join(item.content for item in evidence)
+    assert "长期伙伴" in evidence_text
+    assert "默认用中文直接说重点" in evidence_text
 
 def test_runtime_uses_existing_curated_interaction_contract_on_later_echo_turn(tmp_path: Path) -> None:
     config = AppConfig(
@@ -1023,9 +1269,8 @@ def test_runtime_uses_existing_curated_interaction_contract_on_later_echo_turn(t
     assert assessments[-1]["relationship_role"] == "companion"
     assert "避免工单口吻" in assessments[-1]["relationship_contract"]
     assert "先接住用户状态" in assessments[-1]["relationship_contract"]
-    assert "我会按我们的相处契约：" in replies[-1]
-    assert "避免工单口吻，先确认用户状态再推进" in replies[-1]
-    assert "先接住用户状态，再给建议或步骤" in replies[-1]
+    evidence = runtime._role_harness._evidence.evidence_for("下一步具体怎么做？")
+    assert any("避免工单口吻" in item.content for item in evidence)
 
 def test_runtime_uses_recent_turns_on_later_echo_turn(tmp_path: Path) -> None:
     config = AppConfig(
@@ -1060,7 +1305,9 @@ def test_runtime_uses_recent_turns_on_later_echo_turn(tmp_path: Path) -> None:
     runtime.submit_user_text("今天先聊一个没有长期记忆标记的话题。")
     runtime.submit_user_text("刚才我们说到哪了？")
 
-    assert "我也记得刚才我们聊过的内容。" in replies[-1]
+    conversation = runtime._role_harness._evidence.conversation()
+    assert any(message.content == "今天先聊一个没有长期记忆标记的话题。" for message in conversation)
+    assert any(message.content == "刚才我们说到哪了？" for message in conversation)
 
 def test_provider_definitions_keep_protocol_surfaces_separate() -> None:
     deepseek = get_provider_definition("deepseek")
@@ -1164,19 +1411,9 @@ def test_default_lite_checks_include_desktop_smoke() -> None:
         "desktop_smoke",
         "no_old_multimodal_runtime",
         "documentation_boundaries",
-        "package_build",
     ]
     docs_check = checks["documentation_boundaries"]
     assert docs_check.action.arguments["success_exit_codes"] == [1]
-    package_check = checks["package_build"]
-    assert package_check.action.arguments["command"] == [
-        "powershell",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        "scripts/build_lite.ps1",
-    ]
-    assert package_check.action.arguments["timeout_seconds"] == 300
 
 def test_runtime_reports_llm_error_without_raising(tmp_path: Path) -> None:
     config = AppConfig(
@@ -1263,7 +1500,7 @@ system_prompt = "你是我的自定义长期伙伴。"
     assert loaded.companion.system_prompt == "你是我的自定义长期伙伴。"
 
 
-def test_empty_companion_prompt_uses_default_identity_rules_at_runtime(tmp_path: Path) -> None:
+def test_empty_companion_prompt_leaves_role_identity_unseeded(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         companion=CompanionSection(system_prompt=""),
@@ -1284,32 +1521,69 @@ def test_empty_companion_prompt_uses_default_identity_rules_at_runtime(tmp_path:
         avatar_director=AvatarDirector(events),
     )
 
-    prompt = runtime._effective_chat_system_prompt()
-
-    assert f"你的名字是{runtime._avatar.display_name}" in prompt
-    assert "判断一个真实的你在当前情境下最自然会说什么" in prompt
-    assert "回复可以简短，也可以充分展开" in prompt
-    assert "不要提及自己是AI、模型或助手" in prompt
-    assert "语言和行为要符合人设" in prompt
-    assert "形象动作协议" in prompt
+    assert runtime._role_harness._display_name == "夜希"
+    assert runtime._role_harness._identity_notes == ""
 
 
-def test_custom_companion_prompt_controls_name_placeholder_without_forced_persona(tmp_path: Path) -> None:
+def test_custom_companion_notes_render_inside_role_identity_data(tmp_path: Path) -> None:
     runtime, _providers, _events = _build_lifecycle_runtime(tmp_path)
     try:
         runtime.apply_config_patch(
             {"companion": {"system_prompt": "我的名字是{$name}。"}},
             persist=False,
         )
-        assert runtime._effective_system_prompt() == f"我的名字是{runtime._avatar.display_name}。"
+        assert runtime._role_harness._identity_notes == "我的名字是夜希。"
 
         runtime.apply_config_patch(
             {"companion": {"system_prompt": "完全由用户定义的提示。"}},
             persist=False,
         )
-        assert runtime._effective_system_prompt() == "完全由用户定义的提示。"
+        assert runtime._role_harness._identity_notes == "完全由用户定义的提示。"
     finally:
         runtime.shutdown()
+
+
+def test_config_patch_rejects_unknown_character_without_committing(tmp_path: Path) -> None:
+    runtime, _providers, _events = _build_lifecycle_runtime(tmp_path)
+    previous = runtime.config
+    try:
+        with pytest.raises(ValueError, match="unknown character_id"):
+            runtime.apply_config_patch(
+                {"companion": {"character_id": "missing-character"}},
+                persist=False,
+            )
+
+        assert runtime.config == previous
+    finally:
+        runtime.shutdown()
+
+
+def test_config_patch_keeps_old_service_graph_when_candidate_build_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lumina_lite.companion.runtime as runtime_module
+
+    runtime, _providers, _events = _build_lifecycle_runtime(tmp_path)
+    previous = runtime.config
+    previous_providers = runtime._providers
+
+    def fail_provider_build(_config: AppConfig) -> ProviderRegistry:
+        raise RuntimeError("candidate provider failed")
+
+    monkeypatch.setattr(runtime_module, "ProviderRegistry", fail_provider_build)
+    try:
+        with pytest.raises(RuntimeError, match="candidate provider failed"):
+            runtime.apply_config_patch(
+                {"providers": {"tts": "edge"}},
+                persist=False,
+            )
+
+        assert runtime.config == previous
+        assert runtime._providers is previous_providers
+    finally:
+        runtime.shutdown()
+
 
 def test_sprite_player_lists_sequence_frames(tmp_path: Path) -> None:
     motion_dir = tmp_path / "idle"

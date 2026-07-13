@@ -7,9 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from lumina_lite.companion.action_executor import ActionResult, AgentAction
-from lumina_lite.companion.agent_runtime import AgentRuntimeService
-from lumina_lite.companion.agent_task_service import AgentTaskResult
+from lumina_lite.companion.action_executor import ActionExecutor, ActionResult, AgentAction
+from lumina_lite.companion.agent_results import AgentTaskResult
 from lumina_lite.companion.iteration_controller import (
     build_active_task,
     build_iteration_status,
@@ -62,19 +61,29 @@ class ProjectIterationResult:
 
 
 class ProjectIterationService:
-    def __init__(self, *, agent_runtime: AgentRuntimeService) -> None:
-        self._agent_runtime = agent_runtime
+    """Run product-owned verification commands without entering the user Agent lifecycle."""
+
+    def __init__(
+        self,
+        *,
+        workspace_root: str | Path,
+        command_timeout_seconds: float,
+    ) -> None:
+        self._executor = ActionExecutor(
+            workspace_root=workspace_root,
+            allow_shell=True,
+            default_timeout_seconds=command_timeout_seconds,
+        )
 
     def run_checks(self, checks: list[IterationCheck] | None = None) -> ProjectIterationResult:
         selected = checks or default_lite_checks()
         goal = "Run Lumina Lite automated iteration checks"
         results: list[ActionResult] = []
         for check in selected:
-            task = self._agent_runtime.run_actions(
-                goal=f"{goal}: {check.name}",
-                actions=[check.action],
-            )
-            results.extend(task.results)
+            result = self._executor.execute(check.action)
+            results.append(result)
+            if not result.ok:
+                break
         return ProjectIterationResult(
             goal=goal,
             checks=selected,
@@ -180,23 +189,6 @@ def default_lite_checks() -> list[IterationCheck]:
                     ],
                     "timeout_seconds": 30,
                     "success_exit_codes": [1],
-                },
-            ),
-        ),
-        IterationCheck(
-            name="package_build",
-            action=AgentAction(
-                "run_command",
-                {
-                    "command": [
-                        "powershell",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        "scripts/build_lite.ps1",
-                    ],
-                    "timeout_seconds": 300,
-                    "output_limit": 40_000,
                 },
             ),
         ),

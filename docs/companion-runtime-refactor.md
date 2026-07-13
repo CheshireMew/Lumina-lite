@@ -34,7 +34,8 @@ Lite 主线不做 Vision 和 embedding。视觉理解、多模态输入、向量
 - 旧 Live2D/Pixi 运行时和资源已删除。
 - 旧 Node 依赖已从 `package.json` 和 `package-lock.json` 移除。
 - 当前产品代码只保留 `lumina_lite/`、Lite 配置、Lite 脚本和 Lite 测试。
-- `CompanionRuntime` 已建立第一版 `CompanionTurnAssessment` 边界，会在每轮对话前判断意图、情绪、亲近度、记忆动作、角色动作和回复风格，并注入 prompt 上下文。
+- `RoleHarness` 已成为用户可见角色语言的唯一生成边界；身份、数值角色状态、事实证据、场景契约和门禁结构见 [role-harness.md](role-harness.md)。
+- `CompanionTurnAssessment` 只保留运行时信号，不再负责拼装角色回复策略。
 - Agent 任务、项目自动化检查、artifact 交接链已经进入 `CompanionRuntime` 边界。
 - 默认人物资源已经切到夜希图片帧 manifest。
 
@@ -63,13 +64,16 @@ Lite 主线不做 Vision 和 embedding。视觉理解、多模态输入、向量
 CompanionRuntime
   伴侣行为唯一入口。
 
-TurnService
-  对话回合唯一入口。
+RoleHarness
+  用户可见角色语言唯一生成入口。
 
-AgentTaskService
+TurnService
+  Provider 请求生命周期与历史持久化入口，不拼装角色 prompt。
+
+AgentTaskManager + AgentRuntimeService
   Agent 任务编排唯一入口。
 
-ToolRegistry
+CLI backend capability catalog
   本地工具、脚本和文件能力登记唯一入口。
 
 ActionExecutor
@@ -165,7 +169,7 @@ Lite 不是多模态平台，也不是只闲聊的桌宠。它需要具备 Agent
 - 产出可检查的文件、修改、报告或运行结果。
 - 将稳定偏好、长期事实和重要任务结果沉淀到 Markdown 记忆。
 
-Agent 能力必须进入同一个 `CompanionRuntime`。用户文本、语音转写、主动触发和 Agent 任务都不能绕开 `TurnService` / `AgentTaskService` 另建入口。
+Agent 能力必须进入同一个 `CompanionRuntime`。用户文本、语音转写、主动触发和 Agent 任务都不能绕开 `TurnService` / `AgentTaskManager` 另建入口。
 
 ### 2.5 聊天模式与 Agent 模式
 
@@ -191,8 +195,8 @@ Agent 模式必须由用户明确开启。开启后，入口仍然是同一个�
 用户输入
   -> CompanionRuntime.submit_user_text()
   -> 判断当前是否开启 Agent 模式
-     -> 未开启：直接进行一次普通聊天，不调用任务判断
-     -> 已开启：聊天模型结合人设、上下文和实时后台任务快照生成 TurnDecision
+     -> 未开启：同一次结构化回合只允许 conversation route
+     -> 已开启：一次聊天模型调用结合角色状态、上下文和实时后台任务快照生成 ConversationTurnEnvelope
         -> chat：直接展示同一次模型请求里的自然回复
         -> clarify：自然追问，不启动 CLI
         -> task：先展示并记录角色进度回复，当前聊天回合立即结束
@@ -329,8 +333,8 @@ lumina_lite/
   companion/
     runtime.py
     turn_service.py
-    agent_task_service.py
-    tool_registry.py
+    agent_results.py
+    agent_runtime.py
     action_executor.py
     project_iteration.py
     iteration_controller.py
@@ -401,7 +405,7 @@ main.py
        -> TrayController
   -> CompanionRuntime
        -> TurnService
-       -> AgentTaskService
+       -> AgentTaskManager -> AgentRuntimeService
        -> ProjectIterationService
        -> MemoryService
        -> ProviderRegistry
@@ -472,7 +476,7 @@ Agent 工具的修改边界是授权文件夹。`ActionExecutor` 必须把写入
 ```text
 CompanionRuntime.run_project_iteration_checks()
   -> ProjectIterationService.run_checks()
-  -> AgentTaskService.run_actions()
+  -> AgentTaskManager queue -> AgentRuntimeService.run()
   -> ActionExecutor 执行 compile/test/architecture scan
   -> RuntimeEvent agent_step_started / agent_step_finished
   -> MemoryService.record_task_result()
@@ -668,12 +672,12 @@ lumina_lite/companion/runtime.py
 - UI 渲染。
 - worker 内部实现。
 
-### 6.5 AgentTaskService
+### 6.5 AgentTaskManager 与 AgentRuntimeService
 
 文件：
 
 ```text
-lumina_lite/companion/agent_task_service.py
+lumina_lite/companion/agent_results.py
 ```
 
 职责：
@@ -692,12 +696,12 @@ lumina_lite/companion/agent_task_service.py
 - 直接读写长期记忆文件。
 - 持有 provider 实例。
 
-### 6.6 ToolRegistry
+### 6.6 CLI backend 能力目录
 
 文件：
 
 ```text
-lumina_lite/companion/tool_registry.py
+lumina_lite/companion/agent_runtime.py
 ```
 
 职责：
@@ -722,7 +726,7 @@ lumina_lite/companion/action_executor.py
 
 职责：
 
-- 执行 `AgentTaskService` 选定的动作。
+- 执行 `AgentTaskManager` 排队并交给唯一 `AgentRuntimeService` 的任务。
 - 统一处理命令、脚本、文件读写和超时。
 - 返回结构化执行结果。
 - 在执行前校验动作参数；检查定义错误必须明确失败，不能伪装成命令运行失败。
@@ -745,7 +749,7 @@ lumina_lite/companion/project_iteration.py
 职责：
 
 - 编排项目自动化迭代检查。
-- 复用 `AgentTaskService` 执行检查步骤。
+- 使用内部验证器执行项目检查，不进入用户 Agent 生命周期。
 - 固化 Lite 的默认验证门槛。
 - 将检查结果作为任务结果交回记忆系统。
 
@@ -1205,7 +1209,7 @@ stt_model_dir = "models/sense-voice"
 - 修改设置必须通过 ConfigService。
 - 配置写入位置固定。
 - 默认 `agent.mode` 是 `chat`，不会自动执行本地操作。
-- `agent.mode = "chat"` 时不得调用任务判断；`agent.mode = "agent"` 时由聊天模型生成结构化 `TurnDecision`、`TaskBrief` 或 `TaskControl`，执行细节仍由所选 CLI 规划。
+- `agent.mode = "chat"` 与 `agent.mode = "agent"` 共用一次结构化回合调用；chat 模式只允许 conversation route，agent 模式可在同一个 `ConversationTurnEnvelope` 中生成 `TaskBrief` 或 `TaskControl`，执行细节仍由所选 CLI 规划。
 - 后台任务和聊天回合必须解耦：`AgentTaskManager` 维护单执行队列、实时状态、取消与授权关联，聊天模型通过任务快照回答进度，不能凭空猜测。
 - `agent.workspace_root` 是 Agent 授权文件夹；Agent 模式下所有修改都必须限制在这里。
 - 内置能力通过 `lumina_agent` CLI 子进程执行；普通任务和项目检查共享同一 CLI 边界，不保留第二套内部 runtime。
@@ -1237,7 +1241,7 @@ STT provider
   可选。没有 STT 时文本输入仍可用。
 ```
 
-Vision 不属于 Lite 主线。Agent 任务需要读文件、运行脚本或操作本地项目时，走 `ToolRegistry` 和 `ActionExecutor`，不新增 Vision provider 或多模态 provider。
+Vision 不属于 Lite 主线。Agent 任务需要读文件或操作本地项目时，走选定 CLI backend 的能力边界；产品自检命令走内部验证器，不新增 Vision provider 或多模态 provider。
 
 ### 11.2 None provider
 
@@ -1653,8 +1657,8 @@ Live2D 配置项
 
 任务：
 
-- 新建或补齐 `AgentTaskService`。
-- 新建或补齐 `ToolRegistry`。
+- 建立唯一 `AgentTaskManager` 与 `AgentRuntimeService`。
+- 让工具能力归属选定 CLI backend。
 - 新建或补齐 `ActionExecutor`。
 - 建立 `stt.none` 和 `tts.none` provider。
 - 迁移 TTS provider。第一阶段允许使用 Windows SAPI 作为轻量 provider，不引入大模型。
@@ -1664,7 +1668,7 @@ Live2D 配置项
 验收：
 
 - Agent 任务从 `CompanionRuntime` 进入，不产生第二套聊天入口。
-- Agent 工具调用通过 `ToolRegistry` 和 `ActionExecutor`，不直接散落在 UI 或 provider 内。
+- Agent 工具调用通过选定 CLI backend，不直接散落在 UI 或 provider 内。
 - 无 STT/TTS 时文本聊天和 Agent 任务可用。
 - `ProviderRegistry` 中存在 `stt.none`、`tts.none` 的正式 provider 边界。
 - `ProviderRegistry` 中存在 `tts.sapi` 或等价轻量 TTS provider，开启后由 `tts_started/tts_finished` 事件驱动 speaking 状态。

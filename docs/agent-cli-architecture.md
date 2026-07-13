@@ -2,7 +2,7 @@
 
 ## 产品边界
 
-Lumina 只有一个 `CompanionRuntime` 和一个聊天入口。陪伴模式只调用一次聊天模型，不做任务判断；任务模式由同一个聊天模型结合人设、上下文和实时后台任务快照生成结构化 `TurnDecision`。`route = task` 时，模型同时给出自然的首次回复和 `TaskBrief`；首次回复结束当前聊天回合，`AgentTaskManager` 再让执行 CLI 在后台完成任务。用户可继续聊天，`route = task_control` 可查询、取消、排队追加或回答授权；结果最终回到聊天模型生成异步的第二次角色回复。
+Lumina 只有一个 `CompanionRuntime` 和一个聊天入口。陪伴模式与任务模式都由一次聊天模型调用生成结构化 `ConversationTurnEnvelope`；它同时包含场景理解、对话动作、来源声明、自然台词和可选的 `TaskBrief` / `TaskControl`。`route = task` 时，首次回复结束当前聊天回合，`AgentTaskManager` 再让执行 CLI 在后台完成任务。用户可继续聊天，`route = task_control` 可查询、取消、排队追加或回答授权；每个异步任务结果再通过一次独立的 `runtime_event_turn` 生成角色回复。
 
 后台任务以 `task_id` 为唯一关联键，状态统一为 `queued / running / waiting_permission / cancelling / finalizing / completed / failed / cancelled`。桌面任务卡只展示阶段、运行时长和是否等待授权，不展示模型推理或原始 CLI 噪声。当前只允许一个 CLI 任务实际运行，后续任务按队列顺序执行，避免同一授权工作区并发修改。
 
@@ -82,7 +82,7 @@ Grok Build 使用官方 `grok agent stdio` ACP 接口。账号模式选择缓存
 
 内置工具能力已经是独立子进程：开发环境运行 `python -m lumina_lite.agent_cli`，冻结后由主程序的 `--agent-cli` 模式启动。协议为 stdin/stdout JSONL。
 
-自然任务由执行 API 的 function calling 循环规划；`/read`、`/write` 等输入也先经过任务模式的 `TurnDecision`，不再保留本地关键词或快捷动作路由。`ActionExecutor` 允许读取与列目录访问外部参考文件，但所有变更和命令仍受授权文件夹约束。写入、移动、删除和命令执行根据权限模式发出统一权限请求。
+自然任务由执行 API 的 function calling 循环规划；`/read`、`/write` 等输入也进入统一 `ConversationTurnEnvelope`，不再保留本地关键词或快捷动作路由。`ActionExecutor` 允许读取与列目录访问外部参考文件，但所有变更和命令仍受授权文件夹约束。写入、移动、删除和命令执行根据权限模式发出统一权限请求。
 
 典型事件：
 

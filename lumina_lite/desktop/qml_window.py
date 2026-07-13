@@ -62,7 +62,7 @@ class QmlControlWindow(QObject):
         visibility = old_window.visibility()
         was_visible = old_window.isVisible()
         new_engine, new_window = self._create_qml_window()
-        new_window.setTitle(self.bridge.appName)
+        new_window.setTitle(str(self.bridge.appName))
         new_window.setGeometry(geometry)
         old_window.hide()
         self.engine = new_engine

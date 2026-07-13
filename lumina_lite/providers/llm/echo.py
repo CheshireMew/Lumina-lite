@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 
 from lumina_lite.companion.context import CompanionContext
@@ -16,6 +17,44 @@ class EchoLLMProvider:
 
     def generate_reply(self, context: CompanionContext, pack: ContextPack) -> str:
         prefix = f"{context.user_name}，"
+        if pack.request_purpose in {"conversation_turn", "runtime_event_turn"}:
+            try:
+                role_context = json.loads(pack.companion_state or "{}")
+            except json.JSONDecodeError:
+                role_context = {}
+            contract = role_context.get("contract", {})
+            forced_act = str(contract.get("forced_dialogue_act") or "")
+            runtime_sources = role_context.get("sources", {}).get("runtime_facts", [])
+            runtime_refs = [
+                str(item.get("id") or "")
+                for item in runtime_sources
+                if isinstance(item, dict) and item.get("id")
+            ]
+            dialogue_act = forced_act or "respond"
+            route = "runtime_event" if forced_act else "conversation"
+            source_refs = runtime_refs[:1] if forced_act else ["current_message"]
+            return json.dumps(
+                {
+                    "route": route,
+                    "dialogue_act": dialogue_act,
+                    "scene": "对方刚发来一条消息",
+                    "user_intent": "希望得到当前回应",
+                    "response_strategy": "直接确认已收到的信息",
+                    "speech": f"{prefix}我已经收到：{pack.user_message}",
+                    "affect": "neutral",
+                    "stance": {},
+                    "relationship_observation": {},
+                    "grounding": {
+                        "claims": [
+                            {"text": "已收到当前信息", "source_refs": source_refs}
+                        ],
+                        "uncertain_points": [],
+                    },
+                    "task": None,
+                    "task_control": None,
+                },
+                ensure_ascii=False,
+            )
         context_hints = _context_hints(pack)
         if context_hints:
             return f"{prefix}我已经收到：{pack.user_message}\n\n{context_hints}"
