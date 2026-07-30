@@ -1,22 +1,34 @@
 from __future__ import annotations
 
+import logging
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from lumina_lite.companion.assessment import derive_relationship_state
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.events import EventBus, EventType
+from lumina_lite.memory.constants import MEMORY_ENTRY_SEPARATOR
 from lumina_lite.memory.evidence import MemoryEvidence, normalize_memory_evidence
-from lumina_lite.memory.markdown_store import MEMORY_ENTRY_SEPARATOR, MarkdownMemoryStore
+from lumina_lite.memory.markdown_store import MarkdownMemoryStore
 from lumina_lite.memory.schemas import MemoryContextPack
+from lumina_lite.memory.scope import workspace_scope_key
 from lumina_lite.observability import current_observability_context
+from lumina_lite.storage_transaction import storage_transaction
 
 STABLE_SECTION_CHAR_LIMIT = 4_000
 EPISODE_CONTEXT_CHAR_LIMIT = 6_000
 RECENT_EPISODE_CONTEXT_CHAR_LIMIT = 4_000
+ROLE_MEMORY_REFERENCE_LIMIT = 64
+ROLE_MEMORY_REFERENCE_CHAR_LIMIT = 24_000
+TASK_MEMORY_REFERENCE_LIMIT = 64
+TASK_MEMORY_REFERENCE_CHAR_LIMIT = 16_000
+CURATOR_MEMORY_REFERENCE_LIMIT = 64
+CURATOR_MEMORY_REFERENCE_CHAR_LIMIT = 32_000
+MEMORY_MUTATION_BATCH_SIZE = 200
+logger = logging.getLogger("lumina_lite.memory")
 
 
 def _bounded_context(text: str, limit: int, *, keep_tail: bool = False) -> str:
@@ -38,30 +50,97 @@ class MemoryService:
         recent_turn_limit: int,
     ) -> None:
         self._store = store
+        self._history = store.history
+        self._audit = store.audit
         self._events = event_bus
         self._state_lock = threading.RLock()
         self._recent_turn_limit = recent_turn_limit
-        self._last_turn_created_at: datetime | None = None
-        self._last_memory_created_at: datetime | None = None
+        self._event_local = threading.local()
         self._store.ensure_initialized()
+        self._last_turn_created_at = self._history.latest_turn_timestamp()
+        # Generated IDs probe every category for collisions, so startup never
+        # needs to materialize or scan the complete memory collection.
+        self._last_memory_created_at: datetime | None = None
+        self._recovered_turn_ids: tuple[str, ...] = ()
+        self._startup_recovery_completed = False
 
-    def reconfigure(self, *, recent_turn_limit: int) -> None:
-        if recent_turn_limit < 1:
-            raise ValueError("recent_turn_limit must be positive")
+    @property
+    def recovered_turn_ids(self) -> tuple[str, ...]:
+        return self._recovered_turn_ids
+
+    def recover_incomplete_turns_at_startup(self) -> tuple[str, ...]:
         with self._state_lock:
-            self._recent_turn_limit = recent_turn_limit
+            if not self._startup_recovery_completed:
+                self._recovered_turn_ids = tuple(
+                    self._history.recover_incomplete_turns()
+                )
+                self._startup_recovery_completed = True
+            return self._recovered_turn_ids
+
+    @contextmanager
+    def mutation_transaction(self) -> Iterator[None]:
+        """Serialize writes and lazily journal only paths actually touched."""
+
+        with self._state_lock:
+            with storage_transaction():
+                yield
+
+    @contextmanager
+    def defer_events(self) -> Iterator[None]:
+        previous = getattr(self._event_local, "buffer", None)
+        buffer: list[tuple[EventType, dict[str, object]]] = []
+        self._event_local.buffer = buffer
+        committed = False
+        try:
+            yield
+            committed = True
+        finally:
+            self._event_local.buffer = previous
+            if committed:
+                ordered = sorted(
+                    buffer,
+                    key=lambda item: (
+                        item[0] is not EventType.MEMORY_TURN_RECORDED
+                    ),
+                )
+                if previous is not None:
+                    previous.extend(ordered)
+                else:
+                    for event_type, payload in ordered:
+                        self._events.publish(event_type, payload)
+
+    def _publish_event(
+        self,
+        event_type: EventType,
+        payload: dict[str, object],
+    ) -> None:
+        buffer = getattr(self._event_local, "buffer", None)
+        if buffer is not None:
+            buffer.append((event_type, payload))
+            return
+        self._events.publish(event_type, payload)
 
     @property
     def recent_turn_limit(self) -> int:
         with self._state_lock:
             return self._recent_turn_limit
 
-    def build_context(self, query: str) -> str:
-        return self.build_memory_context_pack(query).full_text()
-
-    def build_memory_context_pack(self, query: str) -> MemoryContextPack:
-        snapshot = self._store.read_snapshot()
-        sections = self._store.read_stable_sections(snapshot=snapshot)
+    def build_memory_context_pack(
+        self,
+        query: str,
+        *,
+        workspace_root: str | Path | None = None,
+    ) -> MemoryContextPack:
+        scope_key = workspace_scope_key(workspace_root)
+        sections = self._store.read_stable_sections(
+            workspace_scope_key=scope_key,
+            section_char_limits={
+                "profile": 2_000,
+                "preferences": 1_000,
+                "instructions": 1_000,
+                "relationship": STABLE_SECTION_CHAR_LIMIT,
+            },
+        )
         user_profile = _bounded_context(
             _build_user_profile_view(
                 facts=sections.get("profile", ""),
@@ -70,26 +149,32 @@ class MemoryService:
             ),
             STABLE_SECTION_CHAR_LIMIT,
         )
-        character_profile = _bounded_context(
-            _build_character_profile_view(sections.get("character", "")),
-            STABLE_SECTION_CHAR_LIMIT,
-        )
         relationship = _bounded_context(sections.get("relationship", ""), STABLE_SECTION_CHAR_LIMIT)
         return MemoryContextPack(
             user_profile=user_profile,
-            character_profile=character_profile,
             relationship=relationship,
             relationship_summary=_summarize_relationship_context(relationship),
-            relationship_card=_build_relationship_state_card(
-                relationship_context=relationship,
-                user_profile_context=user_profile,
-            ),
             episodes=_bounded_context(
-                self._store.search_episodes(query, snapshot=snapshot),
+                self._store.search_episodes(
+                    query,
+                    workspace_scope_key=scope_key,
+                    char_limit=EPISODE_CONTEXT_CHAR_LIMIT,
+                ),
                 EPISODE_CONTEXT_CHAR_LIMIT,
             ),
             recent_episodes=_bounded_context(
-                self._store.read_recent_episodes(snapshot=snapshot),
+                self._store.read_recent_episodes(
+                    workspace_scope_key=scope_key,
+                    char_limit=RECENT_EPISODE_CONTEXT_CHAR_LIMIT,
+                ),
+                RECENT_EPISODE_CONTEXT_CHAR_LIMIT,
+                keep_tail=True,
+            ),
+            open_loops=_bounded_context(
+                self._store.read_open_loops(
+                    workspace_scope_key=scope_key,
+                    char_limit=RECENT_EPISODE_CONTEXT_CHAR_LIMIT,
+                ),
                 RECENT_EPISODE_CONTEXT_CHAR_LIMIT,
                 keep_tail=True,
             ),
@@ -103,16 +188,29 @@ class MemoryService:
     ) -> list[dict[str, object]]:
         with self._state_lock:
             effective_limit = limit or self._recent_turn_limit
-        return self._store.list_history_turns(effective_limit, before=before)
+        return self._history.list_turns(effective_limit, before=before)
 
     def search_history_turns(self, query: str, limit: int = 5) -> list[dict[str, object]]:
-        return self._store.search_history_turns(query, limit)
+        return self._history.search(query, limit)
 
     def history_dates(self) -> list[str]:
-        return self._store.list_history_dates()
+        return self._history.list_dates()
 
-    def history_for_date(self, day: str) -> list[dict[str, object]]:
-        return self._store.list_history_turns_for_date(day)
+    def history_for_date(
+        self,
+        day: str,
+        *,
+        limit: int,
+        before: str | None = None,
+    ) -> dict[str, object]:
+        return self._history.list_turns_for_date(
+            day,
+            limit=limit,
+            before=before,
+        )
+
+    def history_archive_directory(self) -> str:
+        return str(self._history.archive_directory)
 
     @property
     def root(self) -> Path:
@@ -122,47 +220,154 @@ class MemoryService:
         self,
         turn_id: str,
         *,
-        limit: int | None = None,
+        limit: int,
     ) -> list[dict[str, object]]:
-        return self._store.list_history_turns_after(turn_id, limit=limit)
+        return self._history.list_turns_after(turn_id, limit=limit)
+
+    def count_history_turns_after(self, turn_id: str) -> int:
+        return self._history.count_turns_after(turn_id)
 
     def clear_history(self) -> int:
         with self._state_lock:
-            cleared_turns = self._store.clear_history()
+            cleared_turns = self._history.clear()
             self._last_turn_created_at = None
         return cleared_turns
 
-    def list_memory_items(
+    def memory_items_page(
         self,
         *,
-        include_pending: bool = False,
-        include_archived: bool = False,
-    ) -> list[dict[str, str]]:
-        items = self._store.list_memory_items(include_archived=include_pending or include_archived)
-        allowed_statuses = {"active"}
-        if include_pending:
-            allowed_statuses.add("pending")
-        if include_archived:
-            allowed_statuses.add("archived")
-        visible_items = [item for item in items if item.get("status") in allowed_statuses]
-        return _annotate_memory_items(visible_items, all_items=items)
+        status: str = "",
+        category: str = "",
+        page: int = 1,
+        page_size: int = 50,
+    ) -> dict[str, object]:
+        result = self._store.memory_items_page(
+            status=status,
+            category=category,
+            page=page,
+            page_size=page_size,
+        )
+        raw_items = result.get("items")
+        items = (
+            [dict(item) for item in raw_items if isinstance(item, dict)]
+            if isinstance(raw_items, list)
+            else []
+        )
+        active_relationships: list[dict[str, object]] = []
+        if any(
+            item.get("category") == "relationship"
+            and item.get("status") == "pending"
+            for item in items
+        ):
+            active_relationships = self._store.select_recent_items(
+                statuses=frozenset({"active"}),
+                categories=frozenset({"relationship"}),
+                limit=1,
+                char_limit=STABLE_SECTION_CHAR_LIMIT,
+            )
+        return {
+            **result,
+            "items": _annotate_memory_items(
+                items,
+                active_relationships=active_relationships,
+            ),
+        }
 
-    def list_role_evidence_candidates(self) -> list[dict[str, object]]:
-        """Expose active Markdown memories with provenance for Role Harness."""
+    def memory_item_counts(self) -> dict[str, int]:
+        return {
+            "active": self._store.count_items(status="active"),
+            "pending": self._store.count_items(status="pending"),
+            "archived": self._store.count_items(status="archived"),
+            "invalid": self._store.count_items(status="invalid"),
+        }
 
-        snapshot = self._store.read_snapshot()
-        return [
-            {
-                "id": item.id,
-                "category": item.category,
-                "status": item.status,
-                "source": item.source,
-                "content": item.content,
-                "evidence": [evidence.to_dict() for evidence in item.evidence],
-            }
-            for item in snapshot.items
-            if item.status == "active"
-        ]
+    def list_role_evidence_candidates(
+        self,
+        *,
+        workspace_root: str | Path | None = None,
+        limit: int,
+        char_limit: int,
+    ) -> list[dict[str, object]]:
+        """Return a bounded recent candidate set with Markdown provenance."""
+
+        scope_key = workspace_scope_key(workspace_root)
+        return self._store.select_recent_items(
+            statuses=frozenset({"active"}),
+            workspace_scope_key=scope_key,
+            limit=limit,
+            char_limit=char_limit,
+        )
+
+    def role_memory_controls(
+        self,
+        *,
+        workspace_root: str | Path | None = None,
+    ) -> list[dict[str, object]]:
+        return self._store.select_recent_items(
+            statuses=frozenset({"active", "pending"}),
+            workspace_scope_key=workspace_scope_key(workspace_root),
+            limit=ROLE_MEMORY_REFERENCE_LIMIT,
+            char_limit=ROLE_MEMORY_REFERENCE_CHAR_LIMIT,
+        )
+
+    def curator_memory_references(self) -> list[dict[str, object]]:
+        return self._store.select_recent_items(
+            statuses=frozenset(
+                {"active", "pending", "archived", "invalid"}
+            ),
+            limit=CURATOR_MEMORY_REFERENCE_LIMIT,
+            char_limit=CURATOR_MEMORY_REFERENCE_CHAR_LIMIT,
+        )
+
+    def memory_item_matches(
+        self,
+        *,
+        category: str,
+        content: str = "",
+        scope_kind: str = "",
+        scope_key: str = "",
+        statuses: frozenset[str] = frozenset({"active", "pending"}),
+        source: str = "",
+    ) -> bool:
+        return self._store.has_matching_item(
+            category=category,
+            content=content,
+            scope_kind=scope_kind,
+            scope_key=scope_key,
+            statuses=statuses,
+            source=source,
+        )
+
+    def memory_item(self, memory_id: str) -> dict[str, object] | None:
+        return self._store.find_memory_item(memory_id)
+
+    def task_execution_context_sources(
+        self,
+        *,
+        workspace_root: str | Path | None = None,
+    ) -> dict[str, str]:
+        return {
+            str(item["id"]): str(item["content"])
+            for item in self.list_role_evidence_candidates(
+                workspace_root=workspace_root,
+                limit=TASK_MEMORY_REFERENCE_LIMIT,
+                char_limit=TASK_MEMORY_REFERENCE_CHAR_LIMIT,
+            )
+            if (
+                (
+                    item.get("category") == "instruction"
+                    and (
+                        item.get("scope_kind") == "workspace"
+                        or _is_task_instruction(str(item.get("content") or ""))
+                    )
+                )
+                or (
+                    item.get("category") == "preference"
+                    and _is_artifact_preference(str(item.get("content") or ""))
+                )
+            )
+            and _task_memory_source_is_eligible(item)
+        }
 
     def record_turn(
         self,
@@ -172,19 +377,107 @@ class MemoryService:
         assistant_message: str,
         role_metadata: dict[str, object] | None = None,
     ) -> str:
-        created_at = self._next_turn_created_at()
-        turn_id = self._store.append_history_turn(
-            context=context,
-            user_message=user_message,
-            assistant_message=assistant_message,
-            created_at=created_at,
-            role_metadata=role_metadata,
-        )
-        self._events.publish(
+        with self._state_lock:
+            created_at = self._next_turn_created_at()
+            turn_id = self._history.append_turn(
+                context=context,
+                user_message=user_message,
+                assistant_message=assistant_message,
+                created_at=created_at,
+                status="completed",
+                role_metadata=role_metadata,
+            )
+        self._publish_event(
             EventType.MEMORY_TURN_RECORDED,
-            {"turn_id": turn_id, "session_id": context.session_id},
+            {
+                "turn_id": turn_id,
+                "session_id": context.session_id,
+                "status": "completed",
+            },
         )
         return turn_id
+
+    def begin_turn(
+        self,
+        *,
+        context: CompanionContext,
+        user_message: str,
+    ) -> str:
+        with self._state_lock:
+            created_at = self._next_turn_created_at()
+            return self._history.append_turn(
+                context=context,
+                user_message=user_message,
+                assistant_message="",
+                created_at=created_at,
+                status="pending",
+            )
+
+    def complete_turn(
+        self,
+        turn_id: str,
+        assistant_message: str,
+        *,
+        role_metadata: dict[str, object] | None = None,
+    ) -> bool:
+        with self._state_lock:
+            completed = self._history.complete_turn(
+                turn_id,
+                assistant_message,
+                role_metadata=role_metadata,
+            )
+        if completed:
+            self._publish_event(
+                EventType.MEMORY_TURN_RECORDED,
+                {"turn_id": turn_id, "status": "completed"},
+            )
+        return completed
+
+    def fail_turn(
+        self,
+        turn_id: str,
+        *,
+        kind: str,
+        detail: str,
+        exception_type: str = "",
+        status_code: int = 0,
+    ) -> bool:
+        with self._state_lock:
+            return self._history.fail_turn(
+                turn_id,
+                status="failed",
+                failure={
+                    "kind": kind,
+                    "detail": detail,
+                    "exception_type": exception_type,
+                    "status_code": status_code,
+                },
+            )
+
+    def interrupt_turn(
+        self,
+        turn_id: str,
+        *,
+        kind: str = "user_interrupt",
+        detail: str = "用户中断了该回合；输入已保留，但没有生成完整回复。",
+    ) -> bool:
+        with self._state_lock:
+            return self._history.fail_turn(
+                turn_id,
+                status="interrupted",
+                failure={"kind": kind, "detail": detail},
+            )
+
+    def update_turn_assistant_message(
+        self,
+        turn_id: str,
+        assistant_message: str,
+    ) -> bool:
+        with self._state_lock:
+            return self._history.update_turn_assistant(
+                turn_id,
+                assistant_message,
+            )
 
     def create_memory_item(
         self,
@@ -195,37 +488,65 @@ class MemoryService:
         confidence: float = 1.0,
         status: str = "active",
         episode_type: str = "",
+        scope_kind: str = "global",
+        workspace_root: str | Path | None = None,
+        scope_key: str = "",
         evidence: Iterable[MemoryEvidence] = (),
         reason: str = "",
         batch_id: str = "",
     ) -> str:
-        memory_id = self._store.append_memory_item(
-            category=category,
-            content=content,
-            source=source,
-            confidence=confidence,
-            status=status,
-            episode_type=episode_type,
-            evidence=normalize_memory_evidence(evidence),
-            created_at=self._next_memory_created_at(),
-        )
-        self._events.publish(
+        with self._state_lock:
+            normalized_scope_kind = scope_kind.strip().lower() or "global"
+            normalized_scope_key = (
+                scope_key.strip()
+                if scope_key.strip()
+                else workspace_scope_key(workspace_root)
+            )
+            if normalized_scope_kind == "global":
+                normalized_scope_key = ""
+            normalized_evidence = normalize_memory_evidence(evidence)
+            memory_id = self._store.append_memory_item(
+                category=category,
+                content=content,
+                source=source,
+                confidence=confidence,
+                status=status,
+                episode_type=episode_type,
+                scope_kind=normalized_scope_kind,
+                scope_key=normalized_scope_key,
+                evidence=normalized_evidence,
+                created_at=self._next_memory_created_at(),
+            )
+            self._append_memory_audit(
+                operation="create",
+                memory_id=memory_id,
+                category=category,
+                source=source,
+                before=None,
+                after={"status": status, "content": content},
+                evidence=normalized_evidence,
+                reason=reason,
+                batch_id=batch_id,
+            )
+        self._publish_event(
             EventType.MEMORY_ITEM_CREATED,
-            {"memory_id": memory_id, "category": category, "status": status},
+            {
+                "memory_id": memory_id,
+                "category": category,
+                "status": status,
+                "scope_kind": normalized_scope_kind,
+                "scope_key": (
+                    normalized_scope_key
+                    if normalized_scope_kind == "workspace"
+                    else ""
+                ),
+            },
         )
         if status == "pending":
-            self._events.publish(EventType.MEMORY_ITEM_PENDING, {"memory_id": memory_id, "category": category})
-        self._append_memory_audit(
-            operation="create",
-            memory_id=memory_id,
-            category=category,
-            source=source,
-            before=None,
-            after={"status": status, "content": content},
-            evidence=evidence,
-            reason=reason,
-            batch_id=batch_id,
-        )
+            self._publish_event(
+                EventType.MEMORY_ITEM_PENDING,
+                {"memory_id": memory_id, "category": category},
+            )
         return memory_id
 
     def archive_memory_item(
@@ -237,36 +558,47 @@ class MemoryService:
         reason: str = "",
         batch_id: str = "",
     ) -> bool:
-        before = self._memory_item_by_id(memory_id)
-        archived = self._store.archive_memory_item(memory_id)
+        normalized_evidence = normalize_memory_evidence(evidence)
+        with self._state_lock:
+            before = self._memory_item_by_id(memory_id)
+            archived = self._store.archive_memory_item(memory_id)
+            if archived:
+                self._append_memory_audit(
+                    operation="archive",
+                    memory_id=memory_id,
+                    category=str((before or {}).get("category") or ""),
+                    source=source,
+                    before=before,
+                    after={**(before or {}), "status": "archived"},
+                    evidence=normalized_evidence,
+                    reason=reason,
+                    batch_id=batch_id,
+                )
         if archived:
-            self._events.publish(EventType.MEMORY_ITEM_ARCHIVED, {"memory_id": memory_id})
-            self._append_memory_audit(
-                operation="archive",
-                memory_id=memory_id,
-                category=str((before or {}).get("category") or ""),
-                source=source,
-                before=before,
-                after={**(before or {}), "status": "archived"},
-                evidence=evidence,
-                reason=reason,
-                batch_id=batch_id,
+            self._publish_event(
+                EventType.MEMORY_ITEM_ARCHIVED,
+                {"memory_id": memory_id},
             )
         return archived
 
     def confirm_memory_item(self, memory_id: str, *, source: str = "manual") -> bool:
-        before = self._memory_item_by_id(memory_id)
-        confirmed = self._store.confirm_memory_item(memory_id)
+        with self._state_lock:
+            before = self._memory_item_by_id(memory_id)
+            confirmed = self._store.confirm_memory_item(memory_id)
+            if confirmed:
+                self._append_memory_audit(
+                    operation="confirm",
+                    memory_id=memory_id,
+                    category=str((before or {}).get("category") or ""),
+                    source=source,
+                    before=before,
+                    after={**(before or {}), "status": "active"},
+                    reason="用户确认待定记忆",
+                )
         if confirmed:
-            self._events.publish(EventType.MEMORY_ITEM_CONFIRMED, {"memory_id": memory_id})
-            self._append_memory_audit(
-                operation="confirm",
-                memory_id=memory_id,
-                category=str((before or {}).get("category") or ""),
-                source=source,
-                before=before,
-                after={**(before or {}), "status": "active"},
-                reason="用户确认待定记忆",
+            self._publish_event(
+                EventType.MEMORY_ITEM_CONFIRMED,
+                {"memory_id": memory_id},
             )
         return confirmed
 
@@ -275,12 +607,11 @@ class MemoryService:
         *,
         category: str | None = None,
         index: int | None = None,
-    ) -> dict[str, str] | None:
-        pending_items = self._pending_memory_items(category=category)
-        item = _select_pending_memory_item(pending_items, index=index)
+    ) -> dict[str, object] | None:
+        item = self._pending_memory_item(category=category, index=index)
         if item is None:
             return None
-        memory_id = item.get("id", "")
+        memory_id = str(item.get("id") or "")
         if not memory_id or not self.confirm_memory_item(memory_id):
             return None
         return {**item, "status": "active"}
@@ -290,40 +621,109 @@ class MemoryService:
         *,
         category: str | None = None,
         index: int | None = None,
-    ) -> dict[str, str] | None:
-        pending_items = self._pending_memory_items(category=category)
-        item = _select_pending_memory_item(pending_items, index=index)
+    ) -> dict[str, object] | None:
+        item = self._pending_memory_item(category=category, index=index)
         if item is None:
             return None
-        memory_id = item.get("id", "")
+        memory_id = str(item.get("id") or "")
         if not memory_id or not self.archive_memory_item(memory_id):
             return None
         return {**item, "status": "archived"}
 
-    def confirm_pending_memories(self, *, category: str | None = None) -> list[dict[str, str]]:
-        confirmed_items: list[dict[str, str]] = []
-        for item in self._pending_memory_items(category=category):
-            memory_id = item.get("id", "")
-            if memory_id and self.confirm_memory_item(memory_id):
-                confirmed_items.append({**item, "status": "active"})
+    def confirm_pending_memories(self, *, category: str | None = None) -> list[dict[str, object]]:
+        confirmed_items: list[dict[str, object]] = []
+        while True:
+            batch = self._pending_memory_batch(category=category)
+            if not batch:
+                break
+            progressed = False
+            for item in reversed(batch):
+                memory_id = str(item.get("id") or "")
+                if memory_id and self.confirm_memory_item(memory_id):
+                    confirmed_items.append({**item, "status": "active"})
+                    progressed = True
+            if not progressed:
+                break
         return confirmed_items
 
-    def archive_pending_memories(self, *, category: str | None = None) -> list[dict[str, str]]:
-        archived_items: list[dict[str, str]] = []
-        for item in self._pending_memory_items(category=category):
-            memory_id = item.get("id", "")
-            if memory_id and self.archive_memory_item(memory_id):
-                archived_items.append({**item, "status": "archived"})
+    def archive_pending_memories(self, *, category: str | None = None) -> list[dict[str, object]]:
+        archived_items: list[dict[str, object]] = []
+        while True:
+            batch = self._pending_memory_batch(category=category)
+            if not batch:
+                break
+            progressed = False
+            for item in reversed(batch):
+                memory_id = str(item.get("id") or "")
+                if memory_id and self.archive_memory_item(memory_id):
+                    archived_items.append({**item, "status": "archived"})
+                    progressed = True
+            if not progressed:
+                break
         return archived_items
 
-    def _pending_memory_items(self, *, category: str | None = None) -> list[dict[str, str]]:
+    def _pending_memory_batch(
+        self,
+        *,
+        category: str | None = None,
+    ) -> list[dict[str, object]]:
+        result = self.memory_items_page(
+            status="pending",
+            category=(category or "").strip().lower(),
+            page=1,
+            page_size=MEMORY_MUTATION_BATCH_SIZE,
+        )
+        raw_items = result.get("items")
+        return (
+            [dict(item) for item in raw_items if isinstance(item, dict)]
+            if isinstance(raw_items, list)
+            else []
+        )
+
+    def _pending_memory_item(
+        self,
+        *,
+        category: str | None,
+        index: int | None,
+    ) -> dict[str, object] | None:
         target_category = (category or "").strip().lower()
-        return [
-            item
-            for item in self.list_memory_items(include_pending=True)
-            if item.get("status") == "pending"
-            and (not target_category or item.get("category") == target_category)
-        ]
+        first = self.memory_items_page(
+            status="pending",
+            category=target_category,
+            page=1,
+            page_size=MEMORY_MUTATION_BATCH_SIZE,
+        )
+        raw_total = first.get("total")
+        total = raw_total if isinstance(raw_total, int) else 0
+        if total <= 0:
+            return None
+        if index is None:
+            rank_from_newest = 1
+        else:
+            if index < 1 or index > total:
+                return None
+            # Numbered pending memories retain their historical oldest-first
+            # meaning even though the UI page is newest-first.
+            rank_from_newest = total - index + 1
+        target_page = (
+            (rank_from_newest - 1) // MEMORY_MUTATION_BATCH_SIZE
+        ) + 1
+        offset = (rank_from_newest - 1) % MEMORY_MUTATION_BATCH_SIZE
+        result = (
+            first
+            if target_page == 1
+            else self.memory_items_page(
+                status="pending",
+                category=target_category,
+                page=target_page,
+                page_size=MEMORY_MUTATION_BATCH_SIZE,
+            )
+        )
+        raw_items = result.get("items")
+        if not isinstance(raw_items, list) or offset >= len(raw_items):
+            return None
+        item = raw_items[offset]
+        return dict(item) if isinstance(item, dict) else None
 
     def update_memory_item_content(
         self,
@@ -334,41 +734,65 @@ class MemoryService:
         evidence: Iterable[MemoryEvidence] = (),
         reason: str = "",
         batch_id: str = "",
+        scope_kind: str | None = None,
+        workspace_root: str | Path | None = None,
+        scope_key: str = "",
     ) -> bool:
-        before = self._memory_item_by_id(memory_id)
+        normalized_source = source.strip() or "manual"
         normalized_evidence = normalize_memory_evidence(evidence)
-        updated = self._store.update_memory_item_content(
-            memory_id,
-            content,
-            evidence=normalized_evidence,
-        )
-        if updated:
-            self._events.publish(EventType.MEMORY_ITEM_UPDATED, {"memory_id": memory_id})
-            self._append_memory_audit(
-                operation="update",
-                memory_id=memory_id,
-                category=str((before or {}).get("category") or ""),
-                source=source,
-                before=before,
-                after={**(before or {}), "content": content},
+        with self._state_lock:
+            before = self._memory_item_by_id(memory_id)
+            updated = self._store.update_memory_item_content(
+                memory_id,
+                content,
+                source=normalized_source,
                 evidence=normalized_evidence,
-                reason=reason,
-                batch_id=batch_id,
+                scope_kind=scope_kind,
+                scope_key=(
+                    scope_key.strip()
+                    if scope_key.strip()
+                    else workspace_scope_key(workspace_root)
+                )
+                if scope_kind == "workspace"
+                else "" if scope_kind == "global" else None,
+            )
+            if updated:
+                after = self._memory_item_by_id(memory_id)
+                self._append_memory_audit(
+                    operation="update",
+                    memory_id=memory_id,
+                    category=str((before or {}).get("category") or ""),
+                    source=normalized_source,
+                    before=before,
+                    after=after,
+                    evidence=normalized_evidence,
+                    reason=reason,
+                    batch_id=batch_id,
+                )
+        if updated:
+            self._publish_event(
+                EventType.MEMORY_ITEM_UPDATED,
+                {"memory_id": memory_id},
             )
         return updated
 
     def memory_audit(self) -> list[dict[str, object]]:
-        return self._store.list_memory_audit()
+        return self._audit.list_records()
+
+    def memory_audit_count(self) -> int:
+        return self._audit.count_records()
+
+    def storage_corruption_status(self) -> dict[str, list[dict[str, object]]]:
+        """Expose isolated JSONL damage without mutating the source files."""
+
+        return {
+            "memory_items": self._store.corruption_status(),
+            "history": self._history.corruption_status(),
+            "audit": self._audit.corruption_status(),
+        }
 
     def _memory_item_by_id(self, memory_id: str) -> dict[str, object] | None:
-        return next(
-            (
-                dict(item)
-                for item in self._store.list_memory_items(include_archived=True)
-                if item.get("id") == memory_id
-            ),
-            None,
-        )
+        return self._store.find_memory_item(memory_id)
 
     def _append_memory_audit(
         self,
@@ -384,31 +808,48 @@ class MemoryService:
         batch_id: str = "",
     ) -> None:
         context = current_observability_context()
-        self._store.append_memory_audit(
-            {
-                "operation_id": f"memory_op_{uuid4().hex[:16]}",
-                "time": datetime.now(timezone.utc).isoformat(),
-                "operation": operation,
-                "memory_id": memory_id,
-                "category": category,
-                "source": source,
-                "batch_id": batch_id,
-                "trace_id": context.trace_id,
-                "parent_trace_id": context.parent_trace_id,
-                "session_id": context.session_id,
-                "turn_id": context.turn_id,
-                "task_id": context.task_id,
-                "evidence": [item.to_dict() for item in normalize_memory_evidence(evidence)],
-                "reason": reason,
-                "before": before,
-                "after": after,
-            }
-        )
+        try:
+            self._audit.append(
+                {
+                    "operation_id": f"memory_op_{uuid4().hex[:16]}",
+                    "time": datetime.now(timezone.utc).isoformat(),
+                    "operation": operation,
+                    "memory_id": memory_id,
+                    "category": category,
+                    "source": source,
+                    "batch_id": batch_id,
+                    "trace_id": context.trace_id,
+                    "parent_trace_id": context.parent_trace_id,
+                    "session_id": context.session_id,
+                    "turn_id": context.turn_id,
+                    "task_id": context.task_id,
+                    "evidence": [
+                        item.to_dict()
+                        for item in normalize_memory_evidence(evidence)
+                    ],
+                    "reason": reason,
+                    "before": before,
+                    "after": after,
+                }
+            )
+        except Exception:
+            logger.exception(
+                "Memory audit append failed after the Markdown source committed: "
+                "operation=%s memory_id=%s",
+                operation,
+                memory_id,
+            )
 
     def rebuild_index(self) -> int:
-        count = self._store.rebuild_index()
-        self._events.publish(EventType.MEMORY_INDEX_REBUILT, {"count": count})
+        with self._state_lock:
+            count = self._store.rebuild_index()
+        self._publish_event(EventType.MEMORY_INDEX_REBUILT, {"count": count})
         return count
+
+    def reload_from_disk(self) -> None:
+        with self._state_lock:
+            self._store.invalidate_caches()
+            self._last_memory_created_at = None
 
     def _next_turn_created_at(self) -> datetime:
         with self._state_lock:
@@ -421,24 +862,31 @@ class MemoryService:
     def _next_memory_created_at(self) -> datetime:
         with self._state_lock:
             created_at = datetime.now(timezone.utc)
-            if self._last_memory_created_at is not None and created_at <= self._last_memory_created_at:
+            if self._last_memory_created_at is None:
+                self._last_memory_created_at = (
+                    self._store.latest_valid_created_at()
+                )
+            if (
+                self._last_memory_created_at is not None
+                and created_at <= self._last_memory_created_at
+            ):
                 created_at = self._last_memory_created_at + timedelta(microseconds=1)
             self._last_memory_created_at = created_at
             return created_at
 
+
 def _annotate_memory_items(
-    items: list[dict[str, str]],
+    items: list[dict[str, object]],
     *,
-    all_items: list[dict[str, str]],
-) -> list[dict[str, str]]:
-    active_relationships = [
-        item
-        for item in all_items
-        if item.get("category") == "relationship" and item.get("status") == "active"
-    ]
-    annotated: list[dict[str, str]] = []
+    active_relationships: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    annotated: list[dict[str, object]] = []
     for item in items:
         next_item = dict(item)
+        if item.get("status") == "invalid":
+            next_item["explanation"] = (
+                "该 Markdown 记忆的状态、时间或内容损坏，已隔离且不会进入对话上下文。"
+            )
         if item.get("category") == "relationship" and item.get("status") == "pending" and active_relationships:
             next_item["explanation"] = _pending_relationship_explanation()
             related = _latest_memory_content(active_relationships)
@@ -452,11 +900,82 @@ def _annotate_memory_items(
     return annotated
 
 
+def _task_memory_source_is_eligible(item: dict[str, object]) -> bool:
+    source = str(item.get("source") or "")
+    if source in {"manual", "control_window", "role_memory_intent"}:
+        return True
+    evidence = item.get("evidence")
+    values = evidence if isinstance(evidence, list) else []
+    return bool(values) and all(
+        isinstance(value, dict) and value.get("role") == "user"
+        for value in values
+    )
+
+
+def _is_artifact_preference(content: str) -> bool:
+    normalized = content.casefold()
+    return any(
+        marker in normalized
+        for marker in (
+            "产物",
+            "输出",
+            "文件",
+            "文档",
+            "代码",
+            "格式",
+            "命名",
+            "目录",
+            "扩展名",
+            "编码",
+            "测试",
+            "artifact",
+            "output",
+            "file",
+            "document",
+            "code",
+            "format",
+            "naming",
+            "encoding",
+        )
+    )
+
+
+def _is_task_instruction(content: str) -> bool:
+    normalized = content.casefold()
+    return _is_artifact_preference(content) or any(
+        marker in normalized
+        for marker in (
+            "工作区",
+            "项目",
+            "删除",
+            "修改",
+            "依赖",
+            "构建",
+            "打包",
+            "命令",
+            "路径",
+            "权限",
+            "只读",
+            "workspace",
+            "project",
+            "delete",
+            "modify",
+            "dependency",
+            "build",
+            "package",
+            "command",
+            "path",
+            "permission",
+            "read-only",
+        )
+    )
+
+
 def _pending_relationship_explanation() -> str:
     return "这看起来会调整已有关系记忆；确认后才进入上下文，不确认就不会影响后续回应。"
 
 
-def _latest_memory_content(items: list[dict[str, str]], *, limit: int = 120) -> str:
+def _latest_memory_content(items: list[dict[str, object]], *, limit: int = 120) -> str:
     if not items:
         return ""
     return _truncate_memory_content(str(items[-1].get("content") or ""), limit=limit)
@@ -467,20 +986,6 @@ def _truncate_memory_content(text: str, *, limit: int = 120) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 1].rstrip() + "…"
-
-
-def _select_pending_memory_item(
-    pending_items: list[dict[str, str]],
-    *,
-    index: int | None,
-) -> dict[str, str] | None:
-    if not pending_items:
-        return None
-    if index is None:
-        return pending_items[-1]
-    if index < 1 or index > len(pending_items):
-        return None
-    return pending_items[index - 1]
 
 
 def _contains_any(text: str, markers: tuple[str, ...]) -> bool:
@@ -525,33 +1030,6 @@ def _summarize_relationship_context(text: str, *, max_items: int = 6, max_chars:
     return "\n".join(lines).strip()
 
 
-def _build_relationship_state_card(
-    *,
-    relationship_context: str,
-    user_profile_context: str,
-) -> str:
-    state = derive_relationship_state(
-        relationship_context=relationship_context,
-        user_profile_context=user_profile_context,
-    )
-    if state.is_empty() and not relationship_context.strip():
-        return ""
-    lines = [
-        f"关系角色：{_relationship_role_label(state.role)}",
-        f"关系阶段：{_relationship_stage_label(state.stage)}",
-    ]
-    if state.focus:
-        lines.append(f"共同重点：{state.focus}")
-    if state.contract:
-        lines.append(f"相处约定：{state.contract}")
-    if not state.focus and relationship_context.strip():
-        summary = _summarize_relationship_context(relationship_context, max_items=3, max_chars=240)
-        if summary:
-            lines.append("当前关系摘要：")
-            lines.extend(summary.splitlines())
-    return "\n".join(lines)
-
-
 def _build_user_profile_view(*, facts: str, preferences: str, instructions: str) -> str:
     return _build_derived_view(
         (
@@ -562,10 +1040,6 @@ def _build_user_profile_view(*, facts: str, preferences: str, instructions: str)
     )
 
 
-def _build_character_profile_view(character_traits: str) -> str:
-    return _build_derived_view((("相处中逐渐形成的角色特质", character_traits),))
-
-
 def _build_derived_view(sections: Iterable[tuple[str, str]]) -> str:
     blocks: list[str] = []
     for title, source in sections:
@@ -574,20 +1048,6 @@ def _build_derived_view(sections: Iterable[tuple[str, str]]) -> str:
             continue
         blocks.append("\n".join((f"{title}：", *(f"- {item}" for item in items))))
     return "\n\n".join(blocks)
-
-
-def _relationship_role_label(role: str) -> str:
-    return {
-        "long_term_companion": "长期伙伴",
-        "companion": "陪伴者",
-    }.get(role, role or "陪伴者")
-
-
-def _relationship_stage_label(stage: str) -> str:
-    return {
-        "established": "已建立",
-        "new": "新的关系",
-    }.get(stage, stage or "新的关系")
 
 
 def _group_relationship_summary_items(items: list[str]) -> list[tuple[str, list[str]]]:

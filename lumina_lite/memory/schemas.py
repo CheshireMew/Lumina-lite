@@ -2,37 +2,24 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
 
-from lumina_lite.memory.markdown_store import MEMORY_ENTRY_SEPARATOR
-
-
-@dataclass(frozen=True)
-class ConversationTurn:
-    turn_id: str
-    created_at: datetime
-    user_id: str
-    character_id: str
-    user_message: str
-    assistant_message: str
+from lumina_lite.memory.constants import MEMORY_ENTRY_SEPARATOR
 
 
 @dataclass(frozen=True)
 class MemoryContextPack:
     user_profile: str = ""
-    character_profile: str = ""
     relationship: str = ""
     relationship_summary: str = ""
-    relationship_card: str = ""
     episodes: str = ""
     recent_episodes: str = ""
+    open_loops: str = ""
 
     def stable_text(self) -> str:
         return "\n\n".join(
             part
             for part in (
                 self.user_profile.strip(),
-                self.character_profile.strip(),
                 self.relationship.strip(),
             )
             if part
@@ -45,55 +32,13 @@ class MemoryContextPack:
                 self.stable_text(),
                 self.episodes.strip(),
                 self.recent_episodes.strip(),
+                self.open_loops.strip(),
             )
             if part
         )
-
-    def prompt_stable_text(self) -> str:
-        return "\n\n".join(
-            part
-            for part in (
-                self.user_profile.strip(),
-                self.character_profile.strip(),
-                self.prompt_relationship_text(),
-            )
-            if part
-        )
-
-    def prompt_relationship_text(self) -> str:
-        relationship_state = self.relationship_card.strip()
-        relationship_details = (self.relationship_summary or self.relationship).strip()
-        if relationship_state and relationship_details:
-            return f"{relationship_state}\n\n关系细节:\n{relationship_details}"
-        return relationship_state or relationship_details
-
-    def prompt_full_text(self) -> str:
-        return "\n\n".join(
-            part
-            for part in (
-                self.prompt_stable_text(),
-                self.prompt_episodes_text(),
-            )
-            if part
-        )
-
-    def prompt_episodes_text(self) -> str:
-        return _join_prompt_memory_blocks(self.episodes, self.recent_episodes)
 
     def session_resume_hint(self) -> str:
-        return _resume_hint_from_memory_blocks(self.recent_episodes)
-
-
-def _join_prompt_memory_blocks(*values: str) -> str:
-    seen: set[str] = set()
-    blocks: list[str] = []
-    for value in values:
-        for content in _iter_memory_entries(value):
-            if not content or content in seen:
-                continue
-            seen.add(content)
-            blocks.append(content)
-    return "\n\n".join(blocks)
+        return _resume_hint_from_memory_blocks(self.open_loops)
 
 
 def _resume_hint_from_memory_blocks(value: str, limit: int = 220) -> str:

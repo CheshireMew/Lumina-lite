@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import shutil
 from dataclasses import dataclass
-from pathlib import Path
 from urllib.parse import quote
 
 from lumina_lite.companion.agent_results import (
@@ -10,7 +8,10 @@ from lumina_lite.companion.agent_results import (
     agent_failure_label,
     agent_failure_next_step,
 )
+from lumina_lite.companion.turn_support import TaskResultDisplaySummary
 from lumina_lite.config.models import AppConfig
+from lumina_lite.subprocess_environment import find_external_executable
+
 
 @dataclass(frozen=True)
 class RuntimeCommand:
@@ -89,28 +90,8 @@ def runtime_command_help_text(*, cli_id: str = "codex_cli") -> str:
 
 
 def tool_availability(name: str) -> dict[str, object]:
-    resolved = shutil.which(name)
+    resolved = find_external_executable(name)
     return {"available": bool(resolved), "path": resolved or ""}
-
-
-def ensure_workspace_root(path: Path | str) -> dict[str, object]:
-    root = Path(path).expanduser()
-    existed = root.is_dir()
-    try:
-        root.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        return {
-            "path": str(root),
-            "exists": False,
-            "created": False,
-            "error": str(exc),
-        }
-    return {
-        "path": str(root),
-        "exists": root.is_dir(),
-        "created": not existed and root.is_dir(),
-        "error": "",
-    }
 
 
 def normalize_agent_mode(value: str) -> str:
@@ -119,18 +100,56 @@ def normalize_agent_mode(value: str) -> str:
 
 def format_agent_companion_fallback(task_result: AgentTaskResult) -> str:
     if task_result.ok:
-        return f"已经弄好了，{task_result.goal.rstrip('。')}。"
+        return "已经处理好了。"
     failure = next((item for item in task_result.results if not item.ok), None)
     label = agent_failure_label(failure.error_type) if failure is not None else "执行失败"
-    return f"这次没能完成，卡在{label}。{agent_failure_next_step(failure)}"
+    if failure is not None and failure.error.strip():
+        detail = " ".join(failure.error.split())
+        if failure.error_type == "workspace_boundary" and ":" in detail:
+            detail = f"目标路径不在授权文件夹内：{detail.split(':', 1)[1].strip()}"
+        if len(detail) > 600:
+            detail = detail[:600].rstrip() + "…"
+        return f"这次没有完成。原因：{label}。详情：{detail}"
+    return f"这次没有完成，原因是{label}。{agent_failure_next_step(failure)}"
 
 
-def append_agent_artifact_links(message: str, task_result: AgentTaskResult) -> str:
-    if not task_result.artifacts:
-        return message.strip()
-    links = []
-    for artifact in task_result.artifacts:
-        label = artifact.path.replace("[", "\\[").replace("]", "\\]")
-        target = "lumina-folder://open?path=" + quote(artifact.path, safe="")
-        links.append(f"- [{label}]({target})")
-    return message.strip() + "\n\n文件路径（点击打开所在文件夹）：\n" + "\n".join(links)
+def append_agent_artifact_links(
+    message: str,
+    summary: TaskResultDisplaySummary,
+) -> str:
+    sections = [message.strip()]
+    links: list[str] = []
+    for artifact in summary.artifacts:
+        path = str(artifact.get("path") or "")
+        relative_path = str(artifact.get("relative_path") or "")
+        label_source = path or relative_path
+        if not label_source:
+            continue
+        label = label_source.replace("[", "\\[").replace("]", "\\]")
+        if path and not path.endswith("…"):
+            target = "lumina-folder://open?path=" + quote(path, safe="")
+            links.append(f"- [{label}]({target})")
+        else:
+            links.append(f"- {label}")
+    if links:
+        sections.append(
+            "文件路径（点击打开所在文件夹）：\n" + "\n".join(links)
+        )
+    omitted_labels = {
+        "results": "项执行结果",
+        "artifacts": "个文件变更",
+        "verification_checks": "项验证检查",
+        "request_items": "项任务请求明细",
+    }
+    omitted = [
+        f"{count}{omitted_labels[key]}"
+        for key, count in summary.omitted_count.items()
+        if count > 0 and key in omitted_labels
+    ]
+    if omitted:
+        sections.append(
+            "为避免聊天过长，本摘要未展开"
+            + "、".join(omitted)
+            + "；完整记录仍保留在任务历史中。"
+        )
+    return "\n\n".join(section for section in sections if section)

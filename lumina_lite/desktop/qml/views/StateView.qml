@@ -5,8 +5,8 @@ import "../components"
 
 OverlayShell {
     id: root
-    title: bridge.tr("main.turn_state.title")
-    subtitle: bridge.tr("main.turn_state.context")
+    title: bridge.system.tr("main.turn_state.title")
+    subtitle: bridge.system.tr("main.turn_state.context")
     glyph: "\uE9D9"
     contentItem: [
         Surface {
@@ -18,7 +18,7 @@ OverlayShell {
                 anchors.margins: 18
                 clip: true
                 TextArea {
-                    text: bridge.turnStateText
+                    text: bridge.agent.turnStateText
                     color: Theme.text
                     readOnly: true
                     selectByMouse: true

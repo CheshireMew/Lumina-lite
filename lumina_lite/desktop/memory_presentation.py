@@ -37,11 +37,12 @@ def memory_item_preview(text: str, *, limit: int = 120) -> str:
 def format_memory_snapshot(snapshot: dict[str, str], tr: TranslationFunction) -> str:
     sections = [
         (tr("memory.user_profile"), snapshot.get("user_profile", "")),
-        (tr("memory.character_profile"), snapshot.get("character_profile", "")),
-        (tr("memory.relationship_card"), snapshot.get("relationship_card", "")),
+        (tr("memory.character_state"), snapshot.get("character_state", "")),
+        (tr("memory.relationship_state"), snapshot.get("relationship_state", "")),
         (tr("memory.relationship_summary"), snapshot.get("relationship_summary", "")),
         (tr("memory.relationship"), snapshot.get("relationship", "")),
         (tr("memory.session_resume_hint"), snapshot.get("session_resume_hint", "")),
+        (tr("memory.open_loops"), snapshot.get("open_loops", "")),
         (tr("memory.recent_episodes"), snapshot.get("recent_episodes", "")),
         (tr("memory.episodes"), snapshot.get("episodes", "")),
     ]
@@ -82,7 +83,7 @@ def memory_status_label(status: str, tr: TranslationFunction | None = None) -> s
     return tr(key) if key and tr is not None else status
 
 
-def format_memory_item_detail(item: dict[str, str] | None, tr: TranslationFunction) -> str:
+def format_memory_item_detail(item: dict[str, object] | None, tr: TranslationFunction) -> str:
     if not item:
         return tr("memory.empty")
     content = str(item.get("content") or "").strip()
@@ -92,7 +93,20 @@ def format_memory_item_detail(item: dict[str, str] | None, tr: TranslationFuncti
         f"{tr('memory.item_category')}：{item.get('category', '')}",
         f"{tr('memory.item_status')}：{item.get('status', '')}",
         f"{tr('memory.item_source')}：{item.get('source', '')}",
+        f"{tr('memory.item_scope')}：{item.get('scope_kind', '')}",
+        f"{tr('memory.item_created_at')}：{item.get('created_at', '')}",
+        f"{tr('memory.item_updated_at')}：{item.get('updated_at', '')}",
     ]
+    evidence = item.get("evidence")
+    if isinstance(evidence, list) and evidence:
+        lines.append(
+            f"{tr('memory.item_evidence')}："
+            + ", ".join(
+                f"{value.get('turn_id', '')}:{value.get('role', '')}"
+                for value in evidence
+                if isinstance(value, dict)
+            )
+        )
     if episode_type:
         lines.append(f"{tr('memory.item_episode_type')}：{episode_type_label(episode_type, tr)}")
     explanation = str(item.get("explanation") or "").strip()
@@ -115,6 +129,8 @@ def format_memory_item_detail(item: dict[str, str] | None, tr: TranslationFuncti
 
 def episode_type_label(episode_type: str, tr: TranslationFunction) -> str:
     key = {
-        "common_experience": "memory.episode_type.common_experience",
+        "shared_experience": "memory.episode_type.shared_experience",
+        "milestone": "memory.episode_type.milestone",
+        "open_loop": "memory.episode_type.open_loop",
     }.get(episode_type)
     return tr(key) if key else episode_type

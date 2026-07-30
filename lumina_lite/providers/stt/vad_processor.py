@@ -5,6 +5,12 @@ from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast
 
+from lumina_lite.providers.stt.limits import (
+    MIN_SPEECH_FRAMES,
+    SUPPORTED_VAD_FRAME_DURATIONS_MS,
+    max_speech_frames,
+)
+
 try:
     import numpy as np
     _NUMPY_AVAILABLE = True
@@ -33,6 +39,7 @@ class _VoiceActivityDetector(Protocol):
 class VADResult:
     status: str
     audio_data: NDArray[np.float32] | None = None
+    end_reason: str = ""
 
 
 class VADProcessor:
@@ -49,14 +56,25 @@ class VADProcessor:
     ) -> None:
         if not _NUMPY_AVAILABLE:
             raise RuntimeError("numpy is required for VAD.")
+        if frame_duration_ms not in SUPPORTED_VAD_FRAME_DURATIONS_MS:
+            raise ValueError(
+                "frame_duration_ms must be 10, 20, or 30 milliseconds"
+            )
+        maximum_speech_frames = max_speech_frames(frame_duration_ms)
+        if not MIN_SPEECH_FRAMES <= min_speech_frames <= maximum_speech_frames:
+            raise ValueError(
+                "min_speech_frames must be between "
+                f"{MIN_SPEECH_FRAMES} and {maximum_speech_frames} "
+                f"for {frame_duration_ms}ms frames"
+            )
         self.sample_rate = sample_rate
         self.frame_duration_ms = frame_duration_ms
         self.frame_size = int(sample_rate * frame_duration_ms / 1000)
         self.window_size = window_size
         self.speech_start_threshold = max(0.1, min(1.0, speech_start_threshold))
         self.speech_end_threshold = self._normalize_end_threshold(speech_end_threshold)
-        self.min_speech_frames = max(5, min_speech_frames)
-        self.max_speech_frames = int(20 * 1000 / frame_duration_ms)
+        self.min_speech_frames = min_speech_frames
+        self.max_speech_frames = maximum_speech_frames
         self.vad: _VoiceActivityDetector | None = (
             cast(_VoiceActivityDetector, webrtcvad.Vad(max(0, min(3, aggressiveness))))
             if _WEBRTCVAD_AVAILABLE
@@ -128,12 +146,12 @@ class VADProcessor:
                 self.audio_frames.clear()
                 self.silence_frames = 0
                 return VADResult("silence")
-            return self._finish_speech()
+            return self._finish_speech(reason="trailing_silence")
 
         if self.is_speaking:
             self.audio_frames.append(array)
             if len(self.audio_frames) >= self.max_speech_frames:
-                return self._finish_speech()
+                return self._finish_speech(reason="max_duration")
             return VADResult("speech_continue")
 
         self.pre_buffer.append(array)
@@ -146,13 +164,13 @@ class VADProcessor:
         self.speech_buffer.clear()
         self.silence_frames = 0
 
-    def _finish_speech(self) -> VADResult:
+    def _finish_speech(self, *, reason: str) -> VADResult:
         self.is_speaking = False
         audio_data = np.concatenate(self.audio_frames) if self.audio_frames else np.array([])
         self.audio_frames.clear()
         self.speech_buffer.clear()
         self.silence_frames = 0
-        return VADResult("speech_end", audio_data)
+        return VADResult("speech_end", audio_data, end_reason=reason)
 
     def _normalize_end_threshold(self, value: float) -> float:
         min_threshold = (1 / self.window_size) + 0.001

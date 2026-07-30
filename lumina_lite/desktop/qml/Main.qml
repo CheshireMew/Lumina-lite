@@ -15,12 +15,39 @@ ApplicationWindow {
     minimumHeight: 620
     color: Theme.bg0
     flags: Qt.Window | Qt.FramelessWindowHint
-    property string overlay: bridge.setupWizardRequired ? "setup" : ""
+    property string overlay: ""
+    property var overlayStack: []
     property bool motionOpen: false
+
+    function showPrimaryOverlay(target) {
+        overlayStack = []
+        overlay = target
+    }
+
+    function pushOverlay(target) {
+        if (overlay.length > 0)
+            overlayStack = overlayStack.concat([overlay])
+        overlay = target
+    }
+
+    function closeOverlay() {
+        if (overlayStack.length > 0) {
+            const previous = overlayStack[overlayStack.length - 1]
+            overlayStack = overlayStack.slice(0, overlayStack.length - 1)
+            overlay = previous
+            return
+        }
+        overlay = ""
+    }
+
+    Component.onCompleted: {
+        if (bridge.settings.setupWizardRequired)
+            showPrimaryOverlay("setup")
+    }
 
     onClosing: close => {
         close.accepted = false
-        bridge.windowAction("hide")
+        bridge.system.windowAction("hide")
     }
 
     Rectangle {
@@ -35,7 +62,7 @@ ApplicationWindow {
     Image {
         id: customBackground
         anchors.fill: parent
-        source: bridge.backgroundSource
+        source: bridge.system.backgroundSource
         visible: source.toString().length > 0
         fillMode: Image.PreserveAspectCrop
         smooth: true
@@ -63,7 +90,7 @@ ApplicationWindow {
             anchors.rightMargin: 150
             acceptedButtons: Qt.LeftButton
             onPressed: window.startSystemMove()
-            onDoubleClicked: bridge.windowAction("maximize")
+            onDoubleClicked: bridge.system.windowAction("maximize")
         }
 
         Row {
@@ -76,9 +103,9 @@ ApplicationWindow {
                 color:"#20E8799A";border.width:1;border.color:"#45E8799A"
                 Text { anchors.centerIn:parent;text:"✦";color:Theme.accent;font.pixelSize:13 }
             }
-            Text { text:bridge.appName;color:Theme.text;font.family:Theme.font;font.pixelSize:13;font.weight:Font.DemiBold;anchors.verticalCenter:parent.verticalCenter }
+            Text { objectName:"appTitleText";text:bridge.system.appName;color:Theme.text;font.family:Theme.font;font.pixelSize:13;font.weight:Font.DemiBold;anchors.verticalCenter:parent.verticalCenter }
             Rectangle { width:1;height:14;color:Theme.border;anchors.verticalCenter:parent.verticalCenter }
-            Text { text:bridge.characterName;color:Theme.textMuted;font.family:Theme.font;font.pixelSize:11;anchors.verticalCenter:parent.verticalCenter }
+            Text { text:bridge.avatar.characterName;color:Theme.textMuted;font.family:Theme.font;font.pixelSize:11;anchors.verticalCenter:parent.verticalCenter }
         }
 
         Row {
@@ -87,15 +114,18 @@ ApplicationWindow {
             height: parent.height
             Repeater {
                 model: [
-                    {"glyph":"\uE921","action":"minimize"},
-                    {"glyph":"\uE922","action":"maximize"},
-                    {"glyph":"\uE8BB","action":"close"}
+                    {"glyph":"\uE921","action":"minimize","label":"main.window.minimize"},
+                    {"glyph":"\uE922","action":"maximize","label":"main.window.maximize"},
+                    {"glyph":"\uE8BB","action":"close","label":"main.window.close"}
                 ]
                 Button {
+                    id: windowControlButton
                     width:50;height:titleBar.height;padding:0;hoverEnabled:true
+                    Accessible.name: bridge.system.tr(modelData.label)
+                    Accessible.role: Accessible.Button
                     contentItem:Text{text:modelData.glyph;color:Theme.textMuted;font.family:Theme.iconFont;font.pixelSize:11;horizontalAlignment:Text.AlignHCenter;verticalAlignment:Text.AlignVCenter}
-                    background:Rectangle{color:parent.hovered?(modelData.action==="close"?"#B8D9475A":"#14FFFFFF"):"transparent"}
-                    onClicked:bridge.windowAction(modelData.action)
+                    background:Rectangle{color:windowControlButton.hovered?(modelData.action==="close"?"#B8D9475A":"#14FFFFFF"):"transparent"}
+                    onClicked:bridge.system.windowAction(modelData.action)
                 }
             }
         }
@@ -127,13 +157,13 @@ ApplicationWindow {
                 }
             }
             Rectangle { width:34;height:1;color:Theme.border;anchors.horizontalCenter:parent.horizontalCenter }
-            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE8BD";label:bridge.tr("main.conversation");selected:window.overlay==="";onClicked:window.overlay="" }
-            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE968";label:bridge.tr("main.ai_connections");selected:window.overlay==="connections";accentColor:Theme.mint;onClicked:window.overlay="connections" }
-            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE8F1";label:bridge.tr("main.memory");selected:window.overlay==="memory";accentColor:Theme.gold;onClicked:window.overlay="memory" }
-            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D9";label:bridge.tr("main.turn_state");selected:window.overlay==="state";accentColor:Theme.lavender;onClicked:window.overlay="state" }
-            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D2";label:bridge.tr("main.logs");selected:window.overlay==="logs";accentColor:Theme.mint;onClicked:window.overlay="logs" }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE8BD";label:bridge.system.tr("main.conversation");selected:window.overlay==="";onClicked:window.showPrimaryOverlay("") }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE968";label:bridge.system.tr("main.ai_connections");selected:window.overlay==="connections";accentColor:Theme.mint;onClicked:window.showPrimaryOverlay("connections") }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE8F1";label:bridge.system.tr("main.memory");selected:window.overlay==="memory";accentColor:Theme.gold;onClicked:window.showPrimaryOverlay("memory") }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D9";label:bridge.system.tr("main.turn_state");selected:window.overlay==="state";accentColor:Theme.lavender;onClicked:window.showPrimaryOverlay("state") }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D2";label:bridge.system.tr("main.logs");selected:window.overlay==="logs";accentColor:Theme.mint;onClicked:window.showPrimaryOverlay("logs") }
             Item { width:1;height:8 }
-            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D5";label:bridge.tr("main.motion");selected:window.motionOpen;accentColor:Theme.accent;onClicked:window.motionOpen=!window.motionOpen }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D5";label:bridge.system.tr("main.motion");selected:window.motionOpen;accentColor:Theme.accent;onClicked:window.motionOpen=!window.motionOpen }
         }
 
         IconButton {
@@ -141,9 +171,9 @@ ApplicationWindow {
             anchors.bottom: parent.bottom
             anchors.bottomMargin: 10
             glyph: "\uE713"
-            label: bridge.tr("main.settings")
+            label: bridge.system.tr("main.settings")
             selected: window.overlay === "settings"
-            onClicked: window.overlay = "settings"
+            onClicked: window.showPrimaryOverlay("settings")
         }
     }
 
@@ -162,12 +192,13 @@ ApplicationWindow {
             Layout.fillHeight: true
             Layout.preferredWidth: Math.max(310, (window.width - nav.width - 72) * 0.37)
             Layout.minimumWidth: 280
+            onRequestSettings: window.showPrimaryOverlay("settings")
         }
         ChatPane {
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.minimumWidth: 470
-            onRequestHistory: window.overlay = "history"
+            onRequestHistory: window.showPrimaryOverlay("history")
         }
     }
 
@@ -183,6 +214,7 @@ ApplicationWindow {
 
     Loader {
         id: overlayLoader
+        objectName: "overlayLoader"
         anchors.fill: parent
         z: 30
         active: window.overlay.length > 0
@@ -198,22 +230,22 @@ ApplicationWindow {
         }
     }
 
-    Component { id:settingsComponent; SettingsView { onCloseRequested:window.overlay=""; onSetupRequested:window.overlay="setup" } }
-    Component { id:connectionsComponent; ConnectionsView { onCloseRequested:window.overlay="" } }
-    Component { id:memoryComponent; MemoryView { onCloseRequested:window.overlay="" } }
-    Component { id:stateComponent; StateView { onCloseRequested:window.overlay="" } }
-    Component { id:logsComponent; LogView { onCloseRequested:window.overlay="" } }
-    Component { id:historyComponent; HistoryView { onCloseRequested:window.overlay="" } }
-    Component { id:setupComponent; SetupWizard { onCloseRequested:window.overlay=""; onOpenRequested:target => window.overlay=target } }
+    Component { id:settingsComponent; SettingsView { onCloseRequested:window.closeOverlay(); onSetupRequested:window.pushOverlay("setup") } }
+    Component { id:connectionsComponent; ConnectionsView { onCloseRequested:window.closeOverlay() } }
+    Component { id:memoryComponent; MemoryView { onCloseRequested:window.closeOverlay() } }
+    Component { id:stateComponent; StateView { onCloseRequested:window.closeOverlay() } }
+    Component { id:logsComponent; LogView { onCloseRequested:window.closeOverlay() } }
+    Component { id:historyComponent; HistoryView { onCloseRequested:window.closeOverlay() } }
+    Component { id:setupComponent; SetupWizard { onCloseRequested:window.closeOverlay(); onOpenRequested:target => window.pushOverlay(target) } }
 
     Toast {
         z: 50
         anchors.right: parent.right
         anchors.top: titleBar.bottom
         anchors.margins: 18
-        toastData: bridge.toast
+        toastData: bridge.system.toast
     }
-    PermissionDialog { anchors.fill:parent;z:60;prompt:bridge.permissionPrompt }
+    PermissionDialog { anchors.fill:parent;z:60;prompt:bridge.agent.permissionPrompt }
 
     Rectangle { x:0;y:0;width:5;height:parent.height;color:"transparent";z:100;MouseArea{anchors.fill:parent;cursorShape:Qt.SizeHorCursor;onPressed:window.startSystemResize(Qt.LeftEdge)} }
     Rectangle { anchors.right:parent.right;y:0;width:5;height:parent.height;color:"transparent";z:100;MouseArea{anchors.fill:parent;cursorShape:Qt.SizeHorCursor;onPressed:window.startSystemResize(Qt.RightEdge)} }

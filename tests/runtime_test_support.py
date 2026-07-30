@@ -9,48 +9,28 @@ from pathlib import Path
 from lumina_lite.assets import package_asset_path
 from lumina_lite.avatar.avatar_director import AvatarDirector
 from lumina_lite.avatar.manifest import load_avatar_manifest
-from lumina_lite.avatar.registry import list_avatar_characters, resolve_avatar_manifest_path
+from lumina_lite.avatar.registry import (
+    AvatarResolutionError,
+    list_avatar_options,
+    resolve_registered_avatar,
+    resolve_startup_avatar,
+)
 from lumina_lite.avatar.sprite_player import SpritePlayer
 from lumina_lite.companion.action_executor import ActionExecutor, ActionResult, AgentAction
+from lumina_lite.companion.agent_backend_claude import ClaudeCodeBackend
+from lumina_lite.companion.agent_backend_codex import CodexCliBackend
+from lumina_lite.companion.agent_backend_grok import GrokBuildBackend
+from lumina_lite.companion.agent_cli_protocol import default_agent_cli_argv
+from lumina_lite.companion.agent_models import AgentExecutionRequest
 from lumina_lite.companion.agent_results import AgentArtifact, AgentTaskResult
 from lumina_lite.companion.agent_runtime import (
-    AgentExecutionRequest,
     AgentRuntimeService,
-    ClaudeCodeBackend,
-    CodexCliBackend,
-    GrokBuildBackend,
     build_agent_backend,
-    default_agent_cli_argv,
 )
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.events import EventBus, EventType
-from lumina_lite.companion.iteration_controller import (
-    artifact_digest,
-    build_active_task,
-    build_iteration_status,
-    group_dirty_paths,
-    inspect_next_task_freshness,
-    load_next_task,
-    verify_iteration_artifact_chain,
-    write_active_task,
-    write_active_task_artifact,
-    write_artifact_chain_report,
-    write_iteration_status_report,
-    write_stabilization_report,
-)
-from lumina_lite.companion.project_iteration import (
-    IterationCheck,
-    action_result_status,
-    build_next_task,
-    default_lite_checks,
-    diagnose_iteration_result,
-    report_digest,
-    write_iteration_reports,
-    write_next_task,
-    write_next_task_artifact,
-    write_project_iteration_artifacts,
-)
 from lumina_lite.companion.runtime import CompanionRuntime
+from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
 from lumina_lite.companion.speech_pipeline import speech_chunks
 from lumina_lite.config.ai_connections import (
     get_provider_definition,
@@ -82,6 +62,44 @@ from lumina_lite.providers.stt.sensevoice import _clean_sensevoice_text, _prepar
 from lumina_lite.providers.stt.vad_processor import VADProcessor
 from lumina_lite.providers.tts.edge import _voice_tuning_for_style
 from lumina_lite.providers.tts.sapi import _sapi_rate_for_style
+from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
+from lumina_lite.tooling.iteration_controller import (
+    build_active_task,
+    build_iteration_status,
+    group_dirty_paths,
+    inspect_next_task_freshness,
+    load_next_task,
+    verify_iteration_artifact_chain,
+    write_active_task,
+    write_active_task_artifact,
+    write_artifact_chain_report,
+    write_iteration_status_report,
+    write_stabilization_report,
+)
+from lumina_lite.tooling.json_artifacts import json_digest
+from lumina_lite.tooling.project_iteration import (
+    IterationCheck,
+    ProjectIterationService,
+    action_result_status,
+    build_next_task,
+    default_lite_checks,
+    diagnose_iteration_result,
+    write_iteration_reports,
+    write_next_task,
+    write_next_task_artifact,
+    write_project_iteration_artifacts,
+)
+
+
+def request_and_wait_for_runtime_shutdown(
+    runtime: CompanionRuntime,
+    *,
+    timeout_ms: int = 5_000,
+) -> ShutdownReport:
+    runtime.request_shutdown()
+    return runtime.wait_for_shutdown(
+        ShutdownDeadline.after_milliseconds(timeout_ms)
+    )
 
 
 def _pack(user_message: str):
@@ -89,7 +107,6 @@ def _pack(user_message: str):
 
     return ContextPack(
         user_message=user_message,
-        user_profile_context="互动偏好：\n- 用户喜欢中文。",
     )
 
 class FakeTTSProvider:
@@ -170,6 +187,7 @@ def role_envelope_for(
     task: dict[str, object] | None = None,
     task_control: dict[str, object] | None = None,
     uncertain_points: list[str] | None = None,
+    memory_intent: dict[str, object] | None = None,
 ) -> str:
     if str(getattr(pack, "request_purpose", "")) not in {
         "conversation_turn",
@@ -185,6 +203,12 @@ def role_envelope_for(
     if forced_act:
         route = "runtime_event"
         dialogue_act = forced_act
+    user_need = "action" if route in {"task", "clarify", "task_control", "runtime_event"} else "discussion"
+    response_mode = {
+        "task": "acknowledge",
+        "clarify": "clarify",
+        "runtime_event": "answer" if dialogue_act == "task_result" else "clarify",
+    }.get(route, "answer")
     runtime_sources = role_context.get("sources", {}).get("runtime_facts", [])
     runtime_refs = [
         str(item.get("id") or "")
@@ -200,16 +224,17 @@ def role_envelope_for(
         {
             "route": route,
             "dialogue_act": dialogue_act,
-            "scene": "当前消息正在等待回应",
-            "user_intent": "获得与当前消息相符的回应",
-            "response_strategy": "直接回应当前消息",
+            "user_need": user_need,
+            "response_mode": response_mode,
             "speech": speech,
             "affect": affect,
-            "stance": {},
-            "relationship_observation": {},
             "grounding": {
                 "claims": (
-                    [{"text": "本轮所回应的信息", "source_refs": source_refs}]
+                    [{
+                        "kind": "runtime" if forced_act or route == "task_control" else "conversation",
+                        "text": "本轮所回应的信息",
+                        "source_refs": source_refs,
+                    }]
                     if source_refs
                     else []
                 ),
@@ -217,6 +242,7 @@ def role_envelope_for(
             },
             "task": task,
             "task_control": task_control,
+            "memory_intent": memory_intent,
         },
         ensure_ascii=False,
     )
@@ -233,8 +259,8 @@ class BrokenLLMProvider(NoopLLMRequestLifecycle):
         yield ""
 
 
-class MemoryCuratorLLMProvider(NoopLLMRequestLifecycle):
-    provider_id = "memory_curator_test"
+class ConversationCuratorLLMProvider(NoopLLMRequestLifecycle):
+    provider_id = "conversation_curator_test"
     context_window_tokens = 16_384
     max_output_tokens = 2_048
 
@@ -258,13 +284,13 @@ class MemoryBatchRuntimeLLMProvider(NoopLLMRequestLifecycle):
     context_window_tokens = 16_384
     max_output_tokens = 2_048
 
-    def __init__(self, curator_response: str = '{"operations":[]}') -> None:
+    def __init__(self, curator_response: str = '{"memory_operations":[],"role_observations":[],"tendency_operations":[]}') -> None:
         self.curator_response = curator_response
         self.curator_packs = []
 
     def generate_reply(self, context, pack) -> str:
         del context
-        if "长期记忆整理器" not in pack.system_prompt:
+        if "唯一的后台对话整理器" not in pack.system_prompt:
             return role_envelope_for(pack, "我在。")
         self.curator_packs.append(pack)
         return self.curator_response
@@ -277,22 +303,17 @@ class MemoryBatchRuntimeLLMProvider(NoopLLMRequestLifecycle):
 class CompanionStateCaptureLLMProvider(NoopLLMRequestLifecycle):
     provider_id = "companion_state_capture"
 
-    def __init__(self) -> None:
+    def __init__(self, *, affect: str = "neutral") -> None:
         self.last_companion_state: str | None = None
-        self.last_relationship_context: str | None = None
-        self.last_capability_boundary: str | None = None
+        self.affect = affect
 
     def generate_reply(self, context, pack) -> str:
         self.last_companion_state = pack.companion_state
-        self.last_relationship_context = pack.relationship_context
-        self.last_capability_boundary = pack.capability_boundary
-        return role_envelope_for(pack, "我在。")
+        return role_envelope_for(pack, "我在。", affect=self.affect)
 
     def stream_reply(self, context, pack):
         self.last_companion_state = pack.companion_state
-        self.last_relationship_context = pack.relationship_context
-        self.last_capability_boundary = pack.capability_boundary
-        yield "我在。"
+        yield role_envelope_for(pack, "我在。", affect=self.affect)
 
 class TurnEnvelopeLLMProvider(NoopLLMRequestLifecycle):
     provider_id = "turn_envelope_test"
@@ -306,19 +327,21 @@ class TurnEnvelopeLLMProvider(NoopLLMRequestLifecycle):
         result_reply: str = "任务处理好了。",
         chat_reply: str = "普通聊天回复。",
         role_kind: str = "chat",
+        chat_affect: str = "neutral",
     ) -> None:
         self.decision = decision
         self.result_reply = result_reply
         self.chat_reply = chat_reply
         self.role_kind = role_kind
+        self.chat_affect = chat_affect
         self.decision_packs = []
         self.result_packs = []
         self.chat_packs = []
 
     def generate_reply(self, context, pack) -> str:
         del context
-        if "长期记忆整理器" in pack.system_prompt:
-            return '{"operations":[]}'
+        if "唯一的后台对话整理器" in pack.system_prompt:
+            return '{"memory_operations":[],"role_observations":[],"tendency_operations":[]}'
         if pack.request_purpose == "runtime_event_turn":
             self.result_packs.append(pack)
             return role_envelope_for(pack, self.result_reply, affect="happy")
@@ -333,7 +356,7 @@ class TurnEnvelopeLLMProvider(NoopLLMRequestLifecycle):
             self.decision_packs.append(pack)
         else:
             self.chat_packs.append(pack)
-            return role_envelope_for(pack, self.chat_reply)
+            return role_envelope_for(pack, self.chat_reply, affect=self.chat_affect)
         if isinstance(self.decision, str):
             return self.decision
         route = str(self.decision.get("route") or "conversation")
@@ -350,6 +373,7 @@ class TurnEnvelopeLLMProvider(NoopLLMRequestLifecycle):
         return role_envelope_for(
             pack,
             speech,
+            affect=self.chat_affect,
             route=route,
             dialogue_act=act,
             task=self.decision.get("task") if isinstance(self.decision.get("task"), dict) else None,

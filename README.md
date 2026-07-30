@@ -45,9 +45,11 @@ Lite 主线不做 Vision 和 embedding。视觉、多模态理解、向量库和
 - `lumina_lite/`：Python 原生应用基座。
 - `CompanionRuntime`：伴侣行为唯一入口。
 - `RoleHarness`：用户可见角色语言的唯一生成边界，统一处理身份、角色状态、事实证据、场景契约与输出门禁。设计真源见 [docs/role-harness.md](docs/role-harness.md)。
-- `CompanionTurnAssessment`：每轮对话的运行时情绪、记忆动作与角色动作信号，不参与角色提示词拼装。
+- `ConversationTurnEnvelope`：一次结构化调用同时返回路由、场景、事实来源、角色台词、affect 和可选任务说明。
+- `RoleStateStore`：角色特质与关系数值的 Markdown 真源，与长期事实记忆分开。
+- `TurnRepository`：只负责把完成回合写入 Markdown 历史。
 - `AvatarWindow`：透明角色窗口基座。
-- `avatar registry`：扫描 `assets/characters/*/avatar.json`，支持用户切换人物形象。
+- `avatar registry`：扫描 `assets/avatars/*/avatar.json`，支持用户切换人物形象。
 - `QmlControlWindow`：Qt Quick/QML 聊天控制台，设置、连接、记忆、历史与回合状态共用同一套主题和组件。
 - `MarkdownMemoryStore`：Markdown 记忆真源。
 - `OpenAICompatibleLLMProvider`：由已绑定聊天连接驱动的远程 LLM provider。
@@ -65,7 +67,7 @@ Lite 主线不做 Vision 和 embedding。视觉、多模态理解、向量库和
 lumina_lite/
   main.py
   desktop/      PySide6 桌面壳、Python/QML 桥接、Qt Quick 界面与托盘
-  companion/    CompanionRuntime、TurnService、Agent 任务、事件
+  companion/    CompanionRuntime、RoleHarness、Agent 任务、事件与历史仓储
   avatar/       图片帧角色基座
   memory/       Markdown 记忆、结构化检索
   providers/    LLM/STT/TTS provider
@@ -91,21 +93,16 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_lite_env.ps1
 
 ## 配置 LLM
 
-默认 provider 是 Pollinations，走原来的免 key 匿名接口：
+内置 Pollinations 连接只代表“免费、匿名、无需 API Key”的默认聊天能力，不会被改成需要登录或密钥的同名服务。Lumina 当前使用 Pollinations 仍可匿名调用的文本接口；如果这条匿名入口以后不可用，应用会在能力状态和界面里明确显示不可用，不会静默切换到需要密钥、登录或付费的接口。
 
-```text
-https://text.pollinations.ai/openai
-```
-
-默认模型是 `openai-fast`，不填 key 也能直接发送文本消息。
-
-如果你要切到带 key 的兼容接口，可以用环境变量提供 key：
+要使用远程聊天，请在“神经链接”里新增 OpenAI 兼容连接并绑定为聊天连接。密钥可以保存在该连接中；也可以用环境变量注入，但必须同时绑定准确的 `profile_id`，避免把一个服务商的密钥误发给另一个服务商：
 
 ```powershell
+$env:LUMINA_LITE_LLM_PROFILE_ID="保存连接时生成的 profile_id"
 $env:LUMINA_LITE_LLM_API_KEY="your_api_key_here"
 ```
 
-也可以复制并编辑：
+配置文件可以从示例复制：
 
 ```powershell
 Copy-Item config\lumina-lite.example.toml config\lumina-lite.toml
@@ -117,13 +114,13 @@ Copy-Item config\lumina-lite.example.toml config\lumina-lite.toml
 
 Windows SAPI 仍可在设置里选择为 `sapi`，它不需要网络，但声音比较像系统朗读。
 
-当前语音播放是同步的，但运行在后台对话线程里，不会卡住 Qt 主界面。后续如果迁入更重的 TTS，再放入独立 worker。
+语音合成与播放由独立 TTS 队列处理，不阻塞 Qt 主线程，也不决定聊天回合是否已经完成。
 
 ## 语音输入
 
 默认 STT provider 是 `sensevoice`。麦克风按钮会启动本机麦克风采集，VAD 检测到一句话结束后交给 SenseVoice 转写，转写文本会走同一个 `CompanionRuntime` 聊天入口。
 
-首次使用时如果缺少模型，SenseVoice 模型会下载到项目目录下：
+首次使用前，设置向导或语音设置页会明确显示模型大小和准备状态；只有用户点击下载后才在后台准备模型，并显示进度。模型没有准备好时，麦克风入口会直接给出引导，不会用第一次录音偷偷触发大文件下载。模型与可续传的临时下载保存在：
 
 ```text
 data/models/sense-voice/
@@ -141,23 +138,25 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_lite_env.ps1
 
 Lumina Lite 不是只负责闲聊的聊天窗口。当前和后续的能力重点都是 Agent 级任务执行：理解用户目标、拆解步骤、调用本地工具、读写项目文件、执行脚本、整理结果，并把稳定偏好和任务事实沉淀到 Markdown 记忆。
 
-Agent 能力必须进入同一个 `CompanionRuntime`，不能新增第二套聊天入口。runtime 只连接统一的 CLI 执行服务；`lumina_agent`、`claude_code`、`codex_cli`、`grok_build` 都由 CLI 注册表管理。详细边界见 [docs/agent-cli-architecture.md](docs/agent-cli-architecture.md)。
+Agent 能力必须进入同一个 `CompanionRuntime`，不能新增第二套聊天入口。runtime 通过统一后端门面连接 `lumina_cli`、`claude_code`、`codex_cli` 和 `grok_build`；旧 Pi 后端不再注册，也不再出现在配置入口。详细边界见 [docs/agent-cli-architecture.md](docs/agent-cli-architecture.md)。
 
 ### 陪伴模式与任务模式
 
 Lumina Lite 默认运行在陪伴模式。陪伴模式只负责对话、记忆和语音交互，不读写用户项目文件，不执行本地命令，也不尝试替用户修改文件。
 
-任务模式必须由用户明确开启。开启后，用户仍然从同一个聊天入口输入需求。任务路由器只根据当前消息、最近对话和 Runtime 任务快照返回结构化 `TurnDecision`，区分普通聊天、需要追问、本地任务和已有任务控制；它不接收角色状态，也不生成用户可见台词。只有 `route = task` 才创建新任务，`route = task_control` 负责查询进度、取消、排队追加任务或回答当前授权问题。陪伴模式完全跳过任务路由器。
+任务模式必须由用户明确开启。开启后，用户仍然从同一个聊天入口输入需求。`RoleHarness` 的一次结构化调用返回 `ConversationTurnEnvelope`，同时区分普通聊天、澄清、本地任务和已有任务控制，并生成本轮唯一角色台词。只有 `route = task` 才创建新任务，`route = task_control` 负责查询进度、取消、排队追加任务或回答当前授权问题。
 
-这个判断不依赖本地关键词路由。任务路由器生成包含目标、完整说明、相关上下文、约束和预期产物的 `TaskBrief`；`RoleHarness` 再根据结构化场景生成第一次角色回复。回复显示并写入历史后，聊天回合立即结束，`AgentTaskManager` 在独立后台线程中把纯 `TaskBrief` 交给所选执行 CLI，因此长任务期间仍可继续聊天。CLI 完成后，真实结果以有界 Runtime facts 返回 `RoleHarness`，生成第二次异步角色回复。角色身份、性格和关系状态不会进入 CLI，CLI 计划和调试事件也不会插入聊天正文。
+这个判断不依赖本地关键词路由。Envelope 内的 `TaskBrief` 包含目标、完整说明、相关上下文、约束和预期产物。回复显示并写入历史后，聊天回合立即结束，`AgentTaskManager` 在独立后台线程中把纯 `TaskBrief` 交给所选执行 CLI，因此长任务期间仍可继续聊天。CLI 完成后，真实结果以有界 Runtime facts 返回 `RoleHarness`，生成第二次异步角色回复。角色身份、性格和关系状态不会进入 CLI，CLI 计划和调试事件也不会插入聊天正文。
 
 任务模式需要一个明确的授权文件夹。执行 CLI 只能修改这个文件夹里面的内容；写入、删除、移动、生成文件、运行会产生文件变化的命令，都必须限制在这个授权文件夹内。授权文件夹外的内容不能被修改。
 
-所有执行 CLI 必须以授权文件夹作为工作目录，并通过 Lumina 的统一事件和结果格式回到对应 `task_id`。内置能力已经外置成 `lumina_lite.agent_cli` 子进程；Claude Code 使用 stream-json 的 `control_request/control_response`，Codex 使用 `codex app-server --stdio` JSON-RPC。stdout JSON、stderr、文本增量和真实工具权限请求会先归一成 Lumina 事件；桌面 UI 或 `task_control/respond_permission` 收到用户选择后，会通过 `CompanionRuntime.answer_agent_permission()` 把答案写回 CLI 协议。
+所有执行 CLI 必须以授权文件夹作为工作目录，并通过 Lumina 的统一事件和结果格式回到对应 `task_id`。`lumina_cli` 通过 `lumina.agent.v2` JSON-RPC 把任务真源交给 Lumina CLI 后台服务；初始化会校验协议、运行时身份和 `0.2.0` 版本，Lite 只保存任务投影和界面状态。模型 provider 定义与 API Key 分开临时传入原生 Agent，凭据不进入 SQLite、配置文件或命令行。Lite 断开时需要凭据的任务进入 `waiting_client`，重连并再次提供凭据后继续。Claude Code 使用 stream-json 的 `control_request/control_response`，Codex 使用 `codex app-server --stdio` JSON-RPC，Grok Build 使用 ACP；这三个外部 CLI 仍由 Lite 本地任务服务持有。同一个任务只能有一个所有者。stdout JSON、stderr、文本增量和真实工具权限请求会先归一成 Lumina 事件；桌面 UI 或 `task_control/respond_permission` 收到用户选择后，会通过 `CompanionRuntime.answer_agent_permission()` 把答案写回对应后端协议。
 
 Agent CLI 可用性通过 `CompanionRuntime.capability_snapshot()["agent"]` 暴露。程序按注册表自动检测路径；UI 不接受 CLI 路径或任意启动参数。未安装的外部 CLI 会显示安装入口。
 
-模型服务商资料统一保存在 `[ai]`：内置定义提供协议端点和默认模型，用户资料只保存 API Key 与必要的模型覆盖。聊天绑定和执行绑定分别引用 profile ID。执行绑定再选择 CLI 与 `account` / `api` 模型来源；各 CLI 适配器负责把同一份服务商资料翻译成自己的环境变量和参数，这些桥接细节不进入 UI。
+模型服务商资料统一保存在 `[ai]`：内置定义提供协议端点、`execution_api` 和默认模型，用户资料只保存 API Key 与必要的模型覆盖。`execution_api` 明确区分 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages；Codex API 模式只会显示 Responses 连接，Grok Build 只接受 xAI Responses 连接，Lumina CLI 则按连接声明的实际协议执行。聊天绑定和执行绑定分别引用 profile ID。执行绑定再选择 CLI 与 `account` / `api` 模型来源；各 CLI 适配器负责把同一份服务商资料翻译成自己的原生协议。
+
+兼容范围只包括注册表中有完整适配器和测试的 Lumina CLI、Claude Code、Codex CLI、Grok Build。项目不会因为某个任意 CLI 能启动就宣称兼容；新增 CLI 必须实现任务输入、权限、事件、取消和结果验证的完整边界。
 
 聊天输入支持少量产品级 slash 命令：`/chat` 切回陪伴模式，`/agent` 或 `/task` 切到任务模式，`/permission plan|edit|auto` 切换 CLI 权限模式，`/help` 查看命令。任务型快捷命令是 `/read`、`/write`、`/list`、`/delete`、`/move`，都进入同一个 `CompanionRuntime`。读取可以访问授权文件夹外的参考文件；创建、修改、移动、删除和命令执行只能留在授权文件夹内。
 
@@ -165,7 +164,7 @@ Agent 生命周期由 `AgentTaskManager` 统一管理，执行事实由唯一 `A
 
 这条规则是产品边界，不是安全营销。它的目的很简单：用户平时得到的是普通聊天体验；需要 AI 做事时，用户能清楚知道 AI 可以动哪里、不能动哪里。
 
-当前已建立项目自动化迭代检查入口：`CompanionRuntime.run_project_iteration_checks()`。默认检查包括工作区快照、Python 编译、Lite runtime 测试、Qt offscreen 桌面烟测、旧 Vision/embedding 运行时残留扫描、文档边界扫描，以及 PyInstaller 打包检查。检查也通过当前统一 CLI 执行边界逐项运行，不再保留第二套内部工具 runtime。结果会写入 Markdown 记忆，作为后续迭代上下文。
+项目自动化迭代检查是独立开发脚本，不属于聊天运行时。`scripts/run_lite_iteration_checks.py` 直接创建 `ProjectIterationService`，执行工作区快照、Python 编译、Lite runtime 测试、Qt offscreen 桌面烟测和架构残留扫描，并生成可追溯报告。它不会进入 `CompanionRuntime`、伪装成聊天任务或写入伴侣记忆。
 
 `npm run iterate` 是主入口：它会顺序生成检查报告、下一轮任务、当前 active task 和工作区稳定化报告。`next_task.json` 会记录 source report 路径、生成时间和 digest；`active_task.json` 和 `stabilization_report.json` 会继续记录上游 task/report digest。生成完成后会自动校验 `artifact_chain_ok`。`npm run continue` 只用于在已有 `next_task.json` 的基础上重新生成 active task 和稳定化报告；如果 `next_task.json` 落后于 `latest.json`、指向另一份 report，或 digest 对不上，它会拒绝继续，避免基于过期交接文件推进。
 
@@ -230,7 +229,7 @@ data_dir = "./data"
 
 [agent]
 mode = "chat"
-cli_id = "lumina_agent"
+cli_id = "lumina_cli"
 auth_mode = "api"
 permission_mode = "plan"
 workspace_root = "agent-workspace"
@@ -258,17 +257,17 @@ execution_profile_id = ""
 当前默认人物是夜希：
 
 ```text
-lumina_lite/assets/characters/yexi/avatar.json
-lumina_lite/assets/characters/yexi/idle/
+lumina_lite/assets/avatars/yexi/avatar.json
+lumina_lite/assets/avatars/yexi/idle/
 ```
 
 用户可以在设置页 `Character` tab 切换人物，保存后立即生效。新增人物时，把人物目录放到：
 
 ```text
-lumina_lite/assets/characters/<character_id>/
+lumina_lite/assets/avatars/<avatar_id>/
 ```
 
-并提供 `avatar.json`。详细规则见 [docs/avatar-character-switching.md](docs/avatar-character-switching.md)。
+并提供 `avatar.json`。详细规则见 [docs/avatar-appearance-switching.md](docs/avatar-appearance-switching.md)。
 
 ## 启动
 
@@ -289,16 +288,17 @@ npm start
 开发 smoke test：
 
 ```powershell
-$env:QT_QPA_PLATFORM="offscreen"
-$env:LUMINA_LITE_SMOKE_MS="300"
-.\.venv-lite\Scripts\python.exe -m lumina_lite.main
+.\.venv-lite\Scripts\python.exe -m lumina_lite.smoke
 ```
+
+该入口会把配置和数据固定隔离到 `outputs/smoke/`，并关闭 STT、TTS 与 Agent
+执行，避免开发检查读写用户配置或误触发外部服务。
 
 ## 测试
 
 ```powershell
-python -m compileall -q lumina_lite
-python -m pytest tests\test_lumina_lite_runtime.py -q
+.\.venv-lite\Scripts\python.exe -m compileall -q lumina_lite
+powershell -ExecutionPolicy Bypass -File scripts\test_lite.ps1
 ```
 
 ## 打包
@@ -320,9 +320,10 @@ npm run build
 dist_lite/LuminaLite/LuminaLite.exe
 ```
 
-打包产物 smoke test：
+构建脚本会在校验 Qt 运行时边界后自动启动一次打包产物 smoke test。需要手动复查时：
 
 ```powershell
+$env:LUMINA_LITE_CONFIG_PATH=(Resolve-Path .\build_lite\packaged-smoke\lumina-lite.toml)
 $env:QT_QPA_PLATFORM="offscreen"
 $env:LUMINA_LITE_SMOKE_MS="300"
 .\dist_lite\LuminaLite\LuminaLite.exe

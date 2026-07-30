@@ -4,6 +4,7 @@ import "../Theme.js" as Theme
 
 Surface {
     id: root
+    signal requestSettings()
     elevated: true
     clip: true
     property real avatarScale: 1.0
@@ -58,17 +59,17 @@ Surface {
     }
 
     Component.onCompleted: {
-        const state = bridge.avatarView()
+        const state = bridge.avatar.avatarView()
         avatarScale = state.scale || 1.0
         avatarX = state.offset_x || 0
         avatarY = state.offset_y || 0
-        queueFrame(bridge.avatarSource, bridge.avatarMotion)
+        queueFrame(bridge.avatar.avatarSource, bridge.avatar.avatarMotion)
     }
 
     Connections {
-        target: bridge
-        function onAvatarFrameChanged() {
-            root.queueFrame(bridge.avatarSource, bridge.avatarMotion)
+        target: bridge.avatar
+        function onFrameChanged() {
+            root.queueFrame(bridge.avatar.avatarSource, bridge.avatar.avatarMotion)
         }
     }
 
@@ -118,8 +119,8 @@ Surface {
         transform: [
             Translate { x: root.avatarX; y: root.avatarY },
             Scale {
-                origin.x: avatarLayer.width * bridge.avatarAnchorX
-                origin.y: avatarLayer.height * bridge.avatarAnchorY
+                origin.x: avatarLayer.width * bridge.avatar.avatarAnchorX
+                origin.y: avatarLayer.height * bridge.avatar.avatarAnchorY
                 xScale: root.avatarScale
                 yScale: root.avatarScale
             }
@@ -190,17 +191,17 @@ Surface {
             root.avatarX = originX + mouse.x - startX
             root.avatarY = originY + mouse.y - startY
         }
-        onReleased: bridge.saveAvatarView(root.avatarX, root.avatarY, root.avatarScale)
+        onReleased: bridge.avatar.saveAvatarView(root.avatarX, root.avatarY, root.avatarScale)
         onDoubleClicked: {
             root.avatarX = 0
             root.avatarY = 0
             root.avatarScale = 1
-            bridge.saveAvatarView(0, 0, 1)
+            bridge.avatar.saveAvatarView(0, 0, 1)
         }
         onWheel: wheel => {
             const factor = wheel.angleDelta.y > 0 ? 1.08 : 0.925
             root.avatarScale = Math.max(0.55, Math.min(2.4, root.avatarScale * factor))
-            bridge.saveAvatarView(root.avatarX, root.avatarY, root.avatarScale)
+            bridge.avatar.saveAvatarView(root.avatarX, root.avatarY, root.avatarScale)
         }
     }
 
@@ -211,7 +212,7 @@ Surface {
         anchors.topMargin: 18
         spacing: 5
         Text {
-            text: bridge.characterName
+            text: bridge.avatar.characterName
             color: Theme.text
             font.family: Theme.font
             font.pixelSize: 18
@@ -221,11 +222,11 @@ Surface {
             spacing: 7
             Rectangle {
                 width: 7; height: 7; radius: 4
-                color: Theme.statusColor(bridge.statusKind)
+                color: Theme.statusColor(bridge.conversation.statusKind)
                 anchors.verticalCenter: parent.verticalCenter
             }
             Text {
-                text: bridge.avatarMotion + " · " + bridge.statusText
+                text: bridge.avatar.avatarMotion + " · " + bridge.conversation.statusText
                 color: Theme.textMuted
                 font.family: Theme.font
                 font.pixelSize: 11
@@ -238,13 +239,99 @@ Surface {
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.margins: 18
-        text: bridge.agentMode ? bridge.tr("main.mode.agent") : bridge.tr("main.mode.chat")
-        subtle: !bridge.agentMode
-        enabled: !bridge.turnRunning
+        text: bridge.agent.agentMode ? bridge.system.tr("main.mode.agent") : bridge.system.tr("main.mode.chat")
+        subtle: !bridge.agent.agentMode
+        enabled: !bridge.conversation.turnRunning
         implicitHeight: 34
         implicitWidth: Math.max(104, contentItem.implicitWidth + 28)
-        onClicked: bridge.toggleTaskMode()
+        onClicked: bridge.agent.toggleTaskMode()
         ToolTip.visible: hovered
-        ToolTip.text: bridge.agentMode ? bridge.tr("main.mode.agent.tooltip") : bridge.tr("main.mode.chat.tooltip")
+        ToolTip.text: bridge.agent.agentMode ? bridge.system.tr("main.mode.agent.tooltip") : bridge.system.tr("main.mode.chat.tooltip")
+    }
+
+    Surface {
+        objectName: "avatarSelectionRecoveryCard"
+        z: 12
+        visible: bridge.avatar.avatarSelectionRecoveryRequired
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: avatarViewRecoveryCard.visible
+                        ? avatarViewRecoveryCard.top : parent.bottom
+        anchors.leftMargin: 16
+        anchors.rightMargin: 16
+        anchors.bottomMargin: avatarViewRecoveryCard.visible ? 8 : 16
+        height: avatarSelectionRecoveryContent.implicitHeight + 24
+        surfaceColor: "#F02A1C24"
+        border.color: Theme.gold
+
+        Column {
+            id: avatarSelectionRecoveryContent
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: 12
+            spacing: 8
+
+            Text {
+                objectName: "avatarSelectionRecoveryText"
+                width: parent.width
+                text: bridge.avatar.avatarSelectionRecoveryText
+                color: Theme.text
+                font.family: Theme.font
+                font.pixelSize: 11
+                wrapMode: Text.Wrap
+            }
+            PrimaryButton {
+                objectName: "openAvatarRecoverySettingsButton"
+                text: bridge.system.tr(
+                    "main.avatar_selection_recovery.open_settings"
+                )
+                onClicked: root.requestSettings()
+            }
+        }
+    }
+
+    Surface {
+        id: avatarViewRecoveryCard
+        objectName: "avatarViewRecoveryCard"
+        z: 12
+        visible: bridge.avatar.avatarViewStateAttentionRequired
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 16
+        height: avatarViewRecoveryContent.implicitHeight + 24
+        surfaceColor: "#F02A1C24"
+        border.color: Theme.danger
+
+        Column {
+            id: avatarViewRecoveryContent
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: 12
+            spacing: 8
+
+            Text {
+                objectName: "avatarViewRecoveryText"
+                width: parent.width
+                text: bridge.avatar.avatarViewStateError
+                color: Theme.text
+                font.family: Theme.font
+                font.pixelSize: 11
+                wrapMode: Text.Wrap
+            }
+            PrimaryButton {
+                objectName: "recoverAvatarViewButton"
+                visible: bridge.avatar.avatarViewRecoveryRequired
+                text: bridge.system.tr("main.avatar_view_state.recover")
+                danger: true
+                onClicked: bridge.avatar.recoverAvatarViewState(
+                    root.avatarX,
+                    root.avatarY,
+                    root.avatarScale
+                )
+            }
+        }
     }
 }

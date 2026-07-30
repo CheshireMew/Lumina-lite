@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import deque
@@ -8,17 +9,29 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from lumina_lite.companion.agent_results import AgentTaskResult
+from lumina_lite.companion.agent_task_store import (
+    AgentTaskStore,
+    same_workspace,
+)
 from lumina_lite.companion.events import EventBus, EventType, RuntimeEvent
+from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
 
-TERMINAL_TASK_STATUSES = {"completed", "failed", "cancelled"}
+TERMINAL_TASK_STATUSES = {"completed", "failed", "cancelled", "interrupted"}
 ACTIVE_TASK_STATUSES = {
+    "reserved",
     "queued",
     "running",
     "waiting_permission",
     "cancelling",
     "finalizing",
 }
-MAX_RETAINED_TERMINAL_TASKS = 64
+MAX_PENDING_AGENT_TASKS = 32
+
+logger = logging.getLogger("lumina_lite.runtime.agent_task_manager")
+
+
+class AgentTaskQueueFullError(RuntimeError):
+    """Raised before persistence when all pending task slots are occupied."""
 
 
 @dataclass(frozen=True)
@@ -27,14 +40,21 @@ class AgentTaskWork:
     goal: str
     runner: Callable[[], AgentTaskResult]
     on_finished: Callable[[AgentTaskResult], None]
+    retry_of: str = ""
+    origin_turn_id: str = ""
+    task_brief: dict[str, object] = field(default_factory=dict)
+    workspace_root: str = ""
+    cli_id: str = ""
+    permission_mode: str = ""
 
 
 @dataclass
 class _ManagedAgentTask:
     work: AgentTaskWork
-    status: str = "queued"
-    stage: str = "等待执行"
+    status: str = "reserved"
+    stage: str = "正在接收"
     detail: str = ""
+    presentation_error: str = ""
     created_at: float = field(default_factory=time.time)
     started_at: float = 0.0
     updated_at: float = field(default_factory=time.time)
@@ -43,6 +63,12 @@ class _ManagedAgentTask:
     permission_question_id: str = ""
     permission_options: tuple[str, ...] = ()
     last_stream_publish_at: float = 0.0
+    result_summary: str = ""
+    error: str = ""
+    artifacts: list[dict[str, object]] = field(default_factory=list)
+    execution_ok: bool | None = None
+    presentation_claimed: bool = False
+    presentation_committed: bool = False
 
 
 class AgentTaskManager:
@@ -53,9 +79,11 @@ class AgentTaskManager:
         *,
         events: EventBus,
         cancel_active_execution: Callable[[], bool],
+        store: AgentTaskStore,
     ) -> None:
         self._events = events
         self._cancel_active_execution = cancel_active_execution
+        self._store = store
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
         self._tasks: dict[str, _ManagedAgentTask] = {}
@@ -66,36 +94,128 @@ class AgentTaskManager:
         self._events.subscribe(self.observe_runtime_event)
 
     def submit(self, work: AgentTaskWork) -> dict[str, object]:
+        self.reserve(work)
+        try:
+            return self.activate(work.task_id)
+        except Exception as exc:
+            self.abort_reservation(
+                work.task_id,
+                detail=str(exc).strip() or type(exc).__name__,
+            )
+            raise
+
+    def reserve(self, work: AgentTaskWork) -> dict[str, object]:
+        """Durably reserve an id without making the task executable."""
+
         with self._condition:
             if self._shutdown:
                 raise RuntimeError("Agent task manager is shut down.")
-            self._prune_terminal_tasks_locked()
-            if work.task_id in self._tasks:
+            if (
+                work.task_id in self._tasks
+                or self._store.get(work.task_id) is not None
+            ):
                 raise ValueError(f"Duplicate Agent task id: {work.task_id}")
+            if self._pending_count_locked() >= MAX_PENDING_AGENT_TASKS:
+                raise AgentTaskQueueFullError(
+                    "后台任务队列已满，最多可等待 "
+                    f"{MAX_PENDING_AGENT_TASKS} 个任务。"
+                )
             task = _ManagedAgentTask(
                 work=work,
                 detail=work.goal,
             )
-            self._tasks[work.task_id] = task
-            self._queue.append(work.task_id)
             snapshot = self._snapshot_locked(task)
-        self._publish(snapshot)
-        with self._condition:
-            self._ensure_worker_locked()
-        return snapshot
+            # The reservation is written before it becomes visible in memory.
+            # A crash after this point is recovered as interrupted, never run
+            # implicitly on the next startup.
+            self._store.save(self._record_locked(task))
+            self._tasks[work.task_id] = task
+            return snapshot
 
-    def cancel(self, task_id: str = "") -> bool:
+    def activate(self, task_id: str) -> dict[str, object]:
+        """Persist queued state before exposing a task to the worker."""
+
+        with self._condition:
+            if self._shutdown:
+                raise RuntimeError("Agent task manager is shut down.")
+            task = self._tasks.get(task_id)
+            if task is None or task.status != "reserved":
+                raise RuntimeError(f"task_not_reserved:{task_id}")
+            queued_record = self._record_locked(task)
+            queued_record["status"] = "queued"
+            queued_record["stage"] = "等待执行"
+            raw_timestamps = queued_record.get("timestamps")
+            timestamps = (
+                dict(raw_timestamps) if isinstance(raw_timestamps, dict) else {}
+            )
+            timestamps["updated_at"] = _iso_time(time.time())
+            queued_record["timestamps"] = timestamps
+            self._store.save(queued_record)
+            task.status = "queued"
+            task.stage = "等待执行"
+            task.updated_at = time.time()
+            snapshot = self._snapshot_locked(task)
+        self._events.publish(EventType.AGENT_TASK_STATUS_CHANGED, snapshot)
+        with self._condition:
+            if self._shutdown:
+                raise RuntimeError("Agent task manager is shut down.")
+            task = self._tasks.get(task_id)
+            if task is None or task.status != "queued":
+                raise RuntimeError(f"task_not_queued:{task_id}")
+            try:
+                self._ensure_worker_locked()
+            except Exception:
+                task.status = "reserved"
+                task.stage = "正在接收"
+                task.updated_at = time.time()
+                raise
+            self._queue.append(task_id)
+            self._condition.notify_all()
+            return self._snapshot_locked(task)
+
+    def abort_reservation(self, task_id: str, *, detail: str) -> bool:
+        """Close a non-executable reservation after acknowledgement failure."""
+
+        with self._condition:
+            task = self._tasks.get(task_id)
+            if task is None or task.status != "reserved":
+                return False
+            now = time.time()
+            task.cancel_requested = True
+            task.status = "cancelled"
+            task.stage = "未启动"
+            task.detail = detail
+            task.error = detail
+            task.updated_at = now
+            task.finished_at = now
+            snapshot = self._snapshot_locked(task)
+            self._condition.notify_all()
+        self._publish(snapshot)
+        return True
+
+    def cancel(self, task_id: str = "", *, workspace_root: str = "") -> bool:
         cancel_process = False
+        cancel_process_invoked = False
         snapshot: dict[str, object] | None = None
         with self._condition:
             target_id = str(task_id or self._active_task_id).strip()
             task = self._tasks.get(target_id)
-            if task is None or task.status in TERMINAL_TASK_STATUSES:
+            if (
+                task is None
+                or task.status in TERMINAL_TASK_STATUSES
+                or task.presentation_claimed
+                or task.presentation_committed
+                or (
+                    workspace_root
+                    and not same_workspace(task.work.workspace_root, workspace_root)
+                )
+            ):
                 return False
             task.cancel_requested = True
             task.updated_at = time.time()
-            if target_id in self._queue:
-                self._queue.remove(target_id)
+            if task.status in {"reserved", "queued"}:
+                if target_id in self._queue:
+                    self._queue.remove(target_id)
                 task.status = "cancelled"
                 task.stage = "已取消"
                 task.finished_at = task.updated_at
@@ -106,25 +226,46 @@ class AgentTaskManager:
                 cancel_process = target_id == self._active_task_id
             snapshot = self._snapshot_locked(task)
         if snapshot is not None:
-            self._publish(snapshot)
-        if cancel_process:
+            if not self._publish(snapshot):
+                should_cancel_process = False
+                with self._lock:
+                    current = self._tasks.get(target_id)
+                    if current is task and current.status not in TERMINAL_TASK_STATUSES:
+                        current.cancel_requested = True
+                        current.status = "cancelling"
+                        current.stage = "任务状态保存失败，正在停止"
+                        current.updated_at = time.time()
+                        should_cancel_process = target_id == self._active_task_id
+                if should_cancel_process:
+                    self._cancel_active_execution()
+                    cancel_process_invoked = True
+        if cancel_process and not cancel_process_invoked:
             self._cancel_active_execution()
         return True
-
-    def cancel_active(self) -> bool:
-        return self.cancel("")
 
     def is_cancel_requested(self, task_id: str) -> bool:
         with self._lock:
             task = self._tasks.get(task_id)
             return task is None or task.cancel_requested or self._shutdown
 
-    def permission_answered(self, task_id: str = "") -> None:
+    def permission_answered(
+        self,
+        task_id: str = "",
+        *,
+        workspace_root: str = "",
+    ) -> None:
         snapshot: dict[str, object] | None = None
         with self._lock:
             target_id = str(task_id or self._active_task_id).strip()
             task = self._tasks.get(target_id)
-            if task is None or task.status != "waiting_permission":
+            if (
+                task is None
+                or task.status != "waiting_permission"
+                or (
+                    workspace_root
+                    and not same_workspace(task.work.workspace_root, workspace_root)
+                )
+            ):
                 return
             task.status = "running"
             task.stage = "已回应授权，继续执行"
@@ -133,28 +274,94 @@ class AgentTaskManager:
             task.permission_options = ()
             snapshot = self._snapshot_locked(task)
         if snapshot is not None:
-            self._publish(snapshot)
+            if not self._publish(snapshot):
+                with self._lock:
+                    current = self._tasks.get(target_id)
+                    if current is task:
+                        current.cancel_requested = True
+                        current.status = "cancelling"
+                        current.stage = "任务状态保存失败，正在停止"
+                        current.updated_at = time.time()
+                self._cancel_active_execution()
 
-    def active_snapshots(self) -> list[dict[str, object]]:
+    def active_snapshots(self, *, workspace_root: str) -> list[dict[str, object]]:
         with self._lock:
             tasks = [
                 task
                 for task in self._tasks.values()
                 if task.status in ACTIVE_TASK_STATUSES
+                and same_workspace(task.work.workspace_root, workspace_root)
             ]
             tasks.sort(key=lambda item: item.created_at)
             return [self._snapshot_locked(task) for task in tasks]
 
-    def snapshot(self, task_id: str = "") -> dict[str, object] | None:
+    def task_history(
+        self,
+        *,
+        workspace_root: str,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> dict[str, object]:
+        result = self._store.records_page(
+            page=page,
+            page_size=page_size,
+            workspace_root=workspace_root,
+            statuses=TERMINAL_TASK_STATUSES,
+        )
+        raw_items = result.get("items")
+        items = raw_items if isinstance(raw_items, list) else []
+        return {
+            **result,
+            "items": [
+                _stored_snapshot(item)
+                for item in items
+                if isinstance(item, dict)
+            ],
+        }
+
+    def task_detail(
+        self,
+        task_id: str,
+        *,
+        workspace_root: str,
+    ) -> dict[str, object] | None:
+        return self.snapshot(task_id, workspace_root=workspace_root)
+
+    def storage_diagnostics(self) -> dict[str, object]:
+        return self._store.storage_diagnostics()
+
+    def snapshot(
+        self,
+        task_id: str = "",
+        *,
+        workspace_root: str,
+    ) -> dict[str, object] | None:
         with self._lock:
             target_id = str(task_id or self._active_task_id).strip()
             task = self._tasks.get(target_id)
-            return self._snapshot_locked(task) if task is not None else None
+            if task is not None and same_workspace(
+                task.work.workspace_root,
+                workspace_root,
+            ):
+                return self._snapshot_locked(task)
+        stored = self._store.get(target_id, workspace_root=workspace_root)
+        return _stored_snapshot(stored) if stored is not None else None
 
-    def prompt_context(self) -> str:
-        snapshots = self.active_snapshots()
+    def prompt_context(self, *, workspace_root: str) -> str:
+        snapshots = self.active_snapshots(workspace_root=workspace_root)
         if not snapshots:
-            return "当前没有正在执行或排队的后台任务。"
+            resume = self._store.latest_resume_record(workspace_root=workspace_root)
+            if resume is None:
+                return "当前没有正在执行、排队或中断待续的后台任务。"
+            return "\n".join(
+                (
+                    "当前没有正在执行的任务。最近有一个中断任务：",
+                    f"- task_id: {resume['task_id']}",
+                    f"  goal: {resume['goal']}",
+                    f"  status: {resume['status']}",
+                    f"  stage: {resume['stage']}",
+                )
+            )
         lines = ["当前后台任务（这是 Runtime 的实时状态，回答进度时必须以此为准）："]
         for item in snapshots:
             lines.extend(
@@ -178,6 +385,50 @@ class AgentTaskManager:
                 )
         return "\n".join(lines)
 
+    def session_resume_hint(self, *, workspace_root: str) -> str:
+        active = self.active_snapshots(workspace_root=workspace_root)
+        if active:
+            item = active[0]
+            return f"{item['goal']}（{item['status']}：{item['stage']}）"
+        resume_item = self._store.latest_resume_record(workspace_root=workspace_root)
+        if resume_item is None:
+            return ""
+        return f"{resume_item['goal']}（任务已中断，可选择重试）"
+
+    def commit_finalization(
+        self,
+        task_id: str,
+        commit: Callable[[], None],
+    ) -> bool:
+        """Atomically choose result publication or cancellation, never both."""
+
+        with self._condition:
+            task = self._tasks.get(task_id)
+            if (
+                task is None
+                or task.status != "finalizing"
+                or task.cancel_requested
+                or task.presentation_claimed
+                or task.presentation_committed
+                or self._shutdown
+            ):
+                return False
+            task.presentation_claimed = True
+        try:
+            commit()
+        except Exception:
+            # A partially persisted or published result must never be retried
+            # automatically.  Keep the claim and let the worker expose the
+            # presentation failure on the authoritative task record.
+            raise
+        with self._condition:
+            current = self._tasks.get(task_id)
+            if current is not task:
+                return False
+            task.presentation_committed = True
+            task.updated_at = time.time()
+        return True
+
     def wait_for_idle(self, timeout: float | None = None) -> bool:
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         with self._condition:
@@ -191,39 +442,59 @@ class AgentTaskManager:
                 self._condition.wait(timeout=remaining)
             return True
 
-    def shutdown(self) -> None:
+    def request_shutdown(self) -> None:
+        cancel_active_process = False
         with self._condition:
-            if self._shutdown:
-                return
-            self._shutdown = True
-            queued_ids = tuple(self._queue)
-            self._queue.clear()
             snapshots: list[dict[str, object]] = []
-            for task_id in queued_ids:
-                task = self._tasks[task_id]
-                task.cancel_requested = True
-                task.status = "cancelled"
-                task.stage = "已取消"
-                task.updated_at = time.time()
-                task.finished_at = task.updated_at
-                snapshots.append(self._snapshot_locked(task))
+            if not self._shutdown:
+                self._shutdown = True
+                queued_ids = tuple(self._queue)
+                self._queue.clear()
+                pending_ids = tuple(
+                    task_id
+                    for task_id, task in self._tasks.items()
+                    if task.status in {"reserved", "queued"}
+                    and task_id not in queued_ids
+                )
+                for task_id in (*queued_ids, *pending_ids):
+                    task = self._tasks[task_id]
+                    task.cancel_requested = True
+                    task.status = "cancelled"
+                    task.stage = "已取消"
+                    task.updated_at = time.time()
+                    task.finished_at = task.updated_at
+                    snapshots.append(self._snapshot_locked(task))
             active_id = self._active_task_id
             if active_id:
                 active_task = self._tasks.get(active_id)
-                if active_task is not None:
+                if (
+                    active_task is not None
+                    and not active_task.cancel_requested
+                    and not active_task.presentation_claimed
+                ):
                     active_task.cancel_requested = True
                     active_task.status = "cancelling"
                     active_task.stage = "正在停止"
                     active_task.updated_at = time.time()
                     snapshots.append(self._snapshot_locked(active_task))
+                    cancel_active_process = True
             self._condition.notify_all()
         for snapshot in snapshots:
             self._publish(snapshot)
-        if active_id:
+        if cancel_active_process:
             self._cancel_active_execution()
+
+    def wait_for_shutdown(self, deadline: ShutdownDeadline) -> ShutdownReport:
         worker = self._worker
         if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=5)
+            worker.join(
+                timeout=deadline.remaining_milliseconds() / 1000
+            )
+        return ShutdownReport(
+            ("agent-task-manager",)
+            if worker is not None and worker.is_alive()
+            else ()
+        )
 
     def observe_runtime_event(self, event: RuntimeEvent) -> None:
         if event.type not in {
@@ -283,24 +554,22 @@ class AgentTaskManager:
                 task.stage = "正在整理结果"
             snapshot = self._snapshot_locked(task)
         if snapshot is not None:
-            self._publish(snapshot)
+            if not self._publish(snapshot):
+                should_cancel_execution = False
+                with self._lock:
+                    current = self._tasks.get(task.work.task_id)
+                    if current is task:
+                        should_cancel_execution = not current.cancel_requested
+                        current.cancel_requested = True
+                        current.status = "cancelling"
+                        current.stage = "任务状态保存失败，正在停止"
+                        current.updated_at = time.time()
+                if should_cancel_execution:
+                    self._cancel_active_execution()
 
     def _event_task_locked(self, event: RuntimeEvent) -> _ManagedAgentTask | None:
         task_id = str(event.payload.get("task_id") or "").strip()
         return self._tasks.get(task_id) if task_id else None
-
-    def _prune_terminal_tasks_locked(self) -> None:
-        terminal = sorted(
-            (
-                task
-                for task in self._tasks.values()
-                if task.status in TERMINAL_TASK_STATUSES
-            ),
-            key=lambda task: task.finished_at or task.updated_at,
-            reverse=True,
-        )
-        for task in terminal[MAX_RETAINED_TERMINAL_TASKS:]:
-            self._tasks.pop(task.work.task_id, None)
 
     def _ensure_worker_locked(self) -> None:
         if self._worker is not None and self._worker.is_alive():
@@ -311,6 +580,12 @@ class AgentTaskManager:
             name="lumina-agent-task-manager",
         )
         self._worker.start()
+
+    def _pending_count_locked(self) -> int:
+        return sum(
+            task.status in {"reserved", "queued"}
+            for task in self._tasks.values()
+        )
 
     def _worker_loop(self) -> None:
         while True:
@@ -329,72 +604,312 @@ class AgentTaskManager:
                 task.started_at = time.time()
                 task.updated_at = task.started_at
                 snapshot = self._snapshot_locked(task)
-            self._publish(snapshot)
-
-            result: AgentTaskResult | None = None
-            error: Exception | None = None
             try:
-                result = task.work.runner()
-                with self._lock:
-                    if not task.cancel_requested and not result.interrupted:
-                        task.status = "finalizing"
-                        task.stage = "正在整理回复"
-                        task.updated_at = time.time()
-                        finalizing_snapshot = self._snapshot_locked(task)
-                    else:
-                        finalizing_snapshot = None
-                if finalizing_snapshot is not None:
-                    self._publish(finalizing_snapshot)
-                    task.work.on_finished(result)
-            except Exception as exc:  # the runtime callback publishes detailed diagnostics
-                error = exc
+                self._run_claimed_task(task, snapshot)
+            except Exception as exc:
+                logger.error(
+                    "Agent task worker failed outside the task callback "
+                    "| task_id=%s exception_type=%s",
+                    task.work.task_id,
+                    type(exc).__name__,
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
+                self._finish_after_worker_failure(task, exc)
+            finally:
+                with self._condition:
+                    if self._active_task_id == task.work.task_id:
+                        self._active_task_id = ""
+                    self._condition.notify_all()
 
-            with self._condition:
-                now = time.time()
-                task.updated_at = now
-                task.finished_at = now
-                if task.cancel_requested or (result is not None and result.interrupted):
-                    task.status = "cancelled"
-                    task.stage = "已取消"
-                elif error is not None:
-                    task.status = "failed"
-                    task.stage = "执行失败"
-                    task.detail = str(error).strip() or type(error).__name__
-                elif result is not None and result.ok:
-                    task.status = "completed"
-                    task.stage = "已完成"
+    def _run_claimed_task(
+        self,
+        task: _ManagedAgentTask,
+        running_snapshot: dict[str, object],
+    ) -> None:
+        if not self._publish(running_snapshot):
+            self._finish_after_persistence_failure(
+                task,
+                effects_may_have_happened=False,
+            )
+            return
+
+        result: AgentTaskResult | None = None
+        execution_error: Exception | None = None
+        try:
+            result = task.work.runner()
+            with self._lock:
+                task.result_summary = "\n".join(
+                    value
+                    for item in result.results
+                    if (value := str(item.summary or item.output or "").strip())
+                )
+                task.error = "\n".join(
+                    value
+                    for item in result.results
+                    if (value := str(item.error or "").strip())
+                )
+                task.artifacts = [item.to_dict() for item in result.artifacts]
+                task.execution_ok = result.ok
+                if not task.cancel_requested and not result.interrupted:
+                    task.status = "finalizing"
+                    task.stage = "正在整理回复"
+                    task.updated_at = time.time()
+                    finalizing_snapshot = self._snapshot_locked(task)
                 else:
-                    task.status = "failed"
-                    task.stage = "未能完成"
-                task.permission_question_id = ""
-                task.permission_options = ()
-                self._active_task_id = ""
-                snapshot = self._snapshot_locked(task)
-                self._condition.notify_all()
-            self._publish(snapshot)
+                    finalizing_snapshot = None
+            if finalizing_snapshot is not None:
+                if not self._publish(finalizing_snapshot):
+                    self._finish_after_persistence_failure(
+                        task,
+                        effects_may_have_happened=True,
+                    )
+                    return
+                try:
+                    task.work.on_finished(result)
+                except Exception as exc:
+                    with self._lock:
+                        task.presentation_error = (
+                            str(exc).strip() or type(exc).__name__
+                        )
+                    self._events.publish(
+                        EventType.RUNTIME_ERROR,
+                        {
+                            "kind": "agent_result_presentation",
+                            "task_id": task.work.task_id,
+                            "message": (
+                                "任务已经执行完成，但结果回复未能生成："
+                                f"{task.presentation_error}"
+                            ),
+                        },
+                    )
+        except Exception as exc:  # the callback's own diagnostics retain detail
+            execution_error = exc
+
+        with self._condition:
+            now = time.time()
+            task.updated_at = now
+            task.finished_at = now
+            if task.cancel_requested or (result is not None and result.interrupted):
+                task.status = (
+                    "interrupted"
+                    if result is not None
+                    and result.interrupted
+                    and not task.cancel_requested
+                    else "cancelled"
+                )
+                task.stage = (
+                    "已中断" if task.status == "interrupted" else "已取消"
+                )
+            elif execution_error is not None:
+                task.status = "failed"
+                task.stage = "执行失败"
+                task.detail = (
+                    str(execution_error).strip()
+                    or type(execution_error).__name__
+                )
+                task.error = task.detail
+            elif result is not None and result.ok:
+                task.status = "completed"
+                task.stage = "已完成"
+            else:
+                task.status = "failed"
+                task.stage = "未能完成"
+            task.permission_question_id = ""
+            task.permission_options = ()
+            snapshot = self._snapshot_locked(task)
+        if not self._publish(snapshot):
+            self._finish_after_persistence_failure(
+                task,
+                effects_may_have_happened=True,
+            )
+
+    def _finish_after_worker_failure(
+        self,
+        task: _ManagedAgentTask,
+        exc: Exception,
+    ) -> None:
+        with self._condition:
+            now = time.time()
+            task.status = "failed"
+            task.stage = "任务管理失败"
+            task.detail = str(exc).strip() or type(exc).__name__
+            task.error = task.detail
+            task.updated_at = now
+            task.finished_at = now
+            task.permission_question_id = ""
+            task.permission_options = ()
+            snapshot = self._snapshot_locked(task)
+        if not self._publish(snapshot, report_failure=False):
+            self._events.publish(EventType.AGENT_TASK_STATUS_CHANGED, snapshot)
+
+    def _finish_after_persistence_failure(
+        self,
+        task: _ManagedAgentTask,
+        *,
+        effects_may_have_happened: bool,
+    ) -> None:
+        with self._condition:
+            now = time.time()
+            task.cancel_requested = effects_may_have_happened
+            task.status = "failed"
+            task.stage = "任务状态保存失败"
+            task.detail = (
+                "任务可能已经产生操作，但状态未能可靠保存；"
+                "请先检查授权文件夹，不要直接重试。"
+                if effects_may_have_happened
+                else "任务状态未能可靠保存，实际操作没有启动。"
+            )
+            task.error = task.detail
+            task.updated_at = now
+            task.finished_at = now
+            task.permission_question_id = ""
+            task.permission_options = ()
+            snapshot = self._snapshot_locked(task)
+        if not self._publish(snapshot, report_failure=False):
+            # The disk truth remains at its last safe pre-effect state.  The
+            # live UI still receives the conservative terminal state.
+            self._events.publish(EventType.AGENT_TASK_STATUS_CHANGED, snapshot)
 
     def _snapshot_locked(self, task: _ManagedAgentTask) -> dict[str, object]:
-        now = task.finished_at or time.time()
-        start = task.started_at or task.created_at
+        return _stored_snapshot(self._record_locked(task))
+
+    def _record_locked(self, task: _ManagedAgentTask) -> dict[str, object]:
         return {
             "task_id": task.work.task_id,
+            "retry_of": task.work.retry_of,
+            "origin_turn_id": task.work.origin_turn_id,
             "goal": task.work.goal,
+            "task_brief": dict(task.work.task_brief),
+            "workspace_root": task.work.workspace_root,
+            "cli_id": task.work.cli_id,
+            "permission_mode": task.work.permission_mode,
             "status": task.status,
             "stage": task.stage,
             "detail": task.detail,
-            "created_at": _iso_time(task.created_at),
-            "started_at": _iso_time(task.started_at) if task.started_at else "",
-            "updated_at": _iso_time(task.updated_at),
-            "finished_at": _iso_time(task.finished_at) if task.finished_at else "",
-            "elapsed_seconds": max(0, int(now - start)),
+            "presentation_error": task.presentation_error,
+            "timestamps": {
+                "created_at": _iso_time(task.created_at),
+                "started_at": _iso_time(task.started_at) if task.started_at else "",
+                "updated_at": _iso_time(task.updated_at),
+                "finished_at": _iso_time(task.finished_at) if task.finished_at else "",
+            },
             "cancel_requested": task.cancel_requested,
             "permission_question_id": task.permission_question_id,
             "permission_options": list(task.permission_options),
+            "result_summary": task.result_summary,
+            "error": task.error,
+            "artifacts": list(task.artifacts),
+            "execution_ok": task.execution_ok,
+            "presentation_committed": task.presentation_committed,
         }
 
-    def _publish(self, snapshot: dict[str, object]) -> None:
+    def _publish(
+        self,
+        snapshot: dict[str, object],
+        *,
+        report_failure: bool = True,
+    ) -> bool:
+        last_error: Exception | None = None
+        task_id = str(snapshot.get("task_id") or "")
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is not None and not _snapshot_matches_task(snapshot, task):
+                return True
+            for _attempt in range(2):
+                try:
+                    record = (
+                        self._record_locked(task)
+                        if task is not None
+                        else snapshot
+                    )
+                    self._store.save(record)
+                    last_error = None
+                    break
+                except Exception as exc:
+                    last_error = exc
+        if last_error is not None:
+            logger.error(
+                "Agent task status could not be saved "
+                "| task_id=%s status=%s exception_type=%s",
+                snapshot.get("task_id"),
+                snapshot.get("status"),
+                type(last_error).__name__,
+                exc_info=(
+                    type(last_error),
+                    last_error,
+                    last_error.__traceback__,
+                ),
+            )
+            if report_failure:
+                self._events.publish(
+                    EventType.RUNTIME_ERROR,
+                    {
+                        "kind": "agent_task_persistence",
+                        "task_id": str(snapshot.get("task_id") or ""),
+                        "message": (
+                            "后台任务状态无法写入磁盘，后续处理已停止。"
+                            "授权文件夹可能已有变化，请先检查，不要直接重试。"
+                        ),
+                    },
+                )
+            return False
         self._events.publish(EventType.AGENT_TASK_STATUS_CHANGED, snapshot)
+        if str(snapshot.get("status") or "") in TERMINAL_TASK_STATUSES:
+            with self._condition:
+                current = self._tasks.get(task_id)
+                if (
+                    task is not None
+                    and current is task
+                    and current.status in TERMINAL_TASK_STATUSES
+                    and _snapshot_matches_task(snapshot, current)
+                ):
+                    self._tasks.pop(task_id, None)
+                    self._condition.notify_all()
+        return True
 
 
 def _iso_time(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+
+
+def _snapshot_matches_task(
+    snapshot: dict[str, object],
+    task: _ManagedAgentTask,
+) -> bool:
+    timestamps = snapshot.get("timestamps")
+    raw_timestamps = timestamps if isinstance(timestamps, dict) else {}
+    return (
+        str(snapshot.get("status") or "") == task.status
+        and str(raw_timestamps.get("updated_at") or "")
+        == _iso_time(task.updated_at)
+        and bool(snapshot.get("cancel_requested")) is task.cancel_requested
+    )
+
+
+def _stored_snapshot(record: dict[str, object]) -> dict[str, object]:
+    timestamps = record.get("timestamps")
+    raw_timestamps = timestamps if isinstance(timestamps, dict) else {}
+    start = _parse_iso_timestamp(
+        str(raw_timestamps.get("started_at") or "")
+        or str(raw_timestamps.get("created_at") or "")
+    )
+    end = _parse_iso_timestamp(
+        str(raw_timestamps.get("finished_at") or "")
+        or str(raw_timestamps.get("updated_at") or "")
+    )
+    elapsed = max(0, int(end - start)) if start and end else 0
+    return {
+        **record,
+        "created_at": str(raw_timestamps.get("created_at") or ""),
+        "started_at": str(raw_timestamps.get("started_at") or ""),
+        "updated_at": str(raw_timestamps.get("updated_at") or ""),
+        "finished_at": str(raw_timestamps.get("finished_at") or ""),
+        "elapsed_seconds": elapsed,
+    }
+
+
+def _parse_iso_timestamp(value: str) -> float:
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except (TypeError, ValueError):
+        return 0.0

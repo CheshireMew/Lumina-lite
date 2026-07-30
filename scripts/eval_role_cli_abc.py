@@ -16,10 +16,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from lumina_lite.companion.agent_runtime import (
-    AgentExecutionRequest,
-    ClaudeCodeBackend,
-)
+from lumina_lite.companion.agent_backend_claude import ClaudeCodeBackend
+from lumina_lite.companion.agent_models import AgentExecutionRequest
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextMessage, ContextPack
 from lumina_lite.companion.events import EventBus
@@ -39,6 +37,7 @@ from lumina_lite.config.ai_connections import (
     resolve_cli_provider_config,
 )
 from lumina_lite.config.service import ConfigService
+from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
 from lumina_lite.memory.markdown_store import MarkdownMemoryStore
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.providers.llm.openai_compatible import OpenAICompatibleLLMProvider
@@ -332,7 +331,7 @@ def _context(scenario: EvalScenario, variant: str) -> CompanionContext:
     return CompanionContext(
         user_id="role-eval",
         user_name="Tester",
-        character_id="yexi",
+        avatar_id="yexi",
         session_id="role-cli-abc",
         turn_id=f"{scenario.scenario_id}-{variant}",
     )
@@ -365,7 +364,6 @@ def _cli_candidate(
 ) -> tuple[str, float, str]:
     backend = ClaudeCodeBackend(
         events=events,
-        memory=memory,
         workspace_root=workspace,
         allow_shell=False,
         timeout_seconds=timeout_seconds,
@@ -521,22 +519,22 @@ def _extract_turn_envelope_json(raw: str) -> str:
     if not text:
         return text
     try:
-        value = json.loads(text)
+        value = strict_json_loads(text)
         if isinstance(value, dict) and "speech" in value:
             return text
-    except json.JSONDecodeError:
+    except JsonDocumentError:
         pass
     for block in _fenced_blocks(text):
         try:
-            value = json.loads(block)
-        except json.JSONDecodeError:
+            value = strict_json_loads(block)
+        except JsonDocumentError:
             continue
         if isinstance(value, dict) and "speech" in value:
             return json.dumps(value, ensure_ascii=False)
     for candidate in _balanced_json_objects(text):
         try:
-            value = json.loads(candidate)
-        except json.JSONDecodeError:
+            value = strict_json_loads(candidate)
+        except JsonDocumentError:
             continue
         if isinstance(value, dict) and "speech" in value:
             return json.dumps(value, ensure_ascii=False)
@@ -753,7 +751,7 @@ def _blind_markdown(
                 "",
             ]
         )
-        for label, item in zip(labels, items):
+        for label, item in zip(labels, items, strict=False):
             key[scenario.scenario_id][label] = item.variant
             lines.extend([f"### {label}", "", item.final_speech, ""])
         lines.extend(["选择：", "原因：", ""])

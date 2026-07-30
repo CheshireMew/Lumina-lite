@@ -1,19 +1,26 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from lumina_lite.atomic_io import atomic_write_text
+from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
 from lumina_lite.memory.evidence import MemoryEvidence, normalize_memory_evidence
+from lumina_lite.memory.storage_boundaries import (
+    MAX_MEMORY_INDEX_ENTRY_FILE_BYTES,
+    StorageBoundaryError,
+    ensure_payload_within_boundary,
+    read_bounded_bytes,
+)
 
-MEMORY_INDEX_VERSION = 2
+MEMORY_INDEX_VERSION = 4
 
 
 @dataclass(frozen=True)
 class MemoryFileStamp:
-    """Cheap source fingerprint used to prove that a derived index is current."""
+    """Stat fingerprint proving which Markdown source produced one index entry."""
 
     path: str
     size: int
@@ -22,7 +29,7 @@ class MemoryFileStamp:
 
 @dataclass(frozen=True)
 class MemoryIndexEntry:
-    """Parsed view of one Markdown item stored in the derived index."""
+    """Parsed view of one Markdown item stored in a disposable per-item index."""
 
     path: str
     id: str
@@ -30,9 +37,12 @@ class MemoryIndexEntry:
     status: str
     source: str
     confidence: str
+    scope_kind: str
+    scope_key: str
     episode_type: str
     evidence: tuple[MemoryEvidence, ...]
     created_at: str
+    updated_at: str
     content: str
 
     @classmethod
@@ -44,66 +54,97 @@ class MemoryIndexEntry:
             status=item["status"],
             source=item["source"],
             confidence=item["confidence"],
+            scope_kind=item["scope_kind"],
+            scope_key=item["scope_key"],
             episode_type=item["episode_type"],
             evidence=normalize_memory_evidence(item.get("evidence")),
             created_at=item["created_at"],
+            updated_at=item["updated_at"],
             content=item["content"],
         )
 
+
 class MarkdownMemoryIndex:
-    """Persistent, disposable snapshot derived exclusively from Markdown files."""
+    """Independent derived records; never a collection-wide snapshot."""
 
     def __init__(self, root: str | Path) -> None:
-        self.index_path = Path(root) / "index" / "memory_index.json"
+        self.root = Path(root)
+        self.index_dir = self.root / "index" / "items"
 
-    def load(self, source_files: tuple[MemoryFileStamp, ...]) -> tuple[MemoryIndexEntry, ...] | None:
+    def ensure_initialized(self) -> None:
+        self.index_dir.mkdir(parents=True, exist_ok=True)
+
+    def load_entry(
+        self,
+        source_stamp: MemoryFileStamp,
+    ) -> MemoryIndexEntry | None:
+        index_path = self._entry_path(source_stamp.path)
         try:
-            payload = json.loads(self.index_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            content = read_bounded_bytes(
+                index_path,
+                max_bytes=MAX_MEMORY_INDEX_ENTRY_FILE_BYTES,
+            )
+            payload = strict_json_loads(content.decode("utf-8"))
+        except (
+            OSError,
+            UnicodeDecodeError,
+            JsonDocumentError,
+            StorageBoundaryError,
+        ):
             return None
         if (
             not isinstance(payload, dict)
             or payload.get("version") != MEMORY_INDEX_VERSION
             or payload.get("source") != "markdown"
+            or payload.get("source_file") != asdict(source_stamp)
         ):
             return None
-        raw_sources = payload.get("source_files")
-        if raw_sources != [asdict(stamp) for stamp in source_files]:
+        entry = _index_entry(payload.get("item"))
+        if entry is None or entry.path != source_stamp.path:
             return None
-        raw_items = payload.get("items")
-        if not isinstance(raw_items, list):
-            return None
-        expected_paths = {stamp.path for stamp in source_files}
-        entries: list[MemoryIndexEntry] = []
-        for raw_item in raw_items:
-            entry = _index_entry(raw_item)
-            if entry is None or entry.path not in expected_paths:
-                return None
-            entries.append(entry)
-        if {entry.path for entry in entries} != expected_paths:
-            return None
-        entries.sort(key=lambda entry: (entry.created_at, entry.id))
-        return tuple(entries)
+        return entry
 
-    def write(
+    def write_entry(
         self,
-        source_files: tuple[MemoryFileStamp, ...],
-        entries: tuple[MemoryIndexEntry, ...],
+        source_stamp: MemoryFileStamp,
+        entry: MemoryIndexEntry,
     ) -> None:
-        self.index_path.parent.mkdir(parents=True, exist_ok=True)
+        if entry.path != source_stamp.path:
+            raise ValueError("index entry path does not match its Markdown source")
+        index_path = self._entry_path(source_stamp.path)
+        index_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": MEMORY_INDEX_VERSION,
             "source": "markdown",
-            "source_files": [asdict(stamp) for stamp in source_files],
-            "items": [asdict(entry) for entry in entries],
+            "source_file": asdict(source_stamp),
+            "item": asdict(entry),
         }
-        temporary = self.index_path.with_suffix(".json.tmp")
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
+        content = (
+            json.dumps(payload, ensure_ascii=False, indent=2, default=str).rstrip()
+            + "\n"
         )
-        os.replace(temporary, self.index_path)
+        encoded = content.encode("utf-8")
+        try:
+            ensure_payload_within_boundary(
+                index_path,
+                encoded,
+                max_bytes=MAX_MEMORY_INDEX_ENTRY_FILE_BYTES,
+            )
+        except StorageBoundaryError:
+            # The Markdown source remains authoritative. An unusually large
+            # derived record may simply be parsed directly on future reads.
+            return
+        atomic_write_text(index_path, content)
 
+    def _entry_path(self, source_path: str) -> Path:
+        path = Path(source_path)
+        if (
+            len(path.parts) != 3
+            or path.parts[0] != "items"
+            or path.suffix != ".md"
+        ):
+            raise ValueError(f"invalid Markdown memory source path: {source_path}")
+        return self.index_dir / path.parts[1] / f"{path.stem}.json"
 
 def _index_entry(value: Any) -> MemoryIndexEntry | None:
     if not isinstance(value, dict):
@@ -115,10 +156,15 @@ def _index_entry(value: Any) -> MemoryIndexEntry | None:
         "status",
         "source",
         "confidence",
+        "scope_kind",
+        "scope_key",
         "episode_type",
         "created_at",
+        "updated_at",
         "content",
     )
+    if set(value) != {*fields, "evidence"}:
+        return None
     if any(not isinstance(value.get(field), str) for field in fields):
         return None
     return MemoryIndexEntry(

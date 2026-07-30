@@ -4,9 +4,60 @@ import threading
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QImage, QImageReader
 
 DEFAULT_CACHE_BYTES = 128 * 1024 * 1024
+MAX_AVATAR_FRAME_FILE_BYTES = 16 * 1024 * 1024
+MAX_AVATAR_FRAME_DIMENSION = 8_192
+MAX_AVATAR_FRAME_PIXELS = 16_777_216
+QIMAGE_ALLOCATION_LIMIT_MIB = 96
+
+# This also protects Qt Quick Image decoding, which uses Qt image readers
+# outside SharedImageCache.
+QImageReader.setAllocationLimit(QIMAGE_ALLOCATION_LIMIT_MIB)
+
+
+class AvatarImageBoundaryError(ValueError):
+    def __init__(self, reason_code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason_code = reason_code
+        self.detail = detail
+
+
+def validate_avatar_image_header(
+    path: str | Path,
+    *,
+    file_size: int | None = None,
+) -> None:
+    source = Path(path)
+    observed_size = source.stat().st_size if file_size is None else file_size
+    if observed_size > MAX_AVATAR_FRAME_FILE_BYTES:
+        raise AvatarImageBoundaryError(
+            "frame_file_too_large",
+            f"Avatar image exceeds the {MAX_AVATAR_FRAME_FILE_BYTES}-byte "
+            f"file limit: {source}",
+        )
+    reader = QImageReader(str(source))
+    size = reader.size()
+    width = size.width()
+    height = size.height()
+    if width <= 0 or height <= 0:
+        raise AvatarImageBoundaryError(
+            "invalid_image_header",
+            f"Avatar image header cannot be decoded: {source}",
+        )
+    if (
+        width > MAX_AVATAR_FRAME_DIMENSION
+        or height > MAX_AVATAR_FRAME_DIMENSION
+        or width * height > MAX_AVATAR_FRAME_PIXELS
+    ):
+        raise AvatarImageBoundaryError(
+            "frame_dimensions_too_large",
+            f"Avatar image dimensions exceed the "
+            f"{MAX_AVATAR_FRAME_DIMENSION}-pixel side or "
+            f"{MAX_AVATAR_FRAME_PIXELS}-pixel area limit: "
+            f"{source} ({width}x{height})",
+        )
 
 
 class SharedImageCache:
@@ -22,13 +73,20 @@ class SharedImageCache:
             stat = source.stat()
         except OSError:
             return QImage()
+        try:
+            validate_avatar_image_header(
+                source,
+                file_size=stat.st_size,
+            )
+        except (OSError, AvatarImageBoundaryError):
+            return QImage()
         key = f"{source.resolve()}|{stat.st_mtime_ns}|{stat.st_size}"
         with self._lock:
             cached = self._entries.get(key)
             if cached is not None:
                 self._entries.move_to_end(key)
                 return cached[0]
-        image = QImage(str(source))
+        image = QImageReader(str(source)).read()
         if image.isNull():
             return image
         cost = max(1, image.sizeInBytes())

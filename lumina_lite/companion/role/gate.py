@@ -1,19 +1,23 @@
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
 
+from lumina_lite.companion.role.contracts import TASK_ACK_SPEECH
 from lumina_lite.companion.role.models import (
-    CharacterState,
     ConversationTurnEnvelope,
     DialogueAct,
     GroundedClaim,
-    RelationshipState,
+    GroundingKind,
+    MemoryIntent,
+    MemoryIntentAction,
+    ResponseMode,
     TurnGrounding,
     TurnRoute,
+    UserNeed,
 )
 from lumina_lite.companion.task_brief import TaskBrief, TaskContextItem, TaskControl
+from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
 
 ALLOWED_AFFECTS = frozenset(
     {"neutral", "happy", "sad", "sleepy", "thinking", "listening", "serious"}
@@ -44,34 +48,49 @@ def parse_turn_envelope(
     conversation_ids: frozenset[str],
     agent_enabled: bool,
     display_name: str,
+    user_message: str = "",
+    memory_control_ids: frozenset[str] = frozenset(),
+    memory_control_scopes: dict[str, str] | None = None,
+    task_context_sources: dict[str, str] | None = None,
     forced_act: DialogueAct | None = None,
+    forbidden_speech_terms: frozenset[str] = frozenset(),
 ) -> ConversationTurnEnvelope:
     payload = _json_object(raw_response)
+    trusted_task_context = task_context_sources or {}
     try:
         route = TurnRoute(str(payload.get("route") or "").strip().lower())
         dialogue_act = DialogueAct(
             str(payload.get("dialogue_act") or "").strip().lower()
         )
+        user_need = UserNeed(str(payload.get("user_need") or "").strip().lower())
+        response_mode = ResponseMode(
+            str(payload.get("response_mode") or "").strip().lower()
+        )
     except ValueError as exc:
-        raise TurnEnvelopeError("invalid_turn_route_or_act") from exc
+        raise TurnEnvelopeError("invalid_turn_classification") from exc
 
-    scene = _required_text(payload.get("scene"), field="scene", limit=600)
-    user_intent = _required_text(
-        payload.get("user_intent"), field="user_intent", limit=600
-    )
-    response_strategy = _required_text(
-        payload.get("response_strategy"), field="response_strategy", limit=800
-    )
     speech = _required_text(payload.get("speech"), field="speech", limit=8_000)
+    if dialogue_act is DialogueAct.TASK_ACK:
+        speech = TASK_ACK_SPEECH
     if _contains_non_speech(speech, display_name=display_name):
         raise TurnEnvelopeError("speech_contains_non_speech_content")
+    if dialogue_act is DialogueAct.TASK_RESULT and _contains_forbidden_speech_term(
+        speech,
+        forbidden_speech_terms,
+    ):
+        raise TurnEnvelopeError("speech_repeats_runtime_artifact")
 
     affect = str(payload.get("affect") or "neutral").strip().lower()
     if affect not in ALLOWED_AFFECTS:
         raise TurnEnvelopeError("invalid_affect")
 
-    known_ids = evidence_ids | runtime_ids | conversation_ids | {"current_message"}
-    grounding = _parse_grounding(payload.get("grounding"), known_ids=known_ids)
+    conversation_source_ids = conversation_ids | {"current_message"}
+    grounding = _parse_grounding(
+        payload.get("grounding"),
+        evidence_ids=evidence_ids,
+        runtime_ids=runtime_ids,
+        conversation_ids=conversation_source_ids,
+    )
     source_refs = tuple(
         dict.fromkeys(
             ref
@@ -82,25 +101,37 @@ def parse_turn_envelope(
     envelope = ConversationTurnEnvelope(
         route=route,
         dialogue_act=dialogue_act,
-        scene=scene,
-        user_intent=user_intent,
-        response_strategy=response_strategy,
+        user_need=user_need,
+        response_mode=response_mode,
         speech=speech,
         affect=affect,
-        stance=CharacterState.from_dict(payload.get("stance")),
-        relationship_observation=RelationshipState.from_dict(
-            payload.get("relationship_observation")
-        ),
         grounding=grounding,
-        task=_parse_task_brief(payload.get("task")) if route is TurnRoute.TASK else None,
+        task=(
+            _parse_task_brief(
+                payload.get("task"),
+                task_context_sources=trusted_task_context,
+            )
+            if route in {TurnRoute.CLARIFY, TurnRoute.TASK}
+            else None
+        ),
         task_control=(
-            _parse_task_control(payload.get("task_control"))
+            _parse_task_control(
+                payload.get("task_control"),
+                task_context_sources=trusted_task_context,
+            )
             if route is TurnRoute.TASK_CONTROL
             else None
         ),
+        memory_intent=_parse_memory_intent(
+            payload.get("memory_intent"),
+            user_message=user_message,
+            memory_control_ids=memory_control_ids,
+            memory_control_scopes=memory_control_scopes or {},
+            conversation_ids=conversation_source_ids,
+        ),
         evidence_refs=tuple(ref for ref in source_refs if ref in evidence_ids),
         runtime_refs=tuple(ref for ref in source_refs if ref in runtime_ids),
-        conversation_refs=tuple(ref for ref in source_refs if ref in conversation_ids),
+        conversation_refs=tuple(ref for ref in source_refs if ref in conversation_source_ids),
     )
     validate_turn_contract(
         envelope,
@@ -132,8 +163,20 @@ def validate_turn_contract(
         and envelope.route is not TurnRoute.CONVERSATION
     ):
         raise TurnEnvelopeError("agent_route_while_disabled")
-    if envelope.route is TurnRoute.TASK and envelope.task is None:
-        raise TurnEnvelopeError("task_route_requires_task")
+    if envelope.route in {TurnRoute.CLARIFY, TurnRoute.TASK} and envelope.task is None:
+        raise TurnEnvelopeError("action_route_requires_task")
+    if (
+        envelope.route is TurnRoute.TASK
+        and envelope.task is not None
+        and not envelope.task.is_ready
+    ):
+        raise TurnEnvelopeError("task_route_has_missing_inputs")
+    if (
+        envelope.route is TurnRoute.CLARIFY
+        and envelope.task is not None
+        and envelope.task.is_ready
+    ):
+        raise TurnEnvelopeError("clarify_route_requires_missing_inputs")
     if envelope.route is TurnRoute.TASK_CONTROL and envelope.task_control is None:
         raise TurnEnvelopeError("task_control_route_requires_control")
     if envelope.dialogue_act is DialogueAct.RECALL:
@@ -145,6 +188,17 @@ def validate_turn_contract(
             raise TurnEnvelopeError("runtime_event_requires_runtime_source")
     if envelope.route is TurnRoute.TASK_CONTROL and not envelope.runtime_refs:
         raise TurnEnvelopeError("task_control_requires_runtime_source")
+    fixed_combinations = {
+        DialogueAct.TASK_ACK: (UserNeed.ACTION, ResponseMode.ACKNOWLEDGE),
+        DialogueAct.CLARIFY: (UserNeed.ACTION, ResponseMode.CLARIFY),
+        DialogueAct.TASK_RESULT: (UserNeed.ACTION, ResponseMode.ANSWER),
+    }
+    expected = fixed_combinations.get(envelope.dialogue_act)
+    if expected is not None and (
+        envelope.user_need is not expected[0]
+        or envelope.response_mode is not expected[1]
+    ):
+        raise TurnEnvelopeError("need_mode_mismatch")
 
 
 def _json_object(raw_response: str) -> dict[str, Any]:
@@ -161,15 +215,32 @@ def _json_object(raw_response: str) -> dict[str, Any]:
     if start < 0 or end < start:
         raise TurnEnvelopeError("turn_not_json")
     try:
-        payload = json.loads(text[start : end + 1])
-    except json.JSONDecodeError as exc:
+        payload = strict_json_loads(text[start : end + 1])
+    except JsonDocumentError as exc:
         raise TurnEnvelopeError("turn_not_json") from exc
     if not isinstance(payload, dict):
         raise TurnEnvelopeError("turn_not_object")
     return payload
 
 
-def _parse_grounding(value: object, *, known_ids: frozenset[str]) -> TurnGrounding:
+def _contains_forbidden_speech_term(
+    speech: str,
+    forbidden_terms: frozenset[str],
+) -> bool:
+    normalized = speech.casefold()
+    return any(
+        len(term.strip()) >= 3 and term.strip().casefold() in normalized
+        for term in forbidden_terms
+    )
+
+
+def _parse_grounding(
+    value: object,
+    *,
+    evidence_ids: frozenset[str],
+    runtime_ids: frozenset[str],
+    conversation_ids: frozenset[str],
+) -> TurnGrounding:
     raw = value if isinstance(value, dict) else {}
     claims: list[GroundedClaim] = []
     raw_claims = raw.get("claims")
@@ -177,13 +248,22 @@ def _parse_grounding(value: object, *, known_ids: frozenset[str]) -> TurnGroundi
         for item in raw_claims[:24]:
             if not isinstance(item, dict):
                 raise TurnEnvelopeError("invalid_grounded_claim")
+            try:
+                kind = GroundingKind(str(item.get("kind") or "").strip().lower())
+            except ValueError as exc:
+                raise TurnEnvelopeError("invalid_grounding_kind") from exc
             text = _required_text(item.get("text"), field="claim_text", limit=800)
             refs = _text_tuple(item.get("source_refs"), limit=16, item_limit=160)
             if not refs:
                 raise TurnEnvelopeError("grounded_claim_requires_source")
-            if any(ref not in known_ids for ref in refs):
-                raise TurnEnvelopeError("unknown_source_ref")
-            claims.append(GroundedClaim(text=text, source_refs=refs))
+            allowed_ids = {
+                GroundingKind.MEMORY: evidence_ids,
+                GroundingKind.CONVERSATION: conversation_ids,
+                GroundingKind.RUNTIME: runtime_ids,
+            }[kind]
+            if any(ref not in allowed_ids for ref in refs):
+                raise TurnEnvelopeError("source_kind_mismatch")
+            claims.append(GroundedClaim(kind=kind, text=text, source_refs=refs))
     return TurnGrounding(
         claims=tuple(claims),
         uncertain_points=_text_tuple(
@@ -192,23 +272,122 @@ def _parse_grounding(value: object, *, known_ids: frozenset[str]) -> TurnGroundi
     )
 
 
-def _parse_task_brief(value: object) -> TaskBrief:
+def _parse_memory_intent(
+    value: object,
+    *,
+    user_message: str,
+    memory_control_ids: frozenset[str],
+    memory_control_scopes: dict[str, str],
+    conversation_ids: frozenset[str],
+) -> MemoryIntent | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise TurnEnvelopeError("invalid_memory_intent")
+    try:
+        action = MemoryIntentAction(str(value.get("action") or "").strip().lower())
+    except ValueError as exc:
+        raise TurnEnvelopeError("invalid_memory_action") from exc
+    category = _bounded_text(value.get("category"), limit=40).lower()
+    memory_id = _bounded_text(value.get("memory_id"), limit=160)
+    content = _bounded_text(value.get("content"), limit=4_000)
+    requested_scope = _bounded_text(value.get("scope_kind"), limit=20).lower()
+    scope_kind = requested_scope or "global"
+    refs = _text_tuple(value.get("source_refs"), limit=16, item_limit=160)
+    if scope_kind not in {"global", "workspace"}:
+        raise TurnEnvelopeError("invalid_memory_scope")
+    if any(ref not in conversation_ids for ref in refs):
+        raise TurnEnvelopeError("invalid_memory_source")
+    if action in {MemoryIntentAction.CREATE, MemoryIntentAction.UPDATE}:
+        if "current_message" not in refs:
+            raise TurnEnvelopeError("memory_change_requires_current_message")
+        if not content:
+            raise TurnEnvelopeError("memory_change_requires_content")
+    if action is MemoryIntentAction.CREATE and category not in {
+        "profile",
+        "preference",
+        "instruction",
+        "relationship",
+        "episode",
+    }:
+        raise TurnEnvelopeError("invalid_memory_category")
+    if category in {"profile", "preference", "relationship"} and scope_kind != "global":
+        raise TurnEnvelopeError("memory_category_requires_global_scope")
+    if action in {
+        MemoryIntentAction.UPDATE,
+        MemoryIntentAction.ARCHIVE,
+        MemoryIntentAction.CONFIRM,
+    }:
+        if not memory_id or memory_id not in memory_control_ids:
+            raise TurnEnvelopeError("unknown_memory_target")
+    if action in {MemoryIntentAction.ARCHIVE, MemoryIntentAction.CONFIRM}:
+        if not _current_message_authorizes_memory_action(action, user_message):
+            raise TurnEnvelopeError("memory_action_requires_explicit_user_authorization")
+    if action is MemoryIntentAction.UPDATE:
+        actual_scope = memory_control_scopes.get(memory_id, "global")
+        if requested_scope and requested_scope != actual_scope:
+            raise TurnEnvelopeError("memory_scope_mismatch")
+        scope_kind = actual_scope
+    return MemoryIntent(
+        action=action,
+        category=category,
+        memory_id=memory_id,
+        content=content,
+        scope_kind=scope_kind,
+        source_refs=refs,
+    )
+
+
+def _current_message_authorizes_memory_action(
+    action: MemoryIntentAction,
+    user_message: str,
+) -> bool:
+    """Accept only direct, current-turn instructions; model claims are not authority."""
+
+    text = re.sub(r"\s+", "", str(user_message or "")).casefold()
+    if not text:
+        return False
+    if action is MemoryIntentAction.CONFIRM:
+        return bool(
+            re.match(r"^(?:请|麻烦你|帮我)?(?:确认|同意|采用|保留)", text)
+            or re.match(r"^(?:是的|没错|对的|可以)(?:[，。！!]|$)", text)
+            or re.match(r"^(?:please)?(?:confirm|accept|keep)\b", text)
+        )
+    if action is MemoryIntentAction.ARCHIVE:
+        return bool(
+            re.match(
+                r"^(?:请|麻烦你|帮我)?(?:归档|撤销|删除|移除|忘掉|忘记|取消)",
+                text,
+            )
+            or re.search(r"(?:不用|不要|别)(?:再)?(?:记|保留|采用)", text)
+            or re.match(r"^(?:please)?(?:archive|forget|remove|reject)\b", text)
+        )
+    return False
+
+
+def _parse_task_brief(
+    value: object,
+    *,
+    task_context_sources: dict[str, str],
+) -> TaskBrief:
     if not isinstance(value, dict):
         raise TurnEnvelopeError("task_route_requires_task")
     goal = _bounded_text(value.get("goal"), limit=500)
     instructions = _bounded_text(value.get("instructions"), limit=6_000)
     if not goal or not instructions:
         raise TurnEnvelopeError("task_goal_and_instructions_required")
+    if not isinstance(value.get("missing_inputs"), list):
+        raise TurnEnvelopeError("task_missing_inputs_required")
     relevant_context: list[TaskContextItem] = []
     raw_context = value.get("relevant_context")
     if isinstance(raw_context, list):
-        for index, item in enumerate(raw_context[:12], start=1):
+        for item in raw_context[:12]:
             if isinstance(item, dict):
-                source = _bounded_text(item.get("source"), limit=120) or f"context_{index}"
-                content = _bounded_text(item.get("content"), limit=1_200)
+                source = _bounded_text(item.get("source"), limit=160)
+                content = _bounded_text(task_context_sources.get(source), limit=1_200)
             else:
-                source = f"context_{index}"
-                content = _bounded_text(item, limit=1_200)
+                source = ""
+                content = ""
             if content:
                 relevant_context.append(TaskContextItem(source=source, content=content))
     return TaskBrief(
@@ -219,10 +398,17 @@ def _parse_task_brief(value: object) -> TaskBrief:
         expected_outputs=_text_tuple(
             value.get("expected_outputs"), limit=16, item_limit=500
         ),
+        missing_inputs=_text_tuple(
+            value.get("missing_inputs"), limit=16, item_limit=500
+        ),
     )
 
 
-def _parse_task_control(value: object) -> TaskControl:
+def _parse_task_control(
+    value: object,
+    *,
+    task_context_sources: dict[str, str],
+) -> TaskControl:
     if not isinstance(value, dict):
         raise TurnEnvelopeError("task_control_route_requires_control")
     action = _bounded_text(value.get("action"), limit=40).lower()
@@ -232,7 +418,12 @@ def _parse_task_control(value: object) -> TaskControl:
     permission_answer = _bounded_text(value.get("permission_answer"), limit=200)
     follow_up_task = None
     if action == "follow_up":
-        follow_up_task = _parse_task_brief(value.get("follow_up_task"))
+        follow_up_task = _parse_task_brief(
+            value.get("follow_up_task"),
+            task_context_sources=task_context_sources,
+        )
+        if not follow_up_task.is_ready:
+            raise TurnEnvelopeError("follow_up_task_has_missing_inputs")
     if action == "respond_permission" and not permission_answer:
         raise TurnEnvelopeError("permission_answer_required")
     return TaskControl(
@@ -261,8 +452,10 @@ def _text_tuple(value: object, *, limit: int, item_limit: int) -> tuple[str, ...
 
 
 def _bounded_text(value: object, *, limit: int) -> str:
-    text = str(value or "").strip()
-    return text if len(text) <= limit else text[:limit].rstrip()
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    return text if len(text) <= limit else ""
 
 
 def _contains_non_speech(speech: str, *, display_name: str) -> bool:

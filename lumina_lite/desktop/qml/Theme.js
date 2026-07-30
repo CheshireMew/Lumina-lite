@@ -9,7 +9,7 @@ var border = "#24FFFFFF"
 var borderStrong = "#3AFFFFFF"
 var text = "#F5F2F7"
 var textMuted = "#A8A4B2"
-var textFaint = "#716E7D"
+var textFaint = "#9692A1"
 var accent = "#E8799A"
 var accentStrong = "#F05B86"
 var lavender = "#A99AF8"
@@ -25,6 +25,7 @@ var radiusLarge = 24
 var radiusHero = 32
 
 var font = "Microsoft YaHei UI"
+var monoFont = "Cascadia Mono"
 var iconFont = "Segoe Fluent Icons"
 
 function statusColor(kind) {

@@ -5,16 +5,26 @@ import logging
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextPack
+from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
 from lumina_lite.providers.types import ProviderRequestError
 
+if TYPE_CHECKING:
+    from lumina_lite.config.ai_connections import ResolvedChatConnection
+
 logger = logging.getLogger("lumina_lite.ai")
+
+MAX_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_STREAM_LINE_BYTES = 1024 * 1024
+MAX_STREAM_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_ERROR_RESPONSE_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -23,7 +33,39 @@ class _PreparedRequest:
     cancel_generation: int
 
 
+@dataclass(frozen=True)
+class _ResponseSession:
+    response: Any | None
+    started_at: float
+
+
+class _RequestCancelled(Exception):
+    pass
+
+
 class OpenAICompatibleLLMProvider:
+
+    @classmethod
+    def from_connection(
+        cls,
+        connection: ResolvedChatConnection,
+        *,
+        timeout: float = 30.0,
+    ) -> OpenAICompatibleLLMProvider:
+        if not connection.available:
+            raise ValueError(
+                connection.reason or "Cannot create a provider from an unavailable connection."
+            )
+        return cls(
+            connection_id=connection.profile_id,
+            endpoint=connection.endpoint,
+            model=connection.model,
+            api_key=connection.api_key,
+            timeout=timeout,
+            streaming=connection.streaming,
+            context_window_tokens=connection.context_window_tokens,
+            max_output_tokens=connection.max_output_tokens,
+        )
 
     def __init__(
         self,
@@ -73,70 +115,33 @@ class OpenAICompatibleLLMProvider:
     ) -> str:
         if self._request_cancelled(prepared):
             return ""
-        payload = {
-            "model": self.model,
-            "messages": self._messages(context, pack),
-            "stream": False,
-            "max_tokens": self.max_output_tokens,
-        }
-        if pack.request_purpose in {"conversation_turn", "runtime_event_turn"}:
-            payload["response_format"] = {"type": "json_object"}
-        started_at = time.perf_counter()
-        self._log_request(prepared, payload, context=context, pack=pack)
-        request = Request(
-            self._chat_url(),
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=self._headers(),
-            method="POST",
-        )
+        payload = self._payload(context, pack, stream=False)
         try:
-            response = urlopen(request, timeout=self.timeout)
-            if not self._track_response(response, prepared):
-                response.close()
-                return ""
-            with response:
-                data = json.loads(response.read().decode("utf-8"))
+            with self._response_session(
+                prepared,
+                payload,
+                context=context,
+                pack=pack,
+            ) as session:
+                if session.response is None:
+                    return ""
+                raw_response = _read_bounded_response(
+                    session.response,
+                    limit=MAX_JSON_RESPONSE_BYTES,
+                    source="model response",
+                )
+                data = strict_json_loads(raw_response.decode("utf-8"))
                 if self._request_cancelled(prepared):
                     return ""
-        except HTTPError as exc:
-            if self._request_cancelled(prepared):
-                return ""
-            detail = exc.read().decode("utf-8", errors="replace")
-            self._log_error(prepared, context=context, pack=pack, kind="http_error", detail=detail, duration_seconds=time.perf_counter() - started_at, status_code=exc.code)
-            raise _http_error(exc.code, detail) from exc
-        except URLError as exc:
-            if self._request_cancelled(prepared):
-                return ""
-            self._log_error(prepared, context=context, pack=pack, kind="url_error", detail=str(exc.reason), duration_seconds=time.perf_counter() - started_at)
-            raise _url_error(exc.reason) from exc
-        except TimeoutError as exc:
-            if self._request_cancelled(prepared):
-                return ""
-            self._log_error(prepared, context=context, pack=pack, kind="timeout", detail=str(exc), duration_seconds=time.perf_counter() - started_at)
-            raise ProviderRequestError("timeout", detail=str(exc)) from exc
-        except OSError as exc:
-            if self._request_cancelled(prepared):
-                return ""
-            self._log_error(prepared, context=context, pack=pack, kind="network", detail=str(exc), duration_seconds=time.perf_counter() - started_at)
-            raise ProviderRequestError("network", detail=str(exc)) from exc
-        except (KeyError, TypeError, ValueError) as exc:
-            if self._request_cancelled(prepared):
-                return ""
-            self._log_error(prepared, context=context, pack=pack, kind="invalid_response", detail=str(exc), duration_seconds=time.perf_counter() - started_at)
-            raise ProviderRequestError("invalid_response", detail=str(exc)) from exc
-        finally:
-            self._release_response(prepared)
-
-        try:
-            content = str(data["choices"][0]["message"].get("content") or "").strip()
-        except (KeyError, TypeError, IndexError) as exc:
-            raise ProviderRequestError("invalid_response", detail=str(exc)) from exc
+                content = _response_content(data)
+        except _RequestCancelled:
+            return ""
         self._log_response(
             prepared,
             context=context,
             pack=pack,
             content=content,
-            duration_seconds=time.perf_counter() - started_at,
+            duration_seconds=time.perf_counter() - session.started_at,
             outcome="completed",
             response=data,
         )
@@ -166,15 +171,78 @@ class OpenAICompatibleLLMProvider:
     ) -> Iterator[str]:
         if self._request_cancelled(prepared):
             return
-        payload = {
-            "model": self.model,
-            "messages": self._messages(context, pack),
-            "stream": True,
-            "max_tokens": self.max_output_tokens,
-        }
-        started_at = time.perf_counter()
+        payload = self._payload(context, pack, stream=True)
         chunks: list[str] = []
         outcome = "failed"
+        started_at = time.perf_counter()
+        try:
+            with self._response_session(
+                prepared,
+                payload,
+                context=context,
+                pack=pack,
+            ) as session:
+                started_at = session.started_at
+                if session.response is None:
+                    outcome = "cancelled"
+                    return
+                for raw_line in _iter_bounded_stream_lines(session.response):
+                    if self._request_cancelled(prepared):
+                        outcome = "cancelled"
+                        return
+                    chunk = _parse_stream_line(raw_line)
+                    if chunk is not None:
+                        chunks.append(chunk)
+                        yield chunk
+                if not chunks:
+                    raise ProviderRequestError(
+                        "invalid_response",
+                        detail="The model stream completed without any text content.",
+                    )
+                outcome = "completed"
+        except _RequestCancelled:
+            outcome = "cancelled"
+            return
+        finally:
+            self._log_response(
+                prepared,
+                context=context,
+                pack=pack,
+                content="".join(chunks),
+                duration_seconds=time.perf_counter() - started_at,
+                outcome=outcome,
+            )
+
+    def _payload(
+        self,
+        context: CompanionContext,
+        pack: ContextPack,
+        *,
+        stream: bool,
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "model": self.model,
+            "messages": self._messages(context, pack),
+            "stream": stream,
+            "max_tokens": self.max_output_tokens,
+        }
+        if not stream and pack.request_purpose in {
+            "conversation_turn",
+            "runtime_event_turn",
+        }:
+            payload["response_format"] = {"type": "json_object"}
+        return payload
+
+    @contextmanager
+    def _response_session(
+        self,
+        prepared: _PreparedRequest,
+        payload: dict[str, object],
+        *,
+        context: CompanionContext,
+        pack: ContextPack,
+    ) -> Iterator[_ResponseSession]:
+        started_at = time.perf_counter()
         self._log_request(prepared, payload, context=context, pack=pack)
         request = Request(
             self._chat_url(),
@@ -186,53 +254,88 @@ class OpenAICompatibleLLMProvider:
             response = urlopen(request, timeout=self.timeout)
             if not self._track_response(response, prepared):
                 response.close()
+                yield _ResponseSession(None, started_at)
                 return
             with response:
-                for raw_line in response:
-                    if self._request_cancelled(prepared):
-                        outcome = "cancelled"
-                        return
-                    chunk = _parse_stream_line(raw_line)
-                    if chunk is not None:
-                        chunks.append(chunk)
-                        yield chunk
-                outcome = "completed"
-        except HTTPError as exc:
+                yield _ResponseSession(response, started_at)
+        except _RequestCancelled:
+            raise
+        except ProviderRequestError as exc:
             if self._request_cancelled(prepared):
-                return
-            detail = exc.read().decode("utf-8", errors="replace")
-            self._log_error(prepared, context=context, pack=pack, kind="http_error", detail=detail, duration_seconds=time.perf_counter() - started_at, status_code=exc.code)
-            raise _http_error(exc.code, detail) from exc
-        except URLError as exc:
-            if self._request_cancelled(prepared):
-                return
-            self._log_error(prepared, context=context, pack=pack, kind="url_error", detail=str(exc.reason), duration_seconds=time.perf_counter() - started_at)
-            raise _url_error(exc.reason) from exc
-        except TimeoutError as exc:
-            if self._request_cancelled(prepared):
-                return
-            self._log_error(prepared, context=context, pack=pack, kind="timeout", detail=str(exc), duration_seconds=time.perf_counter() - started_at)
-            raise ProviderRequestError("timeout", detail=str(exc)) from exc
-        except OSError as exc:
-            if self._request_cancelled(prepared):
-                return
-            self._log_error(prepared, context=context, pack=pack, kind="network", detail=str(exc), duration_seconds=time.perf_counter() - started_at)
-            raise ProviderRequestError("network", detail=str(exc)) from exc
-        except (TypeError, ValueError) as exc:
-            if self._request_cancelled(prepared):
-                return
-            self._log_error(prepared, context=context, pack=pack, kind="invalid_response", detail=str(exc), duration_seconds=time.perf_counter() - started_at)
-            raise ProviderRequestError("invalid_response", detail=str(exc)) from exc
-        finally:
-            self._release_response(prepared)
-            self._log_response(
+                raise _RequestCancelled from exc
+            self._log_error(
                 prepared,
                 context=context,
                 pack=pack,
-                content="".join(chunks),
+                kind=exc.kind,
+                detail=exc.detail,
                 duration_seconds=time.perf_counter() - started_at,
-                outcome=outcome,
+                status_code=exc.status_code,
             )
+            raise
+        except (
+            HTTPError,
+            URLError,
+            TimeoutError,
+            OSError,
+            KeyError,
+            TypeError,
+            ValueError,
+            IndexError,
+        ) as exc:
+            if self._request_cancelled(prepared):
+                raise _RequestCancelled from exc
+            self._raise_request_error(
+                exc,
+                prepared,
+                context=context,
+                pack=pack,
+                started_at=started_at,
+            )
+        finally:
+            self._release_response(prepared)
+
+    def _raise_request_error(
+        self,
+        exc: Exception,
+        prepared: _PreparedRequest,
+        *,
+        context: CompanionContext,
+        pack: ContextPack,
+        started_at: float,
+    ) -> None:
+        status_code = 0
+        if isinstance(exc, HTTPError):
+            kind = "http_error"
+            status_code = exc.code
+            detail = _read_bounded_error(exc)
+            error = _http_error(exc.code, detail)
+        elif isinstance(exc, URLError):
+            kind = "url_error"
+            detail = str(exc.reason)
+            error = _url_error(exc.reason)
+        elif isinstance(exc, TimeoutError):
+            kind = "timeout"
+            detail = str(exc)
+            error = ProviderRequestError("timeout", detail=detail)
+        elif isinstance(exc, OSError):
+            kind = "network"
+            detail = str(exc)
+            error = ProviderRequestError("network", detail=detail)
+        else:
+            kind = "invalid_response"
+            detail = str(exc)
+            error = ProviderRequestError("invalid_response", detail=detail)
+        self._log_error(
+            prepared,
+            context=context,
+            pack=pack,
+            kind=kind,
+            detail=detail,
+            duration_seconds=time.perf_counter() - started_at,
+            status_code=status_code,
+        )
+        raise error from exc
 
     def stop(self) -> None:
         with self._request_lock:
@@ -269,14 +372,21 @@ class OpenAICompatibleLLMProvider:
             system_parts = [pack.system_prompt.strip()]
             if pack.companion_state.strip():
                 system_parts.append(pack.companion_state.strip())
-            messages = [{"role": "system", "content": "\n\n".join(system_parts)}]
-            messages.extend(
+            if pack.request_role == "system" and pack.user_message.strip():
+                system_parts.append(pack.user_message.strip())
+            conversation_messages = [
+                {"role": "system", "content": "\n\n".join(system_parts)}
+            ]
+            conversation_messages.extend(
                 {"role": message.role, "content": message.content}
                 for message in pack.conversation_messages
                 if message.role in {"user", "assistant"} and message.content.strip()
             )
-            messages.append({"role": "user", "content": pack.user_message})
-            return messages
+            if pack.request_role != "system":
+                conversation_messages.append(
+                    {"role": "user", "content": pack.user_message}
+                )
+            return conversation_messages
         messages: list[dict[str, str]] = []
         if pack.system_prompt.strip():
             messages.append({"role": "system", "content": pack.system_prompt.strip()})
@@ -285,7 +395,12 @@ class OpenAICompatibleLLMProvider:
             for message in pack.conversation_messages
             if message.role in {"user", "assistant"} and message.content.strip()
         )
-        messages.append({"role": "user", "content": pack.user_message})
+        messages.append(
+            {
+                "role": "system" if pack.request_role == "system" else "user",
+                "content": pack.user_message,
+            }
+        )
         return messages
 
     def _chat_url(self) -> str:
@@ -311,8 +426,7 @@ class OpenAICompatibleLLMProvider:
     ) -> None:
         logger.info(
             "AI REQUEST | purpose=%s | session_id=%s | turn_id=%s | request_id=%s | provider=%s | model=%s "
-            "| endpoint=%s | stream=%s | timeout=%.1fs | max_output_tokens=%s\n"
-            "----- LLM REQUEST MESSAGES BEGIN -----\n%s\n----- LLM REQUEST MESSAGES END -----",
+            "| endpoint=%s | stream=%s | timeout=%.1fs | max_output_tokens=%s",
             pack.request_purpose,
             context.session_id,
             context.turn_id,
@@ -323,6 +437,11 @@ class OpenAICompatibleLLMProvider:
             bool(payload.get("stream")),
             self.timeout,
             payload.get("max_tokens"),
+        )
+        logger.debug(
+            "LLM REQUEST MESSAGES | request_id=%s\n"
+            "----- LLM REQUEST MESSAGES BEGIN -----\n%s\n----- LLM REQUEST MESSAGES END -----",
+            prepared.request_id,
             json.dumps(payload.get("messages", []), ensure_ascii=False, indent=2),
         )
 
@@ -339,8 +458,7 @@ class OpenAICompatibleLLMProvider:
     ) -> None:
         logger.info(
             "AI RESPONSE | purpose=%s | session_id=%s | turn_id=%s | request_id=%s | provider=%s | model=%s "
-            "| outcome=%s | duration=%.3fs | chars=%s\n"
-            "----- LLM RESPONSE CONTENT BEGIN -----\n%s\n----- LLM RESPONSE CONTENT END -----%s",
+            "| outcome=%s | duration=%.3fs | chars=%s",
             pack.request_purpose,
             context.session_id,
             context.turn_id,
@@ -350,6 +468,11 @@ class OpenAICompatibleLLMProvider:
             outcome,
             duration_seconds,
             len(content),
+        )
+        logger.debug(
+            "LLM RESPONSE DETAIL | request_id=%s\n"
+            "----- LLM RESPONSE CONTENT BEGIN -----\n%s\n----- LLM RESPONSE CONTENT END -----%s",
+            prepared.request_id,
             content,
             (
                 "\n----- LLM RESPONSE RAW BEGIN -----\n"
@@ -389,34 +512,202 @@ class OpenAICompatibleLLMProvider:
 
 
 def _parse_stream_line(raw_line: bytes) -> str | None:
-    line = raw_line.decode("utf-8", errors="replace").strip()
+    try:
+        line = raw_line.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise ProviderRequestError(
+            "invalid_response",
+            detail="The model stream returned invalid UTF-8.",
+        ) from exc
     if not line:
+        return None
+    if line.startswith(":") or line.startswith(("event:", "id:", "retry:")):
         return None
     if line.startswith("data:"):
         line = line[5:].strip()
-    if line == "[DONE]":
+    if not line or line == "[DONE]":
         return None
     try:
-        data = json.loads(line)
-    except json.JSONDecodeError:
-        return None
+        data = strict_json_loads(line)
+    except JsonDocumentError as exc:
+        raise ProviderRequestError(
+            "invalid_response",
+            detail=f"The model stream returned malformed JSON: {_detail_preview(line)}",
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise ProviderRequestError(
+            "invalid_response",
+            detail="The model stream returned a non-object JSON payload.",
+        )
+    _raise_payload_error(data)
 
     choices = data.get("choices")
-    if not choices:
+    if choices == [] and "usage" in data:
         return None
-    delta = choices[0].get("delta") or {}
-    content = delta.get("content")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ProviderRequestError(
+            "invalid_response",
+            detail="The model stream did not contain a valid choices list.",
+        )
+    choice = choices[0]
+    delta = choice.get("delta")
+    message = choice.get("message")
+    container = delta if isinstance(delta, dict) else message
+    if not isinstance(container, dict):
+        if choice.get("finish_reason") is not None:
+            return None
+        raise ProviderRequestError(
+            "invalid_response",
+            detail="The model stream choice did not contain a message delta.",
+        )
+    if "content" not in container or container.get("content") is None:
+        return None
+    return _content_text(container.get("content"), source="model stream")
+
+
+def _read_bounded_response(response: Any, *, limit: int, source: str) -> bytes:
+    content = response.read(limit + 1)
+    if not isinstance(content, bytes):
+        raise ProviderRequestError(
+            "invalid_response",
+            detail=f"The {source} did not return bytes.",
+        )
+    if len(content) > limit:
+        raise ProviderRequestError(
+            "invalid_response",
+            detail=f"The {source} exceeded the {limit}-byte limit.",
+        )
+    return content
+
+
+def _iter_bounded_stream_lines(response: Any) -> Iterator[bytes]:
+    total = 0
+    readline = getattr(response, "readline", None)
+    if callable(readline):
+        while True:
+            raw_line = readline(MAX_STREAM_LINE_BYTES + 1)
+            if not raw_line:
+                return
+            total = _validate_stream_line(raw_line, total=total)
+            yield raw_line
+    else:
+        for raw_line in response:
+            total = _validate_stream_line(raw_line, total=total)
+            yield raw_line
+
+
+def _validate_stream_line(raw_line: object, *, total: int) -> int:
+    if not isinstance(raw_line, bytes):
+        raise ProviderRequestError(
+            "invalid_response",
+            detail="The model stream returned a non-byte line.",
+        )
+    if len(raw_line) > MAX_STREAM_LINE_BYTES:
+        raise ProviderRequestError(
+            "invalid_response",
+            detail=f"The model stream line exceeded the {MAX_STREAM_LINE_BYTES}-byte limit.",
+        )
+    next_total = total + len(raw_line)
+    if next_total > MAX_STREAM_RESPONSE_BYTES:
+        raise ProviderRequestError(
+            "invalid_response",
+            detail=f"The model stream exceeded the {MAX_STREAM_RESPONSE_BYTES}-byte limit.",
+        )
+    return next_total
+
+
+def _read_bounded_error(error: HTTPError) -> str:
+    content = error.read(MAX_ERROR_RESPONSE_BYTES + 1)
+    truncated = len(content) > MAX_ERROR_RESPONSE_BYTES
+    text = content[:MAX_ERROR_RESPONSE_BYTES].decode("utf-8", errors="replace")
+    if truncated:
+        text = text.rstrip() + "\n...[error response truncated]"
+    return text
+
+
+def _response_content(data: object) -> str:
+    if not isinstance(data, dict):
+        raise ProviderRequestError(
+            "invalid_response",
+            detail="The model returned a non-object JSON payload.",
+        )
+    _raise_payload_error(data)
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ProviderRequestError(
+            "invalid_response",
+            detail="The model response did not contain a valid choices list.",
+        )
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        raise ProviderRequestError(
+            "invalid_response",
+            detail="The model response did not contain a valid message.",
+        )
+    content = _content_text(message.get("content"), source="model response").strip()
+    if not content:
+        raise ProviderRequestError(
+            "invalid_response",
+            detail="The model response contained no text.",
+        )
+    return content
+
+
+def _content_text(content: object, *, source: str) -> str:
     if isinstance(content, str):
         return content
-    message = choices[0].get("message") or {}
-    content = message.get("content")
-    return content if isinstance(content, str) else None
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if not isinstance(item, dict):
+                raise ProviderRequestError(
+                    "invalid_response",
+                    detail=f"The {source} contained an invalid content part.",
+                )
+            text = item.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+        if parts:
+            return "".join(parts)
+    raise ProviderRequestError(
+        "invalid_response",
+        detail=f"The {source} did not contain text content.",
+    )
+
+
+def _raise_payload_error(data: dict[str, object]) -> None:
+    error = data.get("error")
+    if error is None:
+        return
+    if isinstance(error, dict):
+        message = str(error.get("message") or "").strip()
+        code = str(error.get("code") or error.get("type") or "").strip()
+    else:
+        message = str(error).strip()
+        code = ""
+    detail = message or code or "The model service returned an error payload."
+    classifier = f"{code} {message}".casefold()
+    if any(marker in classifier for marker in ("auth", "unauthorized", "forbidden", "api key")):
+        kind = "authentication"
+    elif any(marker in classifier for marker in ("rate", "quota", "billing", "credit")):
+        kind = "rate_limit"
+    elif any(marker in classifier for marker in ("unavailable", "overload", "capacity")):
+        kind = "unavailable"
+    else:
+        kind = "request"
+    raise ProviderRequestError(kind, detail=_detail_preview(detail))
+
+
+def _detail_preview(value: str, limit: int = 500) -> str:
+    clean = value.replace("\r", " ").replace("\n", " ").strip()
+    return clean if len(clean) <= limit else clean[: limit - 1] + "…"
 
 
 def _http_error(status_code: int, detail: str) -> ProviderRequestError:
     if status_code in {401, 403}:
         kind = "authentication"
-    elif status_code == 429:
+    elif status_code in {402, 429}:
         kind = "rate_limit"
     elif status_code >= 500:
         kind = "unavailable"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -27,11 +28,10 @@ class EventType(str, Enum):
     ASSISTANT_MESSAGE_INTERRUPTED = "assistant_message_interrupted"
     ASSISTANT_MESSAGE_STARTED = "assistant_message_started"
     AVATAR_MOTION_REQUESTED = "avatar_motion_requested"
-    COMPANION_TURN_ASSESSED = "companion_turn_assessed"
+    ROLE_TURN_DECIDED = "role_turn_decided"
     CONFIG_CHANGED = "config_changed"
     CONFIG_RECOVERY_NOTICE = "config_recovery_notice"
     CONTEXT_PACK_BUILT = "context_pack_built"
-    EMOTION_CHANGED = "emotion_changed"
     MEMORY_INDEX_REBUILT = "memory_index_rebuilt"
     MEMORY_ITEM_ARCHIVED = "memory_item_archived"
     MEMORY_ITEM_CONFIRMED = "memory_item_confirmed"
@@ -41,8 +41,8 @@ class EventType(str, Enum):
     MEMORY_TURN_RECORDED = "memory_turn_recorded"
     RUNTIME_ERROR = "runtime_error"
     RUNTIME_READY = "runtime_ready"
-    SESSION_RESUME_HINT_BUILT = "session_resume_hint_built"
     SETUP_CHECK_COMPLETED = "setup_check_completed"
+    SYSTEM_NOTIFICATION = "system_notification"
     STT_FINISHED = "stt_finished"
     STT_STARTED = "stt_started"
     TTS_FINISHED = "tts_finished"
@@ -88,12 +88,24 @@ class EventBus:
     def publish(self, event_type: EventType, payload: dict[str, Any] | None = None) -> RuntimeEvent:
         if not isinstance(event_type, EventType):
             raise TypeError("event_type must be an EventType")
-        event = RuntimeEvent(type=event_type, payload=payload or {})
+        # Event payload ownership transfers at publish time.  Keeping the
+        # caller's mutable dictionary here lets a later caller mutation change
+        # an event that subscribers have already observed or retained.
+        event = RuntimeEvent(
+            type=event_type,
+            payload=deepcopy(payload) if payload is not None else {},
+        )
         with self._lock:
             subscribers = tuple(self._subscribers)
         for handler in subscribers:
             try:
-                handler(event)
+                handler(
+                    RuntimeEvent(
+                        type=event.type,
+                        payload=deepcopy(event.payload),
+                        created_at=event.created_at,
+                    )
+                )
             except Exception:
                 logger.exception("Runtime event subscriber failed for %s", event_type.value)
         return event

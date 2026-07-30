@@ -4,6 +4,11 @@ import os
 import subprocess
 import threading
 
+from lumina_lite.subprocess_environment import (
+    start_external_process,
+    terminate_external_process,
+)
+
 
 class SapiTTSProvider:
     provider_id = "sapi"
@@ -44,21 +49,35 @@ class SapiTTSProvider:
         )
         environment = os.environ.copy()
         environment["LUMINA_LITE_SAPI_VOICE"] = self.voice
+        command = ["powershell", "-NoProfile", "-Command", script]
         with self._lock:
             if self._stop_event.is_set():
                 return
-            self._process = subprocess.Popen(
-                ["powershell", "-NoProfile", "-Command", script],
+            self._process = start_external_process(
+                command,
+                env=environment,
                 stdin=subprocess.PIPE,
                 text=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                env=environment,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             process = self._process
         try:
-            process.communicate(input=message)
+            try:
+                process.communicate(
+                    input=message,
+                    timeout=_sapi_timeout_seconds(message),
+                )
+            except subprocess.TimeoutExpired as exc:
+                if self._stop_event.is_set():
+                    return
+                try:
+                    terminate_external_process(process)
+                finally:
+                    raise TimeoutError(
+                        "Windows SAPI TTS timed out before speech completed."
+                    ) from exc
             if process.returncode and not self._stop_event.is_set():
                 raise RuntimeError("Windows SAPI TTS failed.")
         finally:
@@ -71,7 +90,12 @@ class SapiTTSProvider:
             self._stop_event.set()
             process = self._process
         if process is not None and process.poll() is None:
-            process.terminate()
+            try:
+                terminate_external_process(process)
+            finally:
+                with self._lock:
+                    if self._process is process:
+                        self._process = None
 
 
 def _sapi_rate_for_style(style: str) -> int:
@@ -83,3 +107,7 @@ def _sapi_rate_for_style(style: str) -> int:
     if value == "quiet":
         return -4
     return 0
+
+
+def _sapi_timeout_seconds(text: str) -> int:
+    return max(15, min(180, round(len(text.strip()) / 3) + 15))

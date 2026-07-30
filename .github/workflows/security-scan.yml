@@ -7,14 +7,17 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   repository-guard:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -23,7 +26,12 @@ jobs:
       - name: Scan active Python runtime
         run: python -m bandit -q -lll -iii -r lumina_lite scripts -x tests
       - name: Audit declared dependencies
-        run: python -m pip_audit -r requirements-lite.txt
+        run: >-
+          python -m pip_audit
+          -r requirements-lite.txt
+          -r requirements-dev.txt
+          -r requirements-build.txt
+          -r requirements-security.txt
       - name: Reject deleted architecture references
         shell: bash
         run: |

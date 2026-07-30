@@ -6,8 +6,8 @@ import "../components"
 
 OverlayShell {
     id: root
-    title: bridge.tr("main.logs.title")
-    subtitle: bridge.tr("main.logs.context")
+    title: bridge.system.tr("main.logs.title")
+    subtitle: bridge.system.tr("main.logs.context")
     glyph: "\uE9D2"
 
     function findNext() {
@@ -22,16 +22,39 @@ OverlayShell {
         }
     }
 
-    Component.onCompleted: bridge.refreshLogs()
+    Component.onCompleted: bridge.system.refreshLogs()
+    Component.onDestruction: bridge.system.cancelDiagnosticExportConfirmation()
 
     Timer {
         interval: 1500
         running: root.visible
         repeat: true
-        onTriggered: bridge.refreshLogs()
+        onTriggered: bridge.system.refreshLogs()
     }
 
     contentItem: [
+        Dialog {
+            id: diagnosticExportDialog
+            objectName: "diagnosticExportDialog"
+            parent: Overlay.overlay
+            anchors.centerIn: parent
+            width: Math.min(560, parent.width - 40)
+            modal: true
+            title: bridge.system.tr("main.logs.export_confirm.title")
+            standardButtons: Dialog.Ok | Dialog.Cancel
+            onAccepted: bridge.system.exportDiagnosticBundle()
+            onRejected: bridge.system.cancelDiagnosticExportConfirmation()
+            contentItem: Text {
+                objectName: "diagnosticExportDetail"
+                width: 500
+                text: bridge.system.tr("main.logs.export_confirm.detail")
+                color: Theme.text
+                font.family: Theme.font
+                font.pixelSize: 13
+                lineHeight: 1.3
+                wrapMode: Text.Wrap
+            }
+        },
         ColumnLayout {
             anchors.fill: parent
             anchors.margins: 20
@@ -41,31 +64,35 @@ OverlayShell {
                 Layout.fillWidth: true
                 Text {
                     Layout.fillWidth: true
-                    text: bridge.tr("main.logs.tail_notice")
+                    text: bridge.system.tr("main.logs.tail_notice")
                     color: Theme.textMuted
                     font.family: Theme.font
                     font.pixelSize: 11
                     wrapMode: Text.Wrap
                 }
                 PrimaryButton {
-                    text: bridge.tr("main.logs.refresh")
+                    text: bridge.system.tr("main.logs.refresh")
                     subtle: true
-                    onClicked: bridge.refreshLogs()
+                    onClicked: bridge.system.refreshLogs()
                 }
                 PrimaryButton {
-                    text: bridge.tr("main.logs.latest")
+                    text: bridge.system.tr("main.logs.latest")
                     subtle: true
                     onClicked: logText.cursorPosition = logText.length
                 }
                 PrimaryButton {
-                    text: bridge.tr("settings.logs.open")
+                    text: bridge.system.tr("settings.logs.open")
                     subtle: true
-                    onClicked: bridge.openLogFolder()
+                    onClicked: bridge.system.openLogFolder()
                 }
                 PrimaryButton {
-                    text: bridge.tr("main.logs.export")
+                    objectName: "diagnosticExportButton"
+                    text: bridge.system.tr("main.logs.export")
                     subtle: true
-                    onClicked: bridge.exportDiagnosticBundle()
+                    onClicked: {
+                        if (bridge.system.beginDiagnosticExportConfirmation())
+                            diagnosticExportDialog.open()
+                    }
                 }
             }
 
@@ -74,7 +101,7 @@ OverlayShell {
                 TextField {
                     id: searchField
                     Layout.fillWidth: true
-                    placeholderText: bridge.tr("main.logs.search")
+                    placeholderText: bridge.system.tr("main.logs.search")
                     color: Theme.text
                     selectByMouse: true
                     font.family: Theme.font
@@ -82,7 +109,7 @@ OverlayShell {
                     background: Rectangle { radius: 10; color: "#0CFFFFFF"; border.width: 1; border.color: searchField.activeFocus ? Theme.accent : Theme.border }
                 }
                 PrimaryButton {
-                    text: bridge.tr("main.logs.find_next")
+                    text: bridge.system.tr("main.logs.find_next")
                     subtle: true
                     enabled: searchField.text.trim().length > 0
                     onClicked: root.findNext()
@@ -99,7 +126,7 @@ OverlayShell {
                     clip: true
                     TextArea {
                         id: logText
-                        text: bridge.logText
+                        text: bridge.system.logText
                         color: Theme.text
                         readOnly: true
                         selectByMouse: true

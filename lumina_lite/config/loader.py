@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import math
+from collections.abc import Iterable
 from copy import deepcopy
+from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +16,14 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback.
     except ModuleNotFoundError:
         tomllib = None
 
-from lumina_lite.avatar.registry import DEFAULT_CHARACTER_ID, resolve_avatar_manifest_path
-from lumina_lite.config.ai_connections import provider_definitions
+from lumina_lite.config.ai_connections import (
+    EXECUTION_APIS,
+    provider_definitions,
+    valid_http_url,
+)
 from lumina_lite.config.cli_catalog import get_cli_definition
 from lumina_lite.config.defaults import DEFAULT_CONFIG
+from lumina_lite.config.file_io import ConfigFileTooLargeError, read_config_bytes
 from lumina_lite.config.models import (
     AgentSection,
     AiSection,
@@ -29,8 +37,69 @@ from lumina_lite.config.models import (
     ModelProviderProfile,
     ProvidersSection,
 )
-from lumina_lite.config.paths import AppPaths
+from lumina_lite.config.paths import AppPaths, workspace_boundary_conflict
+from lumina_lite.config.value_boundaries import (
+    MAX_AI_PROFILE_FIELDS,
+    MAX_AI_PROFILES,
+    MAX_INVALID_FIELD_CHARACTERS,
+    MAX_RECOVERY_INVALID_FIELDS,
+    number_value_within_boundary,
+    text_value_within_boundary,
+)
 from lumina_lite.config.voice_settings import valid_tts_pitch, valid_tts_rate
+from lumina_lite.providers.stt.limits import (
+    SUPPORTED_VAD_FRAME_DURATIONS_MS,
+    max_speech_frames,
+)
+
+
+class _InvalidFields:
+    _overflow_marker = "config.invalid_fields"
+    _invalid_name_marker = "config.*"
+
+    def __init__(self, values: tuple[str, ...] = ()) -> None:
+        self._values: list[str] = []
+        self._seen: set[str] = set()
+        for value in values:
+            self.add(value)
+
+    def add(self, field: str) -> None:
+        bounded_field = self._bounded_name(field)
+        if bounded_field in self._seen:
+            return
+        if len(self._values) < MAX_RECOVERY_INVALID_FIELDS:
+            self._values.append(bounded_field)
+            self._seen.add(bounded_field)
+            return
+        if self._overflow_marker in self._seen:
+            return
+        removed = self._values[-1]
+        self._seen.remove(removed)
+        self._values[-1] = self._overflow_marker
+        self._seen.add(self._overflow_marker)
+
+    def extend(self, fields: Iterable[str]) -> None:
+        for field in fields:
+            self.add(field)
+
+    def __contains__(self, field: object) -> bool:
+        return field in self._seen
+
+    def __bool__(self) -> bool:
+        return bool(self._values)
+
+    def as_tuple(self) -> tuple[str, ...]:
+        return tuple(self._values)
+
+    @classmethod
+    def _bounded_name(cls, field: str) -> str:
+        if len(field) <= MAX_INVALID_FIELD_CHARACTERS:
+            return field
+        parent, separator, _name = field.rpartition(".")
+        parent_marker = f"{parent}.*" if separator else cls._invalid_name_marker
+        if len(parent_marker) <= MAX_INVALID_FIELD_CHARACTERS:
+            return parent_marker
+        return cls._invalid_name_marker
 
 
 def load_config(
@@ -38,7 +107,7 @@ def load_config(
     *,
     paths: AppPaths | None = None,
 ) -> AppConfig:
-    app_paths = paths or AppPaths.discover(path or "config/lumina-lite.toml")
+    app_paths = paths or AppPaths.discover(path)
     data = deepcopy(DEFAULT_CONFIG)
     config_path = app_paths.config_path
     if config_path is None:
@@ -56,13 +125,7 @@ def load_config(
                 source_path=str(config_path),
             )
         if user_data:
-            app_data = user_data.get("app")
-            if not isinstance(app_data, dict) or "setup_completed" not in app_data:
-                # Existing configurations predate the diagnostics wizard. They
-                # represent an already-initialized installation, so absence of
-                # the new flag must not turn every upgraded launch into a first run.
-                data["app"]["setup_completed"] = True
-            invalid_fields: list[str] = []
+            invalid_fields = _InvalidFields()
             _merge_valid_config(data, user_data, invalid_fields=invalid_fields)
             _validate_cross_fields(data, invalid_fields)
             if invalid_fields:
@@ -70,17 +133,21 @@ def load_config(
                     recovered=True,
                     reason="invalid_fields",
                     source_path=str(config_path),
-                    invalid_fields=tuple(invalid_fields),
+                    invalid_fields=invalid_fields.as_tuple(),
                 )
 
-    return app_paths.normalize_config(_build_config(data, recovery=recovery))
+    normalized = app_paths.normalize_config(
+        _build_config(data, recovery=recovery)
+    )
+    return _recover_workspace_boundary(normalized, paths=app_paths)
 
 
 def _read_user_config(config_path: Path) -> tuple[dict[str, Any], str]:
     try:
-        with config_path.open("rb") as handle:
-            loaded = tomllib.load(handle)
-    except tomllib.TOMLDecodeError:
+        loaded = tomllib.load(BytesIO(read_config_bytes(config_path)))
+    except ConfigFileTooLargeError:
+        return {}, "config_too_large"
+    except (UnicodeDecodeError, RecursionError, ValueError):
         return {}, "damaged_toml"
     except OSError:
         return {}, "read_error"
@@ -91,13 +158,13 @@ def _merge_valid_config(
     target: dict[str, Any],
     source: dict[str, Any],
     *,
-    invalid_fields: list[str],
+    invalid_fields: _InvalidFields,
     prefix: str = "",
 ) -> None:
     for key, value in source.items():
         field = f"{prefix}.{key}" if prefix else str(key)
         if key not in target:
-            invalid_fields.append(field)
+            invalid_fields.add(field)
             continue
         default = target[key]
         if field == "ai.profiles":
@@ -106,12 +173,12 @@ def _merge_valid_config(
             continue
         if isinstance(default, dict):
             if not isinstance(value, dict):
-                invalid_fields.append(field)
+                invalid_fields.add(field)
                 continue
             _merge_valid_config(default, value, invalid_fields=invalid_fields, prefix=field)
             continue
         if not _valid_config_value(field, default, value):
-            invalid_fields.append(field)
+            invalid_fields.add(field)
             continue
         target[key] = value
 
@@ -132,10 +199,23 @@ def _valid_config_value(field: str, default: object, value: object) -> bool:
         valid_type = isinstance(value, type(default))
     if not valid_type:
         return False
+    if isinstance(value, str) and not text_value_within_boundary(field, value):
+        return False
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and not _finite_number(value)
+    ):
+        return False
+    if isinstance(value, (int, float)) and not number_value_within_boundary(
+        field,
+        value,
+    ):
+        return False
     choices = {
         "app.language": {"zh-CN", "en-US"},
         "agent.mode": {"chat", "agent"},
-        "agent.cli_id": {"lumina_agent", "claude_code", "codex_cli", "grok_build"},
+        "agent.cli_id": {"lumina_cli", "claude_code", "codex_cli", "grok_build"},
         "agent.auth_mode": {"account", "api"},
         "agent.permission_mode": {"plan", "accept_edits", "auto"},
         "providers.stt": {"none", "sensevoice"},
@@ -149,7 +229,10 @@ def _valid_config_value(field: str, default: object, value: object) -> bool:
         "memory.recent_turn_limit",
     } and float(str(value)) <= 0:
         return False
-    if field == "audio.frame_duration_ms" and int(str(value)) not in {10, 20, 30}:
+    if (
+        field == "audio.frame_duration_ms"
+        and int(str(value)) not in SUPPORTED_VAD_FRAME_DURATIONS_MS
+    ):
         return False
     if field == "audio.min_speech_frames" and int(str(value)) < 5:
         return False
@@ -166,43 +249,128 @@ def _valid_config_value(field: str, default: object, value: object) -> bool:
     return True
 
 
-def _valid_provider_profiles(value: object, *, invalid_fields: list[str]) -> list[dict[str, object]]:
+def _valid_provider_profiles(
+    value: object,
+    *,
+    invalid_fields: _InvalidFields,
+) -> list[dict[str, object]]:
     if not isinstance(value, list):
-        invalid_fields.append("ai.profiles")
+        invalid_fields.add("ai.profiles")
+        return []
+    if len(value) > MAX_AI_PROFILES:
+        invalid_fields.add("ai.profiles")
         return []
     fields = ModelProviderProfile.__dataclass_fields__
     profiles: list[dict[str, object]] = []
     seen_ids: set[str] = set()
+    supported_provider_ids = {
+        definition.provider_id for definition in provider_definitions()
+    }
     for index, raw in enumerate(value):
         prefix = f"ai.profiles.{index}"
         if not isinstance(raw, dict):
-            invalid_fields.append(prefix)
+            invalid_fields.add(prefix)
+            continue
+        if len(raw) > MAX_AI_PROFILE_FIELDS:
+            invalid_fields.add(prefix)
             continue
         unknown = sorted(str(key) for key in raw if key not in fields)
         if unknown:
             invalid_fields.extend(f"{prefix}.{key}" for key in unknown)
             continue
-        normalized: dict[str, object] = {
-            name: str(raw.get(name, ""))
-            for name in fields
-            if name not in {"context_window_tokens", "max_output_tokens"}
-        }
-        try:
-            context_window_tokens = int(raw.get("context_window_tokens", 16_384))
-            max_output_tokens = int(raw.get("max_output_tokens", 2_048))
-        except (TypeError, ValueError):
-            invalid_fields.append(prefix)
+        normalized: dict[str, object] = {}
+        invalid_text = False
+        for field_name in fields:
+            if field_name in {"context_window_tokens", "max_output_tokens"}:
+                continue
+            default = (
+                "custom"
+                if field_name == "provider_id"
+                else (
+                    "openai-completions"
+                    if field_name == "execution_api"
+                    else ""
+                )
+            )
+            raw_value = raw.get(field_name, default)
+            if not isinstance(raw_value, str):
+                invalid_fields.add(f"{prefix}.{field_name}")
+                invalid_text = True
+                continue
+            if not text_value_within_boundary(
+                f"{prefix}.{field_name}",
+                raw_value,
+            ):
+                invalid_fields.add(f"{prefix}.{field_name}")
+                invalid_text = True
+                continue
+            normalized[field_name] = raw_value
+        if invalid_text:
             continue
-        if context_window_tokens < 2_048 or not 256 <= max_output_tokens <= context_window_tokens // 2:
-            invalid_fields.append(prefix)
+        context_window_tokens = _strict_integer(
+            raw.get("context_window_tokens", 16_384)
+        )
+        max_output_tokens = _strict_integer(
+            raw.get("max_output_tokens", 2_048)
+        )
+        invalid_tokens = False
+        if context_window_tokens is None or not number_value_within_boundary(
+            f"{prefix}.context_window_tokens",
+            context_window_tokens,
+        ):
+            invalid_fields.add(f"{prefix}.context_window_tokens")
+            invalid_tokens = True
+        if max_output_tokens is None or not number_value_within_boundary(
+            f"{prefix}.max_output_tokens",
+            max_output_tokens,
+        ):
+            invalid_fields.add(f"{prefix}.max_output_tokens")
+            invalid_tokens = True
+        if invalid_tokens:
+            continue
+        assert context_window_tokens is not None
+        assert max_output_tokens is not None
+        if max_output_tokens > context_window_tokens // 2:
+            invalid_fields.add(f"{prefix}.max_output_tokens")
             continue
         normalized["context_window_tokens"] = context_window_tokens
         normalized["max_output_tokens"] = max_output_tokens
-        normalized["provider_id"] = normalized["provider_id"] or "custom"
-        profile_id = str(normalized["profile_id"]).strip()
-        name = str(normalized["name"]).strip()
+        provider_id = normalized["provider_id"]
+        profile_id_value = normalized["profile_id"]
+        name_value = normalized["name"]
+        if (
+            not isinstance(provider_id, str)
+            or not isinstance(profile_id_value, str)
+            or not isinstance(name_value, str)
+        ):
+            invalid_fields.add(prefix)
+            continue
+        normalized["provider_id"] = provider_id or "custom"
+        profile_id = profile_id_value.strip()
+        name = name_value.strip()
         if not profile_id or profile_id.startswith("builtin:") or profile_id in seen_ids or not name:
-            invalid_fields.append(prefix)
+            invalid_fields.add(prefix)
+            continue
+        if normalized["provider_id"] not in supported_provider_ids:
+            invalid_fields.add(f"{prefix}.provider_id")
+            continue
+        if normalized["execution_api"] not in EXECUTION_APIS:
+            invalid_fields.add(f"{prefix}.execution_api")
+            continue
+        invalid_endpoint = False
+        for field_name in (
+            "chat_endpoint",
+            "openai_base_url",
+            "anthropic_base_url",
+        ):
+            endpoint = normalized[field_name]
+            if not isinstance(endpoint, str):
+                invalid_fields.add(f"{prefix}.{field_name}")
+                invalid_endpoint = True
+            elif endpoint and not valid_http_url(endpoint):
+                invalid_fields.add(f"{prefix}.{field_name}")
+                invalid_endpoint = True
+        if invalid_endpoint:
             continue
         normalized["profile_id"] = profile_id
         normalized["name"] = name
@@ -211,32 +379,30 @@ def _valid_provider_profiles(value: object, *, invalid_fields: list[str]) -> lis
     return profiles
 
 
-def _validate_cross_fields(data: dict[str, Any], invalid_fields: list[str]) -> None:
-    companion = data["companion"]
-    try:
-        resolve_avatar_manifest_path(str(companion["character_id"]))
-    except FileNotFoundError:
-        invalid_fields.append("companion.character_id")
-        companion["character_id"] = DEFAULT_CHARACTER_ID
-
+def _validate_cross_fields(data: dict[str, Any], invalid_fields: _InvalidFields) -> None:
     audio = data["audio"]
     if audio["speech_end_threshold"] > audio["speech_start_threshold"]:
         for field in ("speech_start_threshold", "speech_end_threshold"):
             path = f"audio.{field}"
             if path not in invalid_fields:
-                invalid_fields.append(path)
+                invalid_fields.add(path)
             audio[field] = DEFAULT_CONFIG["audio"][field]
+    if audio["min_speech_frames"] > max_speech_frames(
+        audio["frame_duration_ms"]
+    ):
+        invalid_fields.add("audio.min_speech_frames")
+        audio["min_speech_frames"] = DEFAULT_CONFIG["audio"]["min_speech_frames"]
 
     agent = data["agent"]
     definition = get_cli_definition(str(agent["cli_id"]))
     if definition is None or str(agent["auth_mode"]) not in definition.auth_modes:
-        invalid_fields.append("agent.auth_mode")
+        invalid_fields.add("agent.auth_mode")
         agent["auth_mode"] = "api" if definition is None or "api" in definition.auth_modes else definition.auth_modes[0]
     supported_permission_modes = {
         item.mode for item in definition.permission_modes
     } if definition is not None else {"plan"}
     if agent["permission_mode"] not in supported_permission_modes:
-        invalid_fields.append("agent.permission_mode")
+        invalid_fields.add("agent.permission_mode")
         agent["permission_mode"] = (
             definition.permission_modes[0].mode if definition is not None else "plan"
         )
@@ -246,10 +412,10 @@ def _validate_cross_fields(data: dict[str, Any], invalid_fields: list[str]) -> N
     builtin_ids = {definition.profile_id for definition in provider_definitions() if definition.provider_id != "custom"}
     valid_ids = user_ids | builtin_ids
     if ai["chat_profile_id"] not in valid_ids:
-        invalid_fields.append("ai.chat_profile_id")
+        invalid_fields.add("ai.chat_profile_id")
         ai["chat_profile_id"] = DEFAULT_CONFIG["ai"]["chat_profile_id"]
     if ai["execution_profile_id"] and ai["execution_profile_id"] not in valid_ids:
-        invalid_fields.append("ai.execution_profile_id")
+        invalid_fields.add("ai.execution_profile_id")
         ai["execution_profile_id"] = ""
 
 
@@ -270,7 +436,7 @@ def _build_config(data: dict[str, Any], *, recovery: ConfigRecoveryStatus | None
         companion=CompanionSection(**data["companion"]),
         agent=AgentSection(
             mode=str(agent.get("mode", "chat")),
-            cli_id=str(agent.get("cli_id", "lumina_agent")),
+            cli_id=str(agent.get("cli_id", "lumina_cli")),
             auth_mode=str(agent.get("auth_mode", "api")),
             workspace_root=Path(agent.get("workspace_root", "agent-workspace")),
             command_timeout_seconds=float(agent.get("command_timeout_seconds", 120.0)),
@@ -291,6 +457,13 @@ def _build_config(data: dict[str, Any], *, recovery: ConfigRecoveryStatus | None
         ai=AiSection(
             chat_profile_id=str(ai.get("chat_profile_id", "builtin:pollinations")),
             execution_profile_id=str(ai.get("execution_profile_id", "")),
+            chat_verified_fingerprint=str(
+                ai.get("chat_verified_fingerprint", "")
+            ),
+            chat_verification_revision=max(
+                0,
+                int(ai.get("chat_verification_revision", 0)),
+            ),
             profiles=tuple(ModelProviderProfile(**profile) for profile in ai.get("profiles", [])),
         ),
         providers=_build_providers(data["providers"]),
@@ -310,6 +483,76 @@ def _build_providers(data: dict[str, Any]) -> ProvidersSection:
     )
 
 
-def _choice(value: object, allowed: set[str], default: str) -> str:
-    normalized = str(value or "").strip().lower()
-    return normalized if normalized in allowed else default
+def _recover_workspace_boundary(
+    config: AppConfig,
+    *,
+    paths: AppPaths,
+) -> AppConfig:
+    conflict = workspace_boundary_conflict(
+        config,
+        config_path=paths.config_path,
+    )
+    if conflict is None:
+        return config
+
+    data_dir = config.app.data_dir.resolve()
+    candidates = [data_dir / "agent-workspace"]
+    candidates.extend(
+        data_dir / f"agent-workspace-{index}"
+        for index in range(1, 33)
+    )
+    sibling_prefix = f"{data_dir.name}-agent-workspace"
+    candidates.append(data_dir.parent / sibling_prefix)
+    candidates.extend(
+        data_dir.parent / f"{sibling_prefix}-{index}"
+        for index in range(1, 33)
+    )
+    recovered: AppConfig | None = None
+    for candidate in candidates:
+        next_config = replace(
+            config,
+            agent=replace(
+                config.agent,
+                workspace_root=candidate.resolve(),
+            ),
+        )
+        if (
+            workspace_boundary_conflict(
+                next_config,
+                config_path=paths.config_path,
+            )
+            is None
+        ):
+            recovered = next_config
+            break
+    if recovered is None:
+        raise ValueError(
+            "No safe Agent workspace can be derived without overlapping "
+            f"Lumina's internal {conflict.boundary}: {conflict.path}"
+        )
+
+    invalid_fields = _InvalidFields(config.config_recovery.invalid_fields)
+    invalid_fields.add("agent.workspace_root")
+    return replace(
+        recovered,
+        config_recovery=ConfigRecoveryStatus(
+            recovered=True,
+            reason="invalid_fields",
+            source_path=str(paths.config_path or ""),
+            archive_path=config.config_recovery.archive_path,
+            invalid_fields=invalid_fields.as_tuple(),
+        ),
+    )
+
+
+def _finite_number(value: int | float) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
+def _strict_integer(value: object) -> int | None:
+    if not isinstance(value, int) or isinstance(value, bool):
+        return None
+    return value

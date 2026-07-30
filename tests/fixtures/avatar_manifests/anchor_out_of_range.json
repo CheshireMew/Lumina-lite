@@ -1,0 +1,17 @@
+{
+  "avatar_id": "anchor-out-of-range",
+  "display_name": "Anchor Out Of Range",
+  "default_motion": "idle",
+  "motions": {
+    "idle": {
+      "path": "idle",
+      "fps": 8,
+      "loop": true,
+      "anchor": {
+        "x": -0.1,
+        "y": 1.2,
+        "space": "frame"
+      }
+    }
+  }
+}

@@ -1,11 +1,21 @@
 from __future__ import annotations
 
-import json
 import os
-import shutil
 import subprocess
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+from lumina_lite.config.lumina_cli_runtime import (
+    LUMINA_CLI_VERSION,
+    lumina_cli_runtime_available,
+    lumina_cli_runtime_files,
+)
+from lumina_lite.subprocess_environment import (
+    find_external_executable,
+    platform_process_command,
+    run_external_process,
+)
 
 
 @dataclass(frozen=True)
@@ -27,44 +37,46 @@ class CliDefinition:
     install_command: tuple[str, ...] = ()
     install_help_url: str = ""
     bundled: bool = False
+    sandboxed_shell: bool = False
 
 
 CLI_DEFINITIONS: tuple[CliDefinition, ...] = (
     CliDefinition(
-        cli_id="lumina_agent",
-        name="Lumina Agent",
-        executable="lumina-agent",
+        cli_id="lumina_cli",
+        name="Lumina CLI",
+        executable="lumina",
         auth_modes=("api",),
         permission_modes=(
             PermissionModeDefinition(
                 "plan",
                 "Plan（只读）",
                 "Plan (read-only)",
-                "只开放读取、搜索和分析工具，不执行修改。",
-                "Expose only read, search, and analysis tools; do not modify files.",
+                "Lumina CLI 在 Windows 只授予 AppContainer 读取权限，不执行修改。",
+                "Lumina CLI grants its Windows AppContainer read access only.",
             ),
             PermissionModeDefinition(
                 "accept_edits",
-                "自动允许修改",
-                "Allow changes",
-                "自动允许授权工作区内的写入和移动；删除仍询问。",
-                "Allow writes and moves in the workspace; still ask before deletes.",
+                "修改前询问",
+                "Ask before changes",
+                "先以只读权限创建任务；确认后才授予本次任务工作区写权限。",
+                "Create the task read-only and grant workspace write access only after confirmation.",
             ),
             PermissionModeDefinition(
                 "auto",
                 "工作区内自动执行",
                 "Automatic in workspace",
-                "授权工作区内的创建、修改、移动和删除全部后台批准；工作区外写操作始终拒绝。",
-                "Automatically approve creates, edits, moves, and deletes inside the workspace; writes outside it are always denied.",
+                "复用已保存的最小工作区权限；工作区外写入由 AppContainer 拒绝。",
+                "Reuse the saved minimum workspace grant; AppContainer denies outside writes.",
             ),
         ),
         bundled=True,
+        sandboxed_shell=True,
     ),
     CliDefinition(
         cli_id="claude_code",
         name="Claude Code",
         executable="claude",
-        auth_modes=("account", "api"),
+        auth_modes=("api",),
         permission_modes=(
             PermissionModeDefinition(
                 "plan",
@@ -77,15 +89,15 @@ CLI_DEFINITIONS: tuple[CliDefinition, ...] = (
                 "accept_edits",
                 "交互批准修改",
                 "Approve changes interactively",
-                "Edit/Write/Bash 的真实请求显示在 Lumina；每次允许前先检查工作区边界。",
-                "Show real Edit/Write/Bash requests in Lumina and check the workspace boundary before each approval.",
+                "Edit/Write 的真实请求显示在 Lumina；Shell 因缺少可证明的工作区沙箱而禁用。",
+                "Show real Edit/Write requests in Lumina; shell is disabled because no enforceable workspace sandbox is available.",
             ),
             PermissionModeDefinition(
                 "auto",
                 "Auto（工作区内自动执行）",
                 "Auto (automatic in workspace)",
-                "读取可访问工作区外；工作区内写入和命令后台批准，工作区外写操作由 Lumina 拒绝。",
-                "Reads may access outside the workspace; writes and commands inside it are auto-approved, while writes outside are denied by Lumina.",
+                "读取可访问工作区外；工作区内文件修改后台批准；Shell 因缺少可证明的工作区沙箱而禁用。",
+                "Reads may access outside the workspace and file changes inside it are auto-approved; shell is disabled because no enforceable workspace sandbox is available.",
             ),
         ),
         install_command=("npm", "install", "-g", "@anthropic-ai/claude-code"),
@@ -121,6 +133,7 @@ CLI_DEFINITIONS: tuple[CliDefinition, ...] = (
         ),
         install_command=("npm", "install", "-g", "@openai/codex"),
         install_help_url="https://developers.openai.com/codex/cli/",
+        sandboxed_shell=True,
     ),
     CliDefinition(
         cli_id="grok_build",
@@ -139,15 +152,15 @@ CLI_DEFINITIONS: tuple[CliDefinition, ...] = (
                 "accept_edits",
                 "交互批准修改",
                 "Approve changes interactively",
-                "Grok 的真实工具请求显示在 Lumina；每次允许前先检查工作区边界。",
-                "Show Grok's real tool requests in Lumina and check the workspace boundary before approval.",
+                "Grok 的真实文件修改请求显示在 Lumina；命令执行因缺少可证明的工作区沙箱而拒绝。",
+                "Show Grok's real file-change requests in Lumina; command execution is denied because no enforceable workspace sandbox is available.",
             ),
             PermissionModeDefinition(
                 "auto",
                 "Auto（工作区内自动执行）",
                 "Auto (automatic in workspace)",
-                "工作区内请求由 Lumina 后台批准，工作区外写操作始终拒绝。",
-                "Have Lumina approve requests inside the workspace and always deny writes outside it.",
+                "工作区内文件修改由 Lumina 后台批准；命令执行拒绝，工作区外写操作始终拒绝。",
+                "Have Lumina approve file changes inside the workspace; deny command execution and all writes outside it.",
             ),
         ),
         install_command=("npm", "install", "-g", "@xai-official/grok"),
@@ -183,7 +196,7 @@ def permission_mode_options(cli_id: str, *, language: str = "zh-CN") -> list[dic
 def resolve_cli_executable(definition: CliDefinition) -> str:
     if definition.bundled:
         return definition.executable
-    resolved = shutil.which(definition.executable)
+    resolved = find_external_executable(definition.executable)
     if resolved:
         return resolved
     for candidate in _cli_candidate_paths(definition.executable):
@@ -198,6 +211,20 @@ def cli_snapshot(definition: CliDefinition) -> dict[str, object]:
     data["permission_modes"] = [item.mode for item in definition.permission_modes]
     data["permission_options"] = permission_mode_options(definition.cli_id)
     data["install_command"] = list(definition.install_command)
+    if definition.cli_id == "lumina_cli":
+        runtime_files = lumina_cli_runtime_files()
+        installed = lumina_cli_runtime_available()
+        data.update(runtime_files)
+        data.update(
+            {
+                "installed": installed,
+                "resolved_path": runtime_files["command"],
+                "version": LUMINA_CLI_VERSION if installed else "",
+                "probe_error": "" if installed else "Lumina CLI runtime files are missing.",
+                "install_available": False,
+            }
+        )
+        return data
     resolved = definition.executable if definition.bundled else resolve_cli_executable(definition)
     version, probe_error = _probe_cli_version(resolved) if resolved and not definition.bundled else ("", "")
     data.update(
@@ -212,10 +239,38 @@ def cli_snapshot(definition: CliDefinition) -> dict[str, object]:
     return data
 
 
-def install_cli(cli_id: str, *, timeout_seconds: float = 300.0) -> dict[str, object]:
+def install_cli(
+    cli_id: str,
+    *,
+    timeout_seconds: float = 300.0,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, object]:
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "ok": False,
+            "cli_id": cli_id,
+            "path": "",
+            "exit_code": -1,
+            "message": "CLI installation was cancelled.",
+        }
     definition = get_cli_definition(cli_id)
     if definition is None:
         raise ValueError(f"unknown CLI: {cli_id}")
+    if definition.cli_id == "lumina_cli":
+        files = lumina_cli_runtime_files()
+        return {
+            "ok": lumina_cli_runtime_available(),
+            "cli_id": cli_id,
+            "path": files["command"],
+            "message": (
+                "Lumina CLI is available."
+                if lumina_cli_runtime_available()
+                else (
+                    "Lumina CLI is missing. Set LUMINA_CLI_DEV_ROOT during "
+                    "development or restore the bundled fixed version."
+                )
+            ),
+        }
     if definition.bundled:
         return {"ok": True, "cli_id": cli_id, "message": "CLI is bundled with Lumina."}
     existing = resolve_cli_executable(definition)
@@ -231,14 +286,29 @@ def install_cli(cli_id: str, *, timeout_seconds: float = 300.0) -> dict[str, obj
         npm_cache.mkdir(parents=True, exist_ok=True)
         install_env["NPM_CONFIG_PREFIX"] = str(npm_prefix)
         install_env["NPM_CONFIG_CACHE"] = str(npm_cache)
-    completed = subprocess.run(
-        list(definition.install_command),
-        text=True,
-        capture_output=True,
-        timeout=timeout_seconds,
-        check=False,
-        env=install_env,
-    )
+    command = list(definition.install_command)
+    resolved_installer = find_external_executable(command[0], env=install_env)
+    if resolved_installer:
+        command[0] = resolved_installer
+    command = platform_process_command(command)
+    try:
+        completed = run_external_process(
+            command,
+            text=True,
+            capture_output=True,
+            timeout=timeout_seconds,
+            check=False,
+            env=install_env,
+            cancel_event=cancel_event,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "ok": False,
+            "cli_id": cli_id,
+            "path": "",
+            "exit_code": -1,
+            "message": str(exc),
+        }
     resolved = resolve_cli_executable(definition)
     output = "\n".join(part for part in (completed.stdout.strip(), completed.stderr.strip()) if part)
     return {
@@ -247,55 +317,6 @@ def install_cli(cli_id: str, *, timeout_seconds: float = 300.0) -> dict[str, obj
         "path": resolved or "",
         "exit_code": completed.returncode,
         "message": output[-2000:] or ("Installed." if resolved else "Installation failed."),
-    }
-
-
-def cli_auth_snapshot(cli_id: str) -> dict[str, object]:
-    definition = get_cli_definition(cli_id)
-    if definition is None:
-        return {"authenticated": False, "reason": "unknown_cli", "detail": ""}
-    if definition.bundled:
-        return {"authenticated": False, "reason": "api_configuration_required", "detail": ""}
-    resolved = resolve_cli_executable(definition)
-    if not resolved:
-        return {"authenticated": False, "reason": "not_installed", "detail": ""}
-    arguments: tuple[str, ...]
-    if cli_id == "claude_code":
-        arguments = ("auth", "status", "--json")
-    elif cli_id == "grok_build":
-        arguments = ("models",)
-    else:
-        arguments = ("login", "status")
-    try:
-        completed = subprocess.run(
-            _platform_cli_command(resolved, *arguments),
-            text=True,
-            capture_output=True,
-            timeout=5,
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return {"authenticated": False, "reason": "probe_failed", "detail": str(exc)}
-    output = "\n".join(part for part in (completed.stdout.strip(), completed.stderr.strip()) if part)
-    if cli_id == "claude_code":
-        try:
-            payload = json.loads(completed.stdout)
-        except json.JSONDecodeError:
-            payload = {}
-        authenticated = completed.returncode == 0 and bool(payload.get("loggedIn"))
-        method = str(payload.get("authMethod") or "")
-    elif cli_id == "grok_build":
-        authenticated = completed.returncode == 0 and "not authenticated" not in output.lower()
-        method = "account" if authenticated else ""
-    else:
-        authenticated = completed.returncode == 0 and "logged in" in output.lower()
-        method = "account" if authenticated else ""
-    return {
-        "authenticated": authenticated,
-        "reason": "" if authenticated else "not_logged_in",
-        "method": method,
-        "detail": output[-600:],
     }
 
 
@@ -312,11 +333,12 @@ def _cli_candidate_paths(executable: str) -> tuple[Path, ...]:
     ):
         if value:
             roots.append(Path(value).expanduser())
-    npm = shutil.which("npm")
+    npm = find_external_executable("npm")
     if npm:
+        command = platform_process_command([npm, "prefix", "-g"])
         try:
-            completed = subprocess.run(
-                [npm, "prefix", "-g"],
+            completed = run_external_process(
+                command,
                 text=True,
                 capture_output=True,
                 timeout=3,
@@ -342,9 +364,9 @@ def _platform_executable_names(executable: str) -> tuple[str, ...]:
 
 
 def _probe_cli_version(resolved: str) -> tuple[str, str]:
-    command = _platform_cli_command(resolved, "--version")
+    command = platform_process_command([resolved, "--version"])
     try:
-        completed = subprocess.run(
+        completed = run_external_process(
             command,
             text=True,
             capture_output=True,
@@ -357,20 +379,3 @@ def _probe_cli_version(resolved: str) -> tuple[str, str]:
     output = (completed.stdout or completed.stderr).strip().splitlines()
     version = output[0].strip() if output else ""
     return (version, "") if completed.returncode == 0 else ("", version or f"exit {completed.returncode}")
-
-
-def _platform_cli_command(resolved: str, *arguments: str) -> list[str]:
-    path = Path(resolved)
-    if os.name == "nt" and path.suffix.lower() in {".cmd", ".bat"}:
-        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", resolved, *arguments]
-    if os.name == "nt" and path.suffix.lower() == ".ps1":
-        return [
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            resolved,
-            *arguments,
-        ]
-    return [resolved, *arguments]

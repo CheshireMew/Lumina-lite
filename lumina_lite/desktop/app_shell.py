@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import sys
 from pathlib import Path
 
@@ -9,15 +8,15 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from lumina_lite.avatar.avatar_director import AvatarDirector
-from lumina_lite.avatar.manifest import load_avatar_manifest
-from lumina_lite.avatar.registry import resolve_avatar_manifest_path
+from lumina_lite.avatar.registry import resolve_startup_avatar
 from lumina_lite.avatar.sprite_player import SpritePlayer
 from lumina_lite.companion.events import EventBus, EventType, RuntimeEvent
 from lumina_lite.companion.runtime import CompanionRuntime
-from lumina_lite.config.cli_catalog import cli_snapshot, get_cli_definition
+from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
 from lumina_lite.config.service import ConfigService
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.avatar_window import AvatarWindow
+from lumina_lite.desktop.event_bridge import QtEventBridge
 from lumina_lite.desktop.qml_window import QmlControlWindow
 from lumina_lite.desktop.tray import TrayController
 from lumina_lite.diagnostics import (
@@ -27,41 +26,55 @@ from lumina_lite.diagnostics import (
     install_global_exception_logging,
     runtime_environment_snapshot,
 )
-from lumina_lite.memory.markdown_store import MarkdownMemoryStore
-from lumina_lite.memory.memory_service import MemoryService
-from lumina_lite.providers.registry import ProviderRegistry
+from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
+from lumina_lite.smoke import smoke_duration_ms
 
 logger = logging.getLogger("lumina_lite.app")
+APPLICATION_SHUTDOWN_TIMEOUT_MS = 30_000
 
 
 class DesktopShell:
-    def __init__(self) -> None:
-        self.config_service = ConfigService.load()
+    def __init__(
+        self,
+        *,
+        config_service: ConfigService | None = None,
+        app: QApplication | None = None,
+    ) -> None:
+        self.config_service = config_service or ConfigService.load()
         self.config = self.config_service.config
         self.log_path = configure_file_logging(self.config.app.data_dir)
         self.crash_log_path = install_global_exception_logging(self.config.app.data_dir)
-        existing_app = QApplication.instance()
+        existing_app = app if app is not None else QApplication.instance()
         if existing_app is None:
             self.app = QApplication(sys.argv)
         elif isinstance(existing_app, QApplication):
             self.app = existing_app
         else:
             raise RuntimeError("Lumina Lite requires a QApplication instance.")
-        self.app.setQuitOnLastWindowClosed(False)
         self.events = EventBus()
-        avatar_manifest_path = resolve_avatar_manifest_path(self.config.companion.character_id)
-        avatar_manifest = load_avatar_manifest(avatar_manifest_path)
+        self.avatar_resolution = resolve_startup_avatar(
+            self.config.companion.avatar_id
+        )
+        if self.avatar_resolution.recovered:
+            logger.warning(
+                "AVATAR STARTUP RECOVERED | requested=%s | active=%s | "
+                "reason=%s | detail=%s",
+                self.avatar_resolution.requested_avatar_id,
+                self.avatar_resolution.active_avatar_id or "placeholder",
+                self.avatar_resolution.recovery_reason,
+                self.avatar_resolution.recovery_detail,
+            )
         self.avatar_director = AvatarDirector(
             self.events,
-            sprite_player=SpritePlayer(avatar_manifest),
+            sprite_player=SpritePlayer(self.avatar_resolution.manifest),
         )
-        self.memory = MemoryService(
-            store=MarkdownMemoryStore(self.config.memory.path),
-            event_bus=self.events,
-            recent_turn_limit=self.config.memory.recent_turn_limit,
+        service_graph = RuntimeServiceGraph.create(
+            config=self.config,
+            events=self.events,
+            avatar=self.avatar_resolution,
         )
-        self.providers = ProviderRegistry(self.config)
-        cli_definition = get_cli_definition(self.config.agent.cli_id)
+        self.memory = service_graph.memory
+        self.providers = service_graph.providers
         logger.info(
             "APPLICATION STARTUP\n%s",
             developer_json(
@@ -74,23 +87,27 @@ class DesktopShell:
                     "log_path": self.log_path,
                     "crash_log_path": self.crash_log_path,
                     "environment": runtime_environment_snapshot(Path(__file__).resolve().parents[2]),
-                    "character_id": self.config.companion.character_id,
+                    "configured_avatar_id": self.config.companion.avatar_id,
+                    "active_avatar_id": (
+                        self.avatar_resolution.active_avatar_id
+                        or "placeholder"
+                    ),
+                    "avatar_recovery_reason": (
+                        self.avatar_resolution.recovery_reason
+                    ),
                     "agent_mode": self.config.agent.mode,
                     "execution_cli": self.config.agent.cli_id,
                     "execution_auth_mode": self.config.agent.auth_mode,
                     "workspace_root": self.config.agent.workspace_root,
                     "providers": self.providers.capability_status(),
-                    "execution_cli_status": (
-                        cli_snapshot(cli_definition) if cli_definition is not None else {}
-                    ),
+                    "execution_cli_status": {"cli_id": self.config.agent.cli_id},
                 }
             ),
         )
         self.runtime = CompanionRuntime(
             config_service=self.config_service,
             event_bus=self.events,
-            memory=self.memory,
-            providers=self.providers,
+            service_graph=service_graph,
             avatar_director=self.avatar_director,
         )
         self.avatar_playback = AvatarPlaybackController(display_name=self.avatar_director.display_name)
@@ -100,7 +117,16 @@ class DesktopShell:
             playback=self.avatar_playback,
             display_name=self.avatar_director.display_name,
         )
-        self.control_window = QmlControlWindow(runtime=self.runtime, playback=self.avatar_playback)
+        self.control_window = QmlControlWindow(
+            runtime=self.runtime,
+            playback=self.avatar_playback,
+            avatar_resolution=self.avatar_resolution,
+            can_hide_to_tray=lambda: bool(
+                getattr(self, "tray", None) is not None
+                and self.tray.available
+            ),
+            quit_application=self.app.quit,
+        )
         self.tray = TrayController(
             app=self.app,
             avatar_window=self.avatar_window,
@@ -108,27 +134,63 @@ class DesktopShell:
             app_name=self.config.app.name,
             language=self.config.app.language,
         )
+        self.app.setQuitOnLastWindowClosed(not self.tray.available)
+        self._shell_event_bridge = QtEventBridge()
+        self._shell_event_bridge.event_received.connect(self._handle_runtime_event)
         self.events.subscribe(self.avatar_playback.post_event)
         self.events.subscribe(self.control_window.post_event)
-        self.events.subscribe(self._handle_runtime_event)
+        self.events.subscribe(self._shell_event_bridge.post)
+        self._shutdown_report: ShutdownReport | None = None
         self.app.aboutToQuit.connect(self.shutdown)
 
     def run(self) -> int:
+        self._show_initial_windows()
+        self.runtime.start()
+        smoke_ms = smoke_duration_ms()
+        if smoke_ms > 0:
+            self.control_window.exercise_overlays_for_smoke(smoke_ms)
+            QTimer.singleShot(smoke_ms, self.app.quit)
+        return self.app.exec()
+
+    def _show_initial_windows(self) -> None:
         if self.config.desktop.start_avatar_window:
             self.avatar_window.show()
         if self.config.desktop.start_control_window:
             self.control_window.show()
-        self.runtime.start()
-        smoke_ms = int(os.environ.get("LUMINA_LITE_SMOKE_MS", "0") or "0")
-        if smoke_ms > 0:
-            QTimer.singleShot(smoke_ms, self.app.quit)
-        return self.app.exec()
+        if (
+            not self.config.desktop.start_avatar_window
+            and not self.config.desktop.start_control_window
+            and not self.tray.available
+        ):
+            logger.warning(
+                "No startup window was configured and the system tray is "
+                "unavailable; opening the control window to keep the app reachable."
+            )
+            self.control_window.show()
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> ShutdownReport:
+        if self._shutdown_report is not None:
+            return self._shutdown_report
         logger.info("APPLICATION SHUTDOWN requested")
-        self.control_window.shutdown()
+        deadline = ShutdownDeadline.after_milliseconds(
+            APPLICATION_SHUTDOWN_TIMEOUT_MS
+        )
+        # Every domain receives cancellation before any domain begins waiting.
+        # Frame decoding shares the Qt pool with desktop bridge work, so it must
+        # be cancelled before the control window's shared pool wait.
         self.avatar_playback.stop()
-        self.runtime.shutdown()
+        self.control_window.request_shutdown()
+        self.runtime.request_shutdown()
+        desktop_report = self.control_window.wait_for_shutdown(deadline)
+        runtime_report = self.runtime.wait_for_shutdown(deadline)
+        report = ShutdownReport.combine(desktop_report, runtime_report)
+        self._shutdown_report = report
+        if not report.ok:
+            logger.critical(
+                "APPLICATION SHUTDOWN INCOMPLETE | lingering_workers=%s",
+                ",".join(report.lingering_workers),
+            )
+        return report
 
     def show_control_window(self) -> None:
         if self.control_window.isMinimized():
@@ -149,7 +211,7 @@ class DesktopShell:
             developer_json(
                 {
                     "language": self.config.app.language,
-                    "character_id": self.config.companion.character_id,
+                    "avatar_id": self.config.companion.avatar_id,
                     "agent_mode": self.config.agent.mode,
                     "execution_cli": self.config.agent.cli_id,
                     "chat_profile_id": self.config.ai.chat_profile_id,
@@ -159,4 +221,5 @@ class DesktopShell:
         )
         self.tray.set_language(self.config.app.language)
         self.tray.set_app_name(self.config.app.name)
+        self.control_window.set_app_name(self.config.app.name)
         self.avatar_window.set_always_on_top(self.config.desktop.avatar_always_on_top)

@@ -1,74 +1,31 @@
 from __future__ import annotations
 
+from lumina_lite.desktop.config_recovery import format_config_recovery_text
 from lumina_lite.desktop.i18n import Translator
 
 
-def memory_capture_status_text(payload: dict[str, object], tr: Translator) -> str:
-    categories = payload.get("categories")
-    if not isinstance(categories, list) or not categories:
-        updates = payload.get("memory_updates")
-        if isinstance(updates, list):
-            categories = [item.get("category") for item in updates if isinstance(item, dict) and item.get("category")]
-    labels: list[str] = []
-    seen: set[str] = set()
-    for category in categories if isinstance(categories, list) else []:
-        key = str(category or "").strip().lower()
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        labels.append(tr.t(f"main.memory.{key}"))
-    if not labels:
-        memory_ids = payload.get("memory_ids")
-        labels.append(str(len(memory_ids) if isinstance(memory_ids, list) and memory_ids else 1))
-    updates = payload.get("memory_updates")
-    has_pending = isinstance(updates, list) and any(
-        isinstance(item, dict) and item.get("status") == "pending" for item in updates
-    )
-    key = "main.memory_pending" if has_pending else "main.memory_captured"
-    return tr.t(key, items="、".join(labels))
-
-
 def turn_state_detail_text(
-    assessment: dict[str, object],
+    role_turn: dict[str, object],
     context_pack: dict[str, object],
     tr: Translator,
     agent_decisions: list[dict[str, object]] | None = None,
 ) -> str:
-    if not assessment and not context_pack and not agent_decisions:
+    if not role_turn and not context_pack and not agent_decisions:
         return tr.t("main.turn_state.empty")
 
     lines: list[str] = []
-    if assessment:
-        lines.append(tr.t("main.turn_state.assessment"))
+    if role_turn:
+        lines.append(tr.t("main.turn_state.role_turn"))
         for key, label_key in (
-            ("intent", "main.turn_state.intent"),
-            ("emotion", "main.turn_state.emotion"),
-            ("intimacy", "main.turn_state.intimacy"),
-            ("response_style", "main.turn_state.response_style"),
-            ("relationship_role", "main.turn_state.relationship_role"),
-            ("relationship_stage", "main.turn_state.relationship_stage"),
+            ("route", "main.turn_state.route"),
+            ("dialogue_act", "main.turn_state.dialogue_act"),
+            ("user_need", "main.turn_state.user_need"),
+            ("response_mode", "main.turn_state.response_mode"),
+            ("affect", "main.turn_state.emotion"),
         ):
-            value = str(assessment.get(key) or "").strip()
+            value = str(role_turn.get(key) or "").strip()
             if value:
                 lines.append(f"{tr.t(label_key)}: {value}")
-        strategy = assessment.get("response_strategy")
-        if isinstance(strategy, dict):
-            priority_label = response_strategy_status_label(strategy, tr)
-            if priority_label:
-                lines.append(f"{tr.t('main.turn_state.strategy')}: {priority_label}")
-            for key, label_key in (
-                ("opening", "main.turn_state.opening"),
-                ("depth", "main.turn_state.depth"),
-                ("avoid", "main.turn_state.avoid"),
-            ):
-                value = str(strategy.get(key) or "").strip()
-                if value:
-                    lines.append(f"{tr.t(label_key)}: {value}")
-        signals = assessment.get("signals")
-        if isinstance(signals, dict):
-            signal_parts = [f"{key}={value}" for key, value in signals.items() if value not in ("", None, False)]
-            if signal_parts:
-                lines.append(f"{tr.t('main.turn_state.signals')}: {', '.join(signal_parts)}")
 
     if context_pack:
         if lines:
@@ -93,9 +50,7 @@ def _append_context_pack_detail_lines(
     lines.append(title or tr.t("main.turn_state.context"))
     for key, label_key in (
         ("phase", "main.turn_state.phase"),
-        ("intent", "main.turn_state.intent"),
-        ("emotion", "main.turn_state.emotion"),
-        ("response_style", "main.turn_state.response_style"),
+        ("request_purpose", "main.turn_state.request_purpose"),
     ):
         value = str(context_pack.get(key) or "").strip()
         if value:
@@ -103,6 +58,16 @@ def _append_context_pack_detail_lines(
     user_message_chars = context_pack.get("user_message_chars")
     if isinstance(user_message_chars, int):
         lines.append(tr.t("main.turn_state.user_message_chars", count=user_message_chars))
+    token_estimate = context_pack.get("input_token_estimate")
+    token_budget = context_pack.get("input_token_budget")
+    if isinstance(token_estimate, int) and isinstance(token_budget, int):
+        lines.append(
+            tr.t(
+                "main.turn_state.token_budget",
+                estimate=token_estimate,
+                budget=token_budget,
+            )
+        )
     section_lengths = context_pack.get("section_lengths")
     section_present = context_pack.get("section_present")
     if isinstance(section_lengths, dict):
@@ -185,7 +150,7 @@ def turn_state_history_detail_text(
         )
         context_pack = normalized_context_packs[-1] if normalized_context_packs else {}
         agent_decisions = entry.get("agent_decisions")
-        assessment = entry.get("assessment")
+        role_turn = entry.get("role_turn")
         lines = [header]
         if user_message:
             lines.append(f"{tr.t('main.turn_state.user_message')}: {user_message}")
@@ -193,14 +158,14 @@ def turn_state_history_detail_text(
             lines.append(f"{tr.t('main.turn_state.assistant_message')}: {assistant_message}")
         if len(normalized_context_packs) > 1:
             detail = _turn_state_detail_with_context_history_text(
-                assessment if isinstance(assessment, dict) else {},
+                role_turn if isinstance(role_turn, dict) else {},
                 normalized_context_packs,
                 agent_decisions if isinstance(agent_decisions, list) else [],
                 tr,
             )
         else:
             detail = turn_state_detail_text(
-                assessment if isinstance(assessment, dict) else {},
+                role_turn if isinstance(role_turn, dict) else {},
                 context_pack if isinstance(context_pack, dict) else {},
                 tr,
                 agent_decisions if isinstance(agent_decisions, list) else [],
@@ -212,15 +177,15 @@ def turn_state_history_detail_text(
 
 
 def _turn_state_detail_with_context_history_text(
-    assessment: dict[str, object],
+    role_turn: dict[str, object],
     context_packs: list[dict[str, object]],
     agent_decisions: list[dict[str, object]],
     tr: Translator,
 ) -> str:
     lines: list[str] = []
-    assessment_text = turn_state_detail_text(assessment, {}, tr, [])
-    if assessment_text and assessment_text != tr.t("main.turn_state.empty"):
-        lines.extend(assessment_text.splitlines())
+    role_turn_text = turn_state_detail_text(role_turn, {}, tr, [])
+    if role_turn_text and role_turn_text != tr.t("main.turn_state.empty"):
+        lines.extend(role_turn_text.splitlines())
     for index, context_pack in enumerate(context_packs, start=1):
         if lines:
             lines.append("")
@@ -240,14 +205,14 @@ def _turn_state_detail_with_context_history_text(
 def normalized_turn_state_entry(entry: dict[str, object]) -> dict[str, object]:
     if not isinstance(entry, dict):
         return {}
-    assessment = entry.get("assessment")
+    role_turn = entry.get("role_turn")
     context_packs = entry.get("context_packs")
     if not isinstance(context_packs, list):
         context_pack = entry.get("context_pack")
         context_packs = [context_pack] if isinstance(context_pack, dict) else []
     normalized_contexts = [dict(item) for item in context_packs if isinstance(item, dict)]
     normalized: dict[str, object] = {
-        "assessment": dict(assessment) if isinstance(assessment, dict) else {},
+        "role_turn": dict(role_turn) if isinstance(role_turn, dict) else {},
         "context_packs": normalized_contexts,
     }
     agent_decisions = entry.get("agent_decisions")
@@ -263,7 +228,7 @@ def normalized_turn_state_entry(entry: dict[str, object]) -> dict[str, object]:
     if assistant_message:
         normalized["assistant_message"] = assistant_message
     if (
-        not normalized["assessment"]
+        not normalized["role_turn"]
         and not normalized_contexts
         and not normalized_agent_decisions
         and not user_message
@@ -298,28 +263,18 @@ def config_recovery_notice_text(payload: dict[str, object], tr: Translator) -> s
     reason = str(payload.get("reason") or "").strip()
     source_path = str(payload.get("source_path") or "").strip()
     invalid_fields = payload.get("invalid_fields")
-    section_text = ""
-    if isinstance(invalid_fields, list):
-        names = [str(item).strip() for item in invalid_fields if str(item).strip()]
-        if names:
-            section_text = tr.t("main.config_recovery.sections", sections=", ".join(names))
-    reason_text = tr.t(
-        {
-            "damaged_toml": "main.config_recovery.reason.damaged_toml",
-            "read_error": "main.config_recovery.reason.read_error",
-            "invalid_root": "main.config_recovery.reason.invalid_root",
-            "invalid_fields": "main.config_recovery.reason.invalid_fields",
-        }.get(reason, "main.config_recovery.reason.unknown")
+    names = (
+        [str(item).strip() for item in invalid_fields if str(item).strip()]
+        if isinstance(invalid_fields, list)
+        else []
     )
-    lines = [
-        tr.t("main.config_recovery.title"),
-        tr.t("main.config_recovery.detail", reason=reason_text),
-    ]
-    if source_path:
-        lines.append(tr.t("main.config_recovery.path", path=source_path))
-    if section_text:
-        lines.append(section_text)
-    return "\n".join(lines)
+    return format_config_recovery_text(
+        reason=reason,
+        source_path=source_path,
+        invalid_fields=names,
+        tr=tr,
+        include_title=True,
+    )
 
 
 def setup_check_text(payload: dict[str, object], tr: Translator) -> str:
@@ -329,27 +284,27 @@ def setup_check_text(payload: dict[str, object], tr: Translator) -> str:
         for name, status in tools.items():
             if isinstance(status, dict) and bool(status.get("required", True)) and not status.get("available"):
                 missing.append(str(name))
-    chat_connection = payload.get("chat_connection")
-    chat_connection_missing = (
-        isinstance(chat_connection, dict)
-        and bool(chat_connection.get("required", True))
-        and not bool(chat_connection.get("configured"))
+    chat_provider = payload.get("chat_provider")
+    chat_provider_missing = (
+        isinstance(chat_provider, dict)
+        and bool(chat_provider.get("required", True))
+        and not bool(chat_provider.get("configured"))
     )
-    agent_connection = payload.get("agent_connection")
-    agent_connection_missing = (
-        isinstance(agent_connection, dict)
-        and bool(agent_connection.get("required", True))
-        and not bool(agent_connection.get("configured"))
+    execution = payload.get("execution")
+    execution_missing = (
+        isinstance(execution, dict)
+        and bool(execution.get("required", False))
+        and not bool(execution.get("configured"))
     )
     workspace_missing = bool(payload.get("workspace_required")) and not bool(payload.get("workspace_exists", True))
-    if not missing and not chat_connection_missing and not agent_connection_missing and not workspace_missing:
+    if not missing and not chat_provider_missing and not execution_missing and not workspace_missing:
         return ""
     lines = [tr.t("main.setup_check.title")]
     if missing:
         lines.append(tr.t("main.setup_check.missing_tools", tools=", ".join(missing)))
-    if chat_connection_missing:
+    if chat_provider_missing:
         lines.append(tr.t("main.setup_check.chat_connection_missing"))
-    if agent_connection_missing:
+    if execution_missing:
         lines.append(tr.t("main.setup_check.agent_connection_missing"))
     if workspace_missing:
         lines.append(tr.t("main.setup_check.workspace_missing"))
@@ -387,26 +342,96 @@ def agent_step_status_text(payload: dict[str, object], tr: Translator) -> str:
     return tr.t("main.agent_step.running", summary=summary or "Agent")
 
 
-def agent_cli_permission_options(payload: dict[str, object]) -> list[tuple[str, str]]:
-    labels = payload.get("options")
-    raw_options = payload.get("options_raw")
-    options: list[tuple[str, str]] = []
-    if isinstance(labels, list):
-        for index, label_item in enumerate(labels):
-            label = str(label_item or "").strip()
-            value = label
-            if isinstance(raw_options, list) and index < len(raw_options):
-                raw = raw_options[index]
-                if isinstance(raw, dict):
-                    value = str(raw.get("value") or raw.get("label") or label).strip()
-                    label = str(raw.get("label") or label or value).strip()
-                elif isinstance(raw, str):
-                    value = raw.strip()
-            if label and value:
-                options.append((label, value))
-    if options:
-        return options
-    return [("yes", "yes"), ("no", "no")]
+def agent_permission_prompt(
+    payload: dict[str, object],
+    tr: Translator,
+) -> dict[str, object]:
+    raw_engine = str(payload.get("engine") or "Agent CLI").strip()
+    engine = {
+        "lumina_cli": "Lumina CLI",
+        "claude_code": "Claude Code",
+        "codex_cli": "Codex CLI",
+        "grok_build": "Grok Build",
+    }.get(raw_engine, raw_engine)
+    tool = str(payload.get("tool") or "").strip()
+    normalized_tool = tool.lower().replace("_", "").replace("-", "")
+    if normalized_tool in {
+        "bash",
+        "commandexecution",
+        "powershell",
+        "runcommand",
+        "shell",
+        "terminal",
+    }:
+        question_key = "main.agent_permission.question.command"
+    elif normalized_tool in {
+        "delete",
+        "deletepath",
+        "edit",
+        "filechange",
+        "move",
+        "movepath",
+        "patch",
+        "write",
+        "writetext",
+    }:
+        question_key = "main.agent_permission.question.file_change"
+    elif normalized_tool in {
+        "fetch",
+        "glob",
+        "grep",
+        "read",
+        "readfile",
+        "search",
+    }:
+        question_key = "main.agent_permission.question.read"
+    elif normalized_tool in {"permission", "permissions"} or str(
+        payload.get("protocol") or ""
+    ).strip() == "codex_permissions_json_rpc":
+        question_key = "main.agent_permission.question.permissions"
+    elif tool:
+        question_key = "main.agent_permission.question.tool"
+    else:
+        question_key = "main.agent_permission.default_question"
+
+    if question_key == "main.agent_permission.default_question":
+        message = tr.t(question_key)
+    else:
+        message = tr.t(question_key, engine=engine, tool=tool or "tool")
+
+    detail_parts: list[str] = []
+    action_detail = str(payload.get("detail") or "").strip()
+    if action_detail:
+        detail_parts.append(action_detail)
+    raw_prompt = str(payload.get("text") or "").strip()
+    if raw_prompt:
+        detail_parts.append(
+            tr.t("main.agent_permission.cli_prompt", text=raw_prompt)
+        )
+    return {
+        "task_id": str(payload.get("task_id") or ""),
+        "question_id": str(payload.get("question_id") or ""),
+        "title": tr.t("main.agent_permission.title"),
+        "message": message,
+        "engine": engine,
+        "detail": "\n".join(detail_parts),
+        "workspace_root": str(payload.get("workspace_root") or ""),
+        "options": [
+            {"label": label, "value": value}
+            for label, value in agent_cli_permission_options(payload, tr)
+        ],
+    }
+
+
+def agent_cli_permission_options(
+    payload: dict[str, object],
+    tr: Translator,
+) -> list[tuple[str, str]]:
+    del payload
+    return [
+        (tr.t("main.agent_permission.allow_once"), "yes"),
+        (tr.t("main.agent_permission.deny"), "no"),
+    ]
 
 
 def agent_capability_status_text(payload: dict[str, object], tr: Translator) -> str:
@@ -430,27 +455,6 @@ def agent_capability_status_text(payload: dict[str, object], tr: Translator) -> 
     if command:
         lines.append(tr.t("main.agent_capability.command", command=command))
     return "\n".join(lines)
-
-
-def assistant_finished_status_text(payload: dict[str, object], tr: Translator) -> str:
-    assessment = payload.get("assessment")
-    if not isinstance(assessment, dict):
-        return ""
-    intent = str(assessment.get("intent") or "").strip()
-    relationship_role = str(assessment.get("relationship_role") or "").strip()
-    strategy = assessment.get("response_strategy")
-    mode_key = {
-        "emotional_support": "main.companion_mode.support",
-        "planning": "main.companion_mode.planning",
-        "agent_request": "main.companion_mode.agent",
-    }.get(intent, "main.companion_mode.chat")
-    mode = tr.t(mode_key)
-    strategy_label = response_strategy_status_label(strategy, tr)
-    if strategy_label:
-        mode = tr.t("main.companion_state.with_strategy", mode=mode, strategy=strategy_label)
-    if relationship_role == "long_term_companion":
-        return tr.t("main.companion_state.long_term", mode=mode)
-    return tr.t("main.companion_state.basic", mode=mode)
 
 
 def turn_failure_text(payload: dict[str, object], tr: Translator) -> str:
@@ -479,21 +483,13 @@ def turn_failure_status_text(payload: dict[str, object], tr: Translator) -> str:
     return tr.t(key)
 
 
-def response_strategy_status_label(value: object, tr: Translator) -> str:
-    if not isinstance(value, dict):
-        return ""
-    priority = str(value.get("priority") or "").strip()
-    if not priority:
-        return ""
-    key = {
-        "comfort_first": "main.response_strategy.comfort_first",
-        "direct_but_warm": "main.response_strategy.direct_but_warm",
-        "shared_progress": "main.response_strategy.shared_progress",
-        "authorized_task_with_state": "main.response_strategy.authorized_task_with_state",
-        "authorized_task": "main.response_strategy.authorized_task",
-        "share_positive_state": "main.response_strategy.share_positive_state",
-        "present_chat": "main.response_strategy.present_chat",
-    }.get(priority, "")
-    if not key:
-        return priority
-    return tr.t(key)
+def runtime_error_text(payload: dict[str, object], tr: Translator) -> str:
+    kind = str(payload.get("kind") or "").strip()
+    known_kinds = {
+        "agent_task_storage_corrupt",
+        "agent_result_presentation",
+        "agent_task_persistence",
+        "conversation_curation_state_corrupt",
+    }
+    key = kind if kind in known_kinds else "default"
+    return tr.t(f"main.runtime_error.{key}")

@@ -1,0 +1,12 @@
+{
+  "avatar_id": "loop-string",
+  "display_name": "Loop String",
+  "default_motion": "idle",
+  "motions": {
+    "idle": {
+      "path": "idle",
+      "fps": 8,
+      "loop": "false"
+    }
+  }
+}

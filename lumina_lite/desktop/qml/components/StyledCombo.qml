@@ -4,11 +4,14 @@ import "../Theme.js" as Theme
 
 ComboBox {
     id: root
+    property string accessibleName: ""
     implicitHeight: 42
     leftPadding: 14
     rightPadding: 38
     font.family: Theme.font
     font.pixelSize: 13
+    Accessible.name: accessibleName || currentText
+    Accessible.role: Accessible.ComboBox
 
     function optionText(item, rowModel) {
         if (!root.textRole)
@@ -63,9 +66,12 @@ ComboBox {
         }
     }
     delegate: ItemDelegate {
+        id: comboDelegate
         width: root.width - 12
         height: 38
         highlighted: root.highlightedIndex === index
+        Accessible.name: root.optionText(modelData, model)
+        Accessible.role: Accessible.ListItem
         contentItem: Text {
             text: root.optionText(modelData, model)
             color: Theme.text
@@ -76,7 +82,7 @@ ComboBox {
         }
         background: Rectangle {
             radius: 9
-            color: parent.highlighted ? "#20FFFFFF" : "transparent"
+            color: comboDelegate.highlighted ? "#20FFFFFF" : "transparent"
         }
     }
 }

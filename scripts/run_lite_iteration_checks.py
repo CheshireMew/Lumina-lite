@@ -9,19 +9,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lumina_lite.avatar.avatar_director import AvatarDirector
-from lumina_lite.companion.events import EventBus
-from lumina_lite.companion.project_iteration import (
+from lumina_lite.config.loader import load_config
+from lumina_lite.tooling.project_iteration import (
+    ProjectIterationService,
     action_result_status,
     iteration_result_to_dict,
     write_project_iteration_artifacts,
 )
-from lumina_lite.companion.runtime import CompanionRuntime
-from lumina_lite.config.loader import load_config
-from lumina_lite.config.service import ConfigService
-from lumina_lite.memory.markdown_store import MarkdownMemoryStore
-from lumina_lite.memory.memory_service import MemoryService
-from lumina_lite.providers.registry import ProviderRegistry
 
 
 def main() -> int:
@@ -35,20 +29,11 @@ def main() -> int:
         config,
         agent=replace(config.agent, workspace_root=ROOT),
     )
-    events = EventBus()
-    memory = MemoryService(
-        store=MarkdownMemoryStore(config.memory.path),
-        event_bus=events,
-        recent_turn_limit=config.memory.recent_turn_limit,
+    service = ProjectIterationService(
+        workspace_root=config.agent.workspace_root,
+        command_timeout_seconds=config.agent.command_timeout_seconds,
     )
-    runtime = CompanionRuntime(
-        config_service=ConfigService.in_memory(config),
-        event_bus=events,
-        memory=memory,
-        providers=ProviderRegistry(config),
-        avatar_director=AvatarDirector(events),
-    )
-    result = runtime.run_project_iteration_checks()
+    result = service.run_checks()
     artifacts = write_project_iteration_artifacts(result, output_dir=args.output_dir, base_dir=ROOT)
     artifact_chain = artifacts["artifact_chain"]
     report_data = iteration_result_to_dict(result)

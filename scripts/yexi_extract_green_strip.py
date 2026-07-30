@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-DEFAULT_CHARACTER_ROOT = Path("lumina_lite/assets/characters/yexi")
+DEFAULT_CHARACTER_ROOT = Path("lumina_lite/assets/avatars/yexi")
 DEFAULT_QA_ROOT = Path("work/yexi-animation/qa")
 DEFAULT_KEY = "#00FF00"
 FRAME_EXTENSIONS = (".png", ".webp")

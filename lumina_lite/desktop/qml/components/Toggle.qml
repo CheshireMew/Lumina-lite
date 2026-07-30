@@ -4,6 +4,9 @@ import "../Theme.js" as Theme
 
 Switch {
     id: root
+    property string label: ""
+    Accessible.name: label
+    Accessible.role: Accessible.CheckBox
     indicator: Rectangle {
         implicitWidth: 42
         implicitHeight: 24
@@ -11,8 +14,8 @@ Switch {
         y: parent.height / 2 - height / 2
         radius: 12
         color: root.checked ? Theme.accent : "#20FFFFFF"
-        border.width: 1
-        border.color: root.checked ? "#70E8799A" : Theme.border
+        border.width: root.activeFocus ? 2 : 1
+        border.color: root.activeFocus ? Theme.accent : (root.checked ? "#70E8799A" : Theme.border)
         Rectangle {
             x: root.checked ? parent.width - width - 3 : 3
             y: 3

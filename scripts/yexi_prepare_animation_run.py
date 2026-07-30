@@ -237,7 +237,7 @@ def main() -> None:
         )
 
     request = {
-        "character_id": "yexi",
+        "avatar_id": "yexi",
         "display_name": "夜希",
         "source_of_truth": "references/front-reference.png",
         "secondary_reference": "references/view-reference.png",

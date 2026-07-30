@@ -1,0 +1,17 @@
+{
+  "avatar_id": "anchor-nonfinite",
+  "display_name": "Anchor Nonfinite",
+  "default_motion": "idle",
+  "motions": {
+    "idle": {
+      "path": "idle",
+      "fps": 8,
+      "loop": true,
+      "anchor": {
+        "x": NaN,
+        "y": 1.0,
+        "space": "frame"
+      }
+    }
+  }
+}

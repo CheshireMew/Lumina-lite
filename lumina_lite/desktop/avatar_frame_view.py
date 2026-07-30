@@ -4,6 +4,8 @@ from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QPointF, Qt, QVaria
 from PySide6.QtGui import QMouseEvent, QPainter, QPaintEvent, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QWidget
 
+from lumina_lite.avatar.geometry import clamp_unit, float_or_default
+
 MIN_AVATAR_SCALE = 0.1
 MAX_AVATAR_SCALE = 5.0
 WHEEL_SCALE_FACTOR = 1.1
@@ -230,16 +232,3 @@ def parse_anchor(raw: object) -> tuple[float, float]:
     return clamp_unit(float_or_default(raw.get("x"), 0.5)), clamp_unit(
         float_or_default(raw.get("y"), 1.0)
     )
-
-
-def float_or_default(raw: object, default: float) -> float:
-    if not isinstance(raw, (int, float, str)):
-        return default
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        return default
-
-
-def clamp_unit(value: float) -> float:
-    return min(1.0, max(0.0, value))

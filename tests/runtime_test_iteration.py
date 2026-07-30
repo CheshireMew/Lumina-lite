@@ -1,6 +1,30 @@
 from __future__ import annotations
 
+import pytest
+
 from tests.runtime_test_support import *  # noqa: F403
+
+
+def test_iteration_artifact_loader_requires_a_bounded_json_object(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lumina_lite.tooling.iteration_controller as controller
+
+    oversized = tmp_path / "oversized.json"
+    oversized.write_bytes(b"x" * 65)
+    array_root = tmp_path / "array.json"
+    array_root.write_text("[]", encoding="utf-8")
+    invalid_utf8 = tmp_path / "invalid.json"
+    invalid_utf8.write_bytes(b"\xff")
+    monkeypatch.setattr(controller, "ITERATION_ARTIFACT_MAX_BYTES", 64)
+
+    with pytest.raises(ValueError, match="exceeds"):
+        controller.load_next_task(oversized)
+    with pytest.raises(ValueError, match="root must be an object"):
+        controller.load_next_task(array_root)
+    with pytest.raises(ValueError, match="valid UTF-8 JSON"):
+        controller.load_next_task(invalid_utf8)
 
 
 def test_runtime_uses_existing_curated_project_relationship_on_later_echo_turn(tmp_path: Path) -> None:
@@ -14,16 +38,6 @@ def test_runtime_uses_existing_curated_project_relationship_on_later_echo_turn(t
         providers=ProvidersSection(stt="none", tts="none"),
     )
     events = EventBus()
-    replies: list[str] = []
-    assessments: list[dict[str, str]] = []
-
-    def capture(event) -> None:
-        if event.type is EventType.ASSISTANT_MESSAGE_FINISHED:
-            replies.append(str(event.payload.get("content") or ""))
-        if event.type is EventType.COMPANION_TURN_ASSESSED:
-            assessments.append(event.payload)
-
-    events.subscribe(capture)
     memory = MemoryService(
         store=MarkdownMemoryStore(config.memory.path),
         event_bus=events,
@@ -32,8 +46,12 @@ def test_runtime_uses_existing_curated_project_relationship_on_later_echo_turn(t
     runtime = CompanionRuntime(
         config_service=ConfigService.in_memory(config),
         event_bus=events,
-        memory=memory,
-        providers=ProviderRegistry(config),
+        service_graph=RuntimeServiceGraph.create(
+            config=config,
+            events=events,
+            memory=memory,
+            providers=ProviderRegistry(config),
+        ),
         avatar_director=AvatarDirector(events),
     )
     runtime.create_memory_item(
@@ -42,39 +60,15 @@ def test_runtime_uses_existing_curated_project_relationship_on_later_echo_turn(t
     )
     runtime.submit_user_text("你还记得这个项目的方向吗？")
 
-    evidence = runtime._role_harness._evidence.evidence_for("你还记得这个项目的方向吗？")
+    evidence = runtime._services.role_harness._evidence.evidence_for("你还记得这个项目的方向吗？")
     evidence_text = "\n".join(item.content for item in evidence)
     assert "有记忆、有温度" in evidence_text
     assert "虚拟伴侣" in evidence_text
     assert "功能服务于长期陪伴" in evidence_text
 
-def test_runtime_runs_project_iteration_checks_without_polluting_memory(tmp_path: Path) -> None:
-    config = AppConfig(
-        app=AppSection(data_dir=tmp_path / "data"),
-        desktop=DesktopSection(),
-        companion=CompanionSection(user_name="Tester"),
-        memory=MemorySection(path=tmp_path / "memory"),
-        audio=AudioSection(),
-        providers=ProvidersSection(stt="none", tts="none"),
-        agent=AgentSection(workspace_root=tmp_path, permission_mode="accept_edits"),
-    )
-    events = EventBus()
-    seen: list[EventType] = []
-    events.subscribe(lambda event: seen.append(event.type))
-    memory = MemoryService(
-        store=MarkdownMemoryStore(config.memory.path),
-        event_bus=events,
-        recent_turn_limit=20,
-    )
-    runtime = CompanionRuntime(
-        config_service=ConfigService.in_memory(config),
-        event_bus=events,
-        memory=memory,
-        providers=ProviderRegistry(config),
-        avatar_director=AvatarDirector(events),
-    )
-
-    result = runtime.run_project_iteration_checks(
+def test_project_iteration_service_runs_checks_outside_companion_runtime(tmp_path: Path) -> None:
+    service = ProjectIterationService(workspace_root=tmp_path, command_timeout_seconds=30)
+    result = service.run_checks(
         checks=[
             IterationCheck(
                 "python_ok",
@@ -96,9 +90,6 @@ def test_runtime_runs_project_iteration_checks_without_polluting_memory(tmp_path
     assert result.ok is True
     assert all(item.ok for item in result.results)
     assert "iteration-ok" in result.results[0].output
-    assert EventType.AGENT_TASK_FINISHED not in seen
-    assert memory.build_context("Run") == ""
-    assert memory.list_memory_items() == []
 
     json_path, markdown_path = write_iteration_reports(result, output_dir=tmp_path / "reports")
     report = json.loads(json_path.read_text(encoding="utf-8"))
@@ -114,7 +105,7 @@ def test_runtime_runs_project_iteration_checks_without_polluting_memory(tmp_path
 
     assert task["title"] == "Continue the next scoped Lumina Lite iteration"
     assert task["source_report"] == str(tmp_path / "reports" / "latest.json")
-    assert task["source_report_digest"] == report_digest(report)
+    assert task["source_report_digest"] == json_digest(report)
     assert "npm run iterate" in task["verification_commands"]
     assert "Suggested Steps" in task_markdown.read_text(encoding="utf-8")
 
@@ -132,6 +123,25 @@ def test_runtime_runs_project_iteration_checks_without_polluting_memory(tmp_path
     assert artifacts["iteration_status"]["ok"] is True
     assert artifacts["iteration_status"]["skipped_checks"] == []
 
+
+def test_default_iteration_runtime_test_budget_covers_the_complete_suite() -> None:
+    from lumina_lite.tooling.project_iteration import (
+        RUNTIME_TEST_TIMEOUT_SECONDS,
+        default_lite_checks,
+    )
+
+    runtime_check = next(
+        check
+        for check in default_lite_checks()
+        if check.name == "runtime_tests"
+    )
+
+    assert runtime_check.action.arguments["timeout_seconds"] == (
+        RUNTIME_TEST_TIMEOUT_SECONDS
+    )
+    assert RUNTIME_TEST_TIMEOUT_SECONDS >= 600
+
+
 def test_project_iteration_checks_use_internal_verifier_not_selected_cli(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path / "data"),
@@ -142,26 +152,16 @@ def test_project_iteration_checks_use_internal_verifier_not_selected_cli(tmp_pat
         providers=ProvidersSection(stt="none", tts="none"),
         agent=AgentSection(
             mode="agent",
-            cli_id="lumina_agent",
+            cli_id="lumina_cli",
             workspace_root=tmp_path,
             permission_mode="accept_edits",
         ),
     )
-    events = EventBus()
-    memory = MemoryService(
-        store=MarkdownMemoryStore(config.memory.path),
-        event_bus=events,
-        recent_turn_limit=20,
+    service = ProjectIterationService(
+        workspace_root=config.agent.workspace_root,
+        command_timeout_seconds=config.agent.command_timeout_seconds,
     )
-    runtime = CompanionRuntime(
-        config_service=ConfigService.in_memory(config),
-        event_bus=events,
-        memory=memory,
-        providers=ProviderRegistry(config),
-        avatar_director=AvatarDirector(events),
-    )
-
-    result = runtime.run_project_iteration_checks(
+    result = service.run_checks(
         checks=[
             IterationCheck(
                 "local_python",
@@ -170,8 +170,7 @@ def test_project_iteration_checks_use_internal_verifier_not_selected_cli(tmp_pat
         ]
     )
 
-    assert runtime.config.agent.cli_id == "lumina_agent"
-    assert runtime._agent_runtime.available_tools() == ["lumina_agent"]
+    assert config.agent.cli_id == "lumina_cli"
     assert result.ok is True
     assert result.results[0].tool == "run_command"
     assert "local-check" in result.results[0].output
@@ -187,21 +186,11 @@ def test_project_iteration_report_stops_after_failure(tmp_path: Path) -> None:
         providers=ProvidersSection(stt="none", tts="none"),
         agent=AgentSection(workspace_root=tmp_path, permission_mode="accept_edits"),
     )
-    events = EventBus()
-    memory = MemoryService(
-        store=MarkdownMemoryStore(config.memory.path),
-        event_bus=events,
-        recent_turn_limit=20,
+    service = ProjectIterationService(
+        workspace_root=config.agent.workspace_root,
+        command_timeout_seconds=config.agent.command_timeout_seconds,
     )
-    runtime = CompanionRuntime(
-        config_service=ConfigService.in_memory(config),
-        event_bus=events,
-        memory=memory,
-        providers=ProviderRegistry(config),
-        avatar_director=AvatarDirector(events),
-    )
-
-    result = runtime.run_project_iteration_checks(
+    result = service.run_checks(
         checks=[
             IterationCheck(
                 "first_failure",
@@ -475,7 +464,7 @@ def test_iteration_artifacts_round_trip_from_written_next_task(tmp_path: Path) -
         "title": "Stabilize",
         "objective": "Use the written artifact as the source of truth.",
         "source_report": str(tmp_path / "latest.json"),
-        "source_report_digest": report_digest({}),
+        "source_report_digest": json_digest({}),
         "status": "ready",
         "failed_checks": [],
         "dirty_paths": ["README.md"],
@@ -492,7 +481,7 @@ def test_iteration_artifacts_round_trip_from_written_next_task(tmp_path: Path) -
 
     assert loaded_next_task == next_task
     assert written_active["source_task"] == str(next_task_json)
-    assert written_active["source_task_digest"] == artifact_digest(next_task)
+    assert written_active["source_task_digest"] == json_digest(next_task)
     assert written_active["dirty_paths"] == ["README.md"]
     assert "Read the artifact." in active_markdown.read_text(encoding="utf-8")
 
@@ -687,7 +676,7 @@ def test_iteration_status_marks_clean_next_scope_ready(tmp_path: Path) -> None:
     ]
     assert status["next_scope_candidates"][0]["primary_paths"] == [
         "lumina_lite/companion/runtime.py",
-        "lumina_lite/companion/turn_service.py",
+        "lumina_lite/companion/role/harness.py",
         "lumina_lite/companion/agent_results.py",
         "tests/test_lumina_lite_runtime.py",
     ]
@@ -774,7 +763,7 @@ def test_iteration_status_advances_past_verified_companion_and_config_items(tmp_
             "failed_checks": [],
             "dirty_paths": [
                 deleted_legacy_path,
-                "lumina_lite/companion/project_iteration.py",
+                "lumina_lite/tooling/project_iteration.py",
                 "lumina_lite/config/models.py",
                 "lumina_lite/desktop/control_window.py",
             ],
@@ -827,7 +816,7 @@ def test_iteration_status_advances_past_verified_desktop_ui_and_memory_items(tmp
             "status": "ok",
             "failed_checks": [],
             "dirty_paths": [
-                "lumina_lite/companion/project_iteration.py",
+                "lumina_lite/tooling/project_iteration.py",
                 "lumina_lite/config/models.py",
                 "lumina_lite/desktop/control_window.py",
                 "lumina_lite/memory/memory_service.py",
@@ -1103,7 +1092,7 @@ def test_iteration_controller_detects_stale_next_task(tmp_path: Path) -> None:
     latest = tmp_path / "latest.json"
     next_task_path = tmp_path / "next_task.json"
     latest.write_text("{}", encoding="utf-8")
-    next_task = {"source_report": str(latest), "source_report_digest": report_digest({})}
+    next_task = {"source_report": str(latest), "source_report_digest": json_digest({})}
     next_task_path.write_text(json.dumps(next_task), encoding="utf-8")
     os.utime(latest, (1000, 1000))
     os.utime(next_task_path, (2000, 2000))
@@ -1126,7 +1115,7 @@ def test_iteration_controller_detects_next_task_from_different_latest_report(tmp
     next_task_path = tmp_path / "next_task.json"
     latest.write_text("{}", encoding="utf-8")
     old_report.write_text("{}", encoding="utf-8")
-    next_task = {"source_report": str(old_report), "source_report_digest": report_digest({})}
+    next_task = {"source_report": str(old_report), "source_report_digest": json_digest({})}
     next_task_path.write_text(json.dumps(next_task), encoding="utf-8")
     os.utime(latest, (1000, 1000))
     os.utime(old_report, (1000, 1000))
@@ -1141,7 +1130,10 @@ def test_iteration_controller_detects_source_report_digest_mismatch(tmp_path: Pa
     latest = tmp_path / "latest.json"
     next_task_path = tmp_path / "next_task.json"
     latest.write_text(json.dumps({"ok": True}), encoding="utf-8")
-    next_task = {"source_report": str(latest), "source_report_digest": report_digest({"ok": False})}
+    next_task = {
+        "source_report": str(latest),
+        "source_report_digest": json_digest({"ok": False}),
+    }
     next_task_path.write_text(json.dumps(next_task), encoding="utf-8")
     os.utime(latest, (1000, 1000))
     os.utime(next_task_path, (2000, 2000))
@@ -1188,7 +1180,7 @@ def test_iteration_controller_groups_dirty_paths_and_writes_stabilization_report
     assert groups["packaging"] == ["lumina_lite/packaging/lumina_lite.spec"]
     assert groups["other"] == ["notes/local.txt"]
     assert report["dirty_path_count"] == len(dirty_paths)
-    assert report["active_task_digest"] == artifact_digest(active_task)
+    assert report["active_task_digest"] == json_digest(active_task)
     assert report["source_task_digest"] == active_task["source_task_digest"]
     assert report["worktree_groups"]["companion_agent"] == ["lumina_lite/companion/action_executor.py"]
     item_groups = [item["group"] for item in report["stabilization_items"]]
@@ -1211,7 +1203,7 @@ def test_iteration_controller_groups_dirty_paths_and_writes_stabilization_report
     assert "source_task_digest" in markdown
     assert "### companion_agent" in markdown
 
-def test_memory_service_does_not_extract_keywords_without_llm_curator(tmp_path: Path) -> None:
+def test_memory_service_does_not_extract_keywords_without_conversation_curator(tmp_path: Path) -> None:
     memory = MemoryService(
         store=MarkdownMemoryStore(tmp_path / "memory"),
         event_bus=EventBus(),
@@ -1229,7 +1221,13 @@ def test_memory_service_does_not_extract_keywords_without_llm_curator(tmp_path: 
         assistant_message="我会把这个产品方向放在前面。",
     )
 
-    assert memory.list_memory_items() == []
+    memory_page = memory.memory_items_page(
+        status="",
+        page=1,
+        page_size=1,
+    )
+    assert memory_page["items"] == []
+    assert memory_page["total"] == 0
     assert memory.build_memory_context_pack("虚拟伴侣").full_text() == ""
 
 def test_package_scripts_route_to_lite_iteration_commands() -> None:
@@ -1239,5 +1237,5 @@ def test_package_scripts_route_to_lite_iteration_commands() -> None:
     assert scripts["iterate"] == "powershell -ExecutionPolicy Bypass -File scripts/run_lite_iteration_checks.ps1"
     assert scripts["continue"] == "powershell -ExecutionPolicy Bypass -File scripts/continue_lite_iteration.ps1"
     assert scripts["status"] == "powershell -ExecutionPolicy Bypass -File scripts/iteration_status.ps1"
-    assert scripts["test"] == "python -m pytest tests/test_lumina_lite_runtime.py -q"
+    assert scripts["test"] == "powershell -ExecutionPolicy Bypass -File scripts/test_lite.ps1"
     assert scripts["lint"] == "powershell -ExecutionPolicy Bypass -File scripts/lint_lite.ps1"

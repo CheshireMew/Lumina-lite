@@ -10,7 +10,7 @@
 
 `scripts/yexi_postprocess_video_frames.py` 是透明视频抽帧后的后处理入口。触发条件是：源视频本身已经带 alpha，但抽出来的 PNG 在背景壁纸上能看到整张画布的淡框，或半透明边缘带有明显黑底污染。处理顺序是先抽帧，再运行这个脚本把 `0 < alpha <= 8` 的像素设为完全透明，然后只对“半透明、RGB 很暗、附近能找到可靠前景颜色”的边缘像素做暗边修复。默认不改尺寸；只有运行时确实需要缩小画布时，才显式传 `--target-height 720`，缩放会按预乘 alpha 重采样，避免再引入黑边。通过标准是角色边缘不明显变薄，背景方框肉眼不可见，metrics 里的 `low_alpha_after` 为 `0`，`dark_edge_repaired` 只占少量边缘像素。失败时按顺序降级：如果 `8` 仍有方框，尝试 `--alpha-threshold 16`；如果黑发或黑衣服被改亮，先加 `--skip-dark-edge-repair` 或降低 `--dark-edge-strength`；如果人物细线被吃掉，降回 `8` 并从原始抽帧目录重新输出。
 
-`scripts/yexi_compress_avatar_frames.py` 只负责把正式动作帧目录里的 PNG 压成 WebP，降低磁盘和打包体积。触发条件是：动作帧已经完成抽帧和后处理，并准备放入 `lumina_lite/assets/characters/yexi/<motion>`。处理顺序是先确认该目录只包含正确帧序列，再用 `quality=90` 转成同名 `.webp`，最后删除对应 `.png`，避免运行时同时读到两套帧。通过标准是 Qt 能读取 WebP、帧数不变、视觉没有明显劣化。失败时保留原 PNG，删除异常 WebP 后重新转换。注意：WebP 主要减少磁盘和安装包体积，解码成 `QPixmap` 后的运行内存不会按同等比例下降。
+`scripts/yexi_compress_avatar_frames.py` 只负责把正式动作帧目录里的 PNG 压成 WebP，降低磁盘和打包体积。触发条件是：动作帧已经完成抽帧和后处理，并准备放入 `lumina_lite/assets/avatars/yexi/<motion>`。处理顺序是先确认该目录只包含正确帧序列，再用 `quality=90` 转成同名 `.webp`，最后删除对应 `.png`，避免运行时同时读到两套帧。通过标准是 Qt 能读取 WebP、帧数不变、视觉没有明显劣化。失败时保留原 PNG，删除异常 WebP 后重新转换。注意：WebP 主要减少磁盘和安装包体积，解码成 `QPixmap` 后的运行内存不会按同等比例下降。
 
 `scripts/yexi_green_screen_cutout.py` 是绿幕/绿底抠图入口，直接从 `--green-source` 指向的绿幕 RGB 图生成连续 alpha，并做绿底素材需要的边缘处理：
 
@@ -66,7 +66,7 @@ python scripts\yexi_postprocess_video_frames.py `
 
 ```powershell
 python scripts\yexi_postprocess_video_frames.py `
-  --input-dir "lumina_lite\assets\characters\yexi\speaking" `
+  --input-dir "lumina_lite\assets\avatars\yexi\speaking" `
   --in-place
 ```
 
@@ -74,7 +74,7 @@ python scripts\yexi_postprocess_video_frames.py `
 
 ```powershell
 python scripts\yexi_compress_avatar_frames.py `
-  --input-dir "lumina_lite\assets\characters\yexi\wave" `
+  --input-dir "lumina_lite\assets\avatars\yexi\wave" `
   --quality 90 `
   --delete-source `
   --overwrite

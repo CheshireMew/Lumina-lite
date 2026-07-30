@@ -1,106 +1,56 @@
 # Role Harness 架构
 
-本文档是 Lumina Lite 角色生成链路的唯一设计真源。每个用户可见的角色回复由一次结构化模型调用完成；路由、场景理解、来源声明、任务意图与最终台词属于同一个回合结果。
+本文档是 Lumina Lite 可见回复链路的设计真源。`CompanionRuntime` 是聊天、记忆操作和 Agent 任务的唯一入口；每次可见回复只调用一次 `RoleHarness.respond()`。
 
-## 1. 唯一边界
+## 1. 数据边界
 
-- `CompanionRuntime` 是聊天、任务和任务控制的唯一入口。
-- `RoleHarness.respond()` 是普通回合里唯一调用聊天模型的边界，同时产生回合判断和用户可见语言。
-- `MemoryService` 与 Markdown 文件是长期事实的唯一真源。
-- `RoleStateStore` 的 `memory/role/state.md` 是角色特质与关系数值的唯一真源。
-- 执行 CLI 只接收 `TaskBrief`；场景、人物身份、角色状态、关系状态、回复策略与角色提示词都留在聊天侧。
+- Markdown Memory v3 是长期事实唯一真源。
+- `RoleStateStore` 的 `memory/role/state.md` 是成长人格和关系状态唯一真源。
+- `AgentTaskStore` 是任务生命周期、结果和重启恢复唯一真源。
+- `avatar_id` 只表示形象。更换形象或显示名称不会更换人格、关系和记忆。
+- 执行 CLI 只接收 `TaskBrief`、当前消息和与执行有关的工作区指令或产物偏好。
 
-```mermaid
-flowchart LR
-    U["用户消息"] --> H["RoleHarness.respond 一次调用"]
-    M["Markdown 事实"] --> H
-    C["最近原始对话"] --> H
-    S["RoleStateStore"] --> H
-    R["Runtime 实时状态"] --> H
-    H --> E["ConversationTurnEnvelope"]
-    E --> G["确定性 schema / 来源 / 形式门禁"]
-    G --> V["原子发布 + TTS"]
-    G --> S
-    E -->|"route = task"| B["TaskBrief"]
-    B --> CLI["执行 CLI"]
-    CLI --> F["Runtime facts"]
-    F --> H2["异步结果的一次结构化调用"]
-    H2 --> V2["结果发布 + TTS"]
-```
+## 2. 输入优先级
 
-## 2. 一次调用的输入
+RoleHarness 按固定优先级组装请求：
 
-模型接收以下结构化数据：
+1. Runtime 事实、权限和格式硬约束；
+2. 用户填写的系统提示词；
+3. 用户手动确认的人格滑杆和人格倾向；
+4. 后台整理出的自动人格倾向；
+5. 当前关系状态和短期情绪。
 
-1. `identity`：显示名称和用户主动填写的身份备注，默认不预设性格。
-2. `character_state`：主见、亲近表达、玩笑倾向、直接程度、主动程度。
-3. `relationship_state`：熟悉度、信任、摩擦。
-4. `sources.current_message`：当前用户消息，固定 ID 为 `current_message`。
-5. `sources.recent_turns`：带 turn/role ID 的最近原始对话。
-6. `sources.memory`：带稳定 ID 的 Markdown 长期事实。
-7. `sources.runtime_facts`：带稳定 ID 的任务、工作区与运行状态。
-8. `contract`：当前允许的 route、字段 schema，以及异步事件的强制 dialogue act。
+`identity` 明确包含 `companion_name` 和 `user_name`。人格轴包括主见、温暖、玩笑、坦率和主动；新状态全部为 `0.0`，不预设固定人格。
 
-提示内核只描述正向生成目标：明确局面、理解意图、选择回应策略、声明事实来源、生成直接语言。它不依赖失败样例、风格黑名单或逐项补丁。
+## 3. ConversationTurnEnvelope v2
 
-## 3. ConversationTurnEnvelope
+模型返回 `route`、`dialogue_act`、`user_need`、`response_mode`、`speech`、`affect`、`grounding`、可选 `task`、`task_control` 和 `memory_intent`。
 
-模型一次返回：
+`user_need` 描述用户当下需要连接、信息、倾听、安慰、庆祝、讨论、意见、行动还是修复；`response_mode` 决定参与、回答、倾听、安慰、庆祝、探索、挑战、澄清或确认。`speech` 是唯一展示和朗读的角色语言，动作只由 `affect` 驱动。
 
-- `route`：`conversation | clarify | task | task_control | runtime_event`。
-- `dialogue_act`：一般回应、回忆、修正、澄清、任务承接、任务控制、权限或任务结果。
-- `scene`：一句话概括本轮真实局面。
-- `user_intent`：一句话概括用户真正想表达或完成的事。
-- `response_strategy`：一句话概括本轮回应要达到的效果，不展开成长篇思维链。
-- `speech`：唯一展示和朗读的人物语言。
-- `affect`、`stance`、`relationship_observation`：动作提示和缓慢成长观测。
-- `grounding.claims`：台词里的来源性事实及其 `source_refs`。
-- `grounding.uncertain_points`：当前来源无法确认的事项。
-- `task` / `task_control`：仅对应 route 使用的结构化执行数据。
+显式记忆请求也通过同一个 Envelope：模型只能对本轮提供的真实 `memory_id` 做更新、归档或确认；创建和修改必须引用 `current_message`。历史写入成功后才执行 Markdown 操作，操作成功后才发布角色回复，失败时发布确定性失败提示。
 
-`respond`、`recall`、`repair` 都是同一次 conversation 回合里的对话动作，不再对应独立路由请求或独立渲染请求。Agent 模式也不再先调用一个任务判断模型；任务路由和自然承接台词由同一个 Envelope 返回。
+## 4. 事实门禁
 
-## 4. 事实边界
+`grounding.claims` 的每条声明都有 `kind`：
 
-- 当前消息、最近对话、长期记忆和 Runtime facts 都有独立 ID 空间。
-- `grounding.claims` 中每条事实必须引用本轮实际提供的 source ID。
-- 未知 ID、空来源事实或来源越界会让整条候选失效。
-- 回忆动作必须具备记忆/最近对话来源，或者明确填写 `uncertain_points` 并以不确定方式回答。
-- 权限与任务结果必须引用 Runtime source。
-- 助手历史维持语言连续性，但不会自动晋升为 Markdown 长期事实。
+- `memory` 只能引用活动 Markdown 记忆 ID；
+- `conversation` 只能引用当前消息或最近真实对话；
+- `runtime` 只能引用任务、工作区、权限和执行结果。
 
-这样，无来源的“我当然记得”无法靠一个合法记忆 ID 掩盖额外捏造；模型需要逐项声明它实际借用了什么来源。
+回忆缺少来源时必须列出不确定事项。任务结果必须引用 Runtime facts；完成状态、文件变化和产物路径最终以任务卡中的结构化结果为准。Lumina 不验证模型自带的通用知识，也不建设网络搜索。
 
-## 5. 角色成长
+## 5. 成长人格
 
-- `respond`、`recall`、`repair` 可以缓慢更新角色特质和关系状态。
-- `task_result` 只更新关系状态。
-- 澄清、任务承接、权限和任务控制不参与性格学习。
-- 单次角色特质变化最多 `0.05`，单次关系变化最多 `0.02`。
-- 每次更新写入 `state-audit.jsonl`，保留更新前、观测值、学习范围和更新后状态。
+RoleHarness 不在单轮回复中学习人格。唯一的 `ConversationCurator` 每二十个完成回合批量整理长期记忆和人格，启动时会处理不足二十条的遗留批次。
 
-## 6. 确定性门禁
+显式反馈至少需要一个用户回合；隐式反馈至少需要三个不同、方向一致的用户回合。任务承接、授权提示、取消、任务结果以及任务成功本身不构成人格证据。单批人格轴最大移动 `0.05`，关系轴最大移动 `0.02`。人工倾向永不被后台修改；用户编辑自动倾向后会转成人工倾向。所有变化写入 `state-audit.jsonl`。
 
-模型返回后只运行本地确定性检查，不再调用第二个 LLM 审核：
+## 6. 可见回复和任务隔离
 
-1. 解析完整 JSON 与必填分析字段。
-2. 校验 route 与 dialogue act 的合法组合。
-3. 校验 Agent 模式、强制 Runtime event 和任务结构。
-4. 校验每条 claim 的来源 ID，并按来源类型归档引用。
-5. 校验回忆的不确定性和 Runtime event 的事实来源。
-6. 拦截括号舞台块以及明显的第三人称动作叙述。
-7. 任一检查失败时丢弃整个候选，使用最小可靠回退。
+- 普通聊天、回忆、澄清、任务承接和任务控制各使用一次 `conversation_turn` 请求。
+- CLI 完成后的自然结果概括使用一次 `runtime_event_turn` 请求。
+- slash 命令是 Runtime 的系统通知，不伪装成角色台词，不进入 TTS 或人格学习。
+- `ConversationCurator` 是后台批处理，不属于可见回复调用次数。
 
-门禁不改写台词。用户看到的始终是完整通过的原子回复。
-
-## 7. 调用次数与任务隔离
-
-- 陪伴模式普通聊天、回忆和修正：一次聊天模型调用。
-- Agent 模式普通聊天、澄清、任务承接和任务控制：一次聊天模型调用。
-- CLI 完成后的任务结果：该异步可见结果使用一次聊天模型调用。
-- Memory Curator 是独立的后台记忆批处理，不属于可见回复生成链路。
-- CLI 输入由 Envelope 中的 `TaskBrief` 单独提取，角色分析字段不会进入执行提示。
-
-回归测试必须直接记录 `request_purpose`，证明一个可见回合只有一个 `conversation_turn` 或 `runtime_event_turn` 请求，并验证 CLI 请求中不存在角色身份、关系、特质、scene 或 response strategy。
-
-实现与测试入口分别位于 `lumina_lite/companion/role/` 和 `tests/runtime_test_role_harness.py`。
+实现位于 `lumina_lite/companion/role/`、`lumina_lite/memory/conversation_curator.py` 和 `lumina_lite/companion/agent_task_store.py`。

@@ -16,14 +16,15 @@ Surface {
         spacing: 10
         Row {
             width: parent.width
-            Text { text:bridge.tr("motion.title"); color:Theme.text; font.family:Theme.font; font.pixelSize:17; font.weight:Font.DemiBold; anchors.verticalCenter:parent.verticalCenter }
+            Text { text:bridge.system.tr("motion.title"); color:Theme.text; font.family:Theme.font; font.pixelSize:17; font.weight:Font.DemiBold; anchors.verticalCenter:parent.verticalCenter }
             Item { width:parent.width - parent.children[0].width - close.width; height:1 }
-            IconButton { id:close; glyph:"\uE711"; label:bridge.tr("common.close"); onClicked:root.closeRequested() }
+            IconButton { id:close; glyph:"\uE711"; label:bridge.system.tr("common.close"); onClicked:root.closeRequested() }
         }
-        Text { width:parent.width; text:bridge.tr("motion.help"); color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11; lineHeight:1.25; wrapMode:Text.Wrap }
+        Text { width:parent.width; text:bridge.system.tr("motion.help"); color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11; lineHeight:1.25; wrapMode:Text.Wrap }
         Repeater {
-            model: bridge.motionOptions
+            model: bridge.avatar.motionOptions
             Button {
+                id: motionButton
                 width:parent.width; height:46; hoverEnabled:true
                 contentItem: Row {
                     leftPadding: 12
@@ -31,8 +32,8 @@ Surface {
                     Text { text:modelData.glyph; color:Theme.lavender; font.family:Theme.iconFont; font.pixelSize:15; anchors.verticalCenter:parent.verticalCenter }
                     Text { text:modelData.label; color:Theme.text; font.family:Theme.font; font.pixelSize:13; anchors.verticalCenter:parent.verticalCenter }
                 }
-                background: Rectangle { radius:12; color:parent.hovered?"#18A99AF8":"#0BFFFFFF"; border.width:1; border.color:parent.hovered?"#38A99AF8":Theme.border; scale:parent.down?0.97:1; Behavior on scale{NumberAnimation{duration:110;easing.type:Easing.OutCubic}} }
-                onClicked: bridge.playMotion(modelData.motion)
+                background: Rectangle { radius:12; color:motionButton.hovered?"#18A99AF8":"#0BFFFFFF"; border.width:1; border.color:motionButton.hovered?"#38A99AF8":Theme.border; scale:motionButton.down?0.97:1; Behavior on scale{NumberAnimation{duration:110;easing.type:Easing.OutCubic}} }
+                onClicked: bridge.avatar.playMotion(modelData.motion)
             }
         }
     }

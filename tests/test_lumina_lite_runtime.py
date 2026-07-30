@@ -3,8 +3,14 @@ from tests.runtime_test_agent_cancellation import *  # noqa: F401,F403
 from tests.runtime_test_connections import *  # noqa: F401,F403
 from tests.runtime_test_desktop import *  # noqa: F401,F403
 from tests.runtime_test_events import *  # noqa: F401,F403
+from tests.runtime_test_growth_v2 import *  # noqa: F401,F403
 from tests.runtime_test_iteration import *  # noqa: F401,F403
+from tests.runtime_test_json_boundary import *  # noqa: F401,F403
 from tests.runtime_test_llm_cancellation import *  # noqa: F401,F403
+from tests.runtime_test_lumina_cli import *  # noqa: F401,F403
 from tests.runtime_test_memory import *  # noqa: F401,F403
+from tests.runtime_test_release import *  # noqa: F401,F403
 from tests.runtime_test_role_harness import *  # noqa: F401,F403
 from tests.runtime_test_runtime import *  # noqa: F401,F403
+from tests.runtime_test_single_instance import *  # noqa: F401,F403
+from tests.runtime_test_task_transactions import *  # noqa: F401,F403

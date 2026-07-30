@@ -1,34 +1,71 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from lumina_lite.atomic_io import atomic_write_bytes
+from lumina_lite.config.file_io import CONFIG_MAX_BYTES, ConfigFileTooLargeError
 from lumina_lite.config.models import AppConfig
+from lumina_lite.config.paths import application_root
+from lumina_lite.config.value_boundaries import validate_config_value_boundaries
 
 
-def save_config(config: AppConfig, *, path: str | Path = "config/lumina-lite.toml") -> Path:
+def save_config(
+    config: AppConfig,
+    *,
+    path: str | Path = "config/lumina-lite.toml",
+    application_root_path: str | Path | None = None,
+) -> Path:
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    content = config_to_toml(config)
-    temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
-    try:
-        temporary.write_text(content, encoding="utf-8", newline="\n")
-        os.replace(temporary, target)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
+    content = config_to_toml(
+        config,
+        application_root_path=application_root_path,
+    )
+    payload = content.encode("utf-8")
+    if len(payload) > CONFIG_MAX_BYTES:
+        raise ConfigFileTooLargeError(target)
+    atomic_write_bytes(target, payload)
     return target
 
 
-def config_to_toml(config: AppConfig) -> str:
+def archive_config(path: str | Path) -> Path:
+    source = Path(path)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    archive = (
+        source.parent
+        / "archive"
+        / f"{source.name}.{timestamp}.{uuid4().hex[:8]}.recovered"
+    )
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(source, archive)
+    return archive
+
+
+def restore_archived_config(archive: str | Path, path: str | Path) -> None:
+    os.replace(Path(archive), Path(path))
+
+
+def config_to_toml(
+    config: AppConfig,
+    *,
+    application_root_path: str | Path | None = None,
+) -> str:
+    validate_config_value_boundaries(config)
+    root = (
+        Path(application_root_path).expanduser().resolve()
+        if application_root_path is not None
+        else application_root()
+    )
+    data_dir = _application_path_spec(config.app.data_dir, root)
     workspace_root = _data_path_spec(config.agent.workspace_root, config.app.data_dir)
     memory_path = _data_path_spec(config.memory.path, config.app.data_dir)
     stt_model_dir = _data_path_spec(config.providers.stt_model_dir, config.app.data_dir)
     return f"""[app]
 name = {_toml_string(config.app.name)}
 language = {_toml_string(config.app.language)}
-data_dir = {_toml_string(str(config.app.data_dir))}
+data_dir = {_toml_string(data_dir)}
 setup_completed = {_toml_bool(config.app.setup_completed)}
 
 [desktop]
@@ -38,7 +75,7 @@ avatar_always_on_top = {_toml_bool(config.desktop.avatar_always_on_top)}
 background_image = {_toml_string(config.desktop.background_image)}
 
 [companion]
-character_id = {_toml_string(config.companion.character_id)}
+avatar_id = {_toml_string(config.companion.avatar_id)}
 display_name = {_toml_string(config.companion.display_name)}
 user_id = {_toml_string(config.companion.user_id)}
 user_name = {_toml_string(config.companion.user_name)}
@@ -55,6 +92,8 @@ permission_mode = {_toml_string(config.agent.permission_mode)}
 [ai]
 chat_profile_id = {_toml_string(config.ai.chat_profile_id)}
 execution_profile_id = {_toml_string(config.ai.execution_profile_id)}
+chat_verified_fingerprint = {_toml_string(config.ai.chat_verified_fingerprint)}
+chat_verification_revision = {config.ai.chat_verification_revision}
 
 {_ai_profiles_toml(config)}
 
@@ -93,6 +132,20 @@ def _data_path_spec(value: str | Path, data_dir: Path) -> str:
     except ValueError:
         return str(path)
     return relative.as_posix() or "."
+
+
+def _application_path_spec(value: str | Path, root: Path) -> str:
+    path = Path(value)
+    if not path.is_absolute():
+        relative = path.as_posix()
+    else:
+        try:
+            relative = path.relative_to(root).as_posix()
+        except ValueError:
+            return str(path)
+    if relative in {"", "."}:
+        return "."
+    return relative if relative.startswith(("./", "../")) else f"./{relative}"
 
 
 def _ai_profiles_toml(config: AppConfig) -> str:

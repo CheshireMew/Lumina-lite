@@ -6,6 +6,7 @@ Item {
     id: root
     property string title: ""
     property string subtitle: ""
+    property string statusText: ""
     property string glyph: "\uE713"
     property alias contentItem: content.data
     signal closeRequested()
@@ -71,12 +72,21 @@ Item {
                         }
                     }
                 }
+                Pill {
+                    visible: root.statusText.length > 0
+                    anchors.right: closeButton.left
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.statusText
+                    accentColor: Theme.warning
+                }
                 IconButton {
+                    id: closeButton
                     anchors.right: parent.right
                     anchors.rightMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
                     glyph: "\uE711"
-                    label: bridge.tr("common.close")
+                    label: bridge.system.tr("common.close")
                     onClicked: root.closeRequested()
                 }
                 Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 1; color: Theme.border }

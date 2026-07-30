@@ -28,7 +28,13 @@ class TrayController:
         self._tray.setToolTip(self._app_name)
         self._tray.setContextMenu(self._build_menu())
         self._tray.activated.connect(self._handle_activation)
-        self._tray.show()
+        self._system_available = bool(QSystemTrayIcon.isSystemTrayAvailable())
+        if self._system_available:
+            self._tray.show()
+
+    @property
+    def available(self) -> bool:
+        return self._system_available and self._tray.isVisible()
 
     def set_language(self, language: str) -> None:
         self._i18n = translator(language)

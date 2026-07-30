@@ -3,11 +3,18 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import sys
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
 
 
 def parse_args() -> argparse.Namespace:
@@ -86,11 +93,18 @@ def probe_video(video: Path) -> dict[str, Any]:
             str(video),
         ]
     )
-    data = json.loads(raw)
-    streams = data.get("streams") or []
-    if not streams:
+    try:
+        decoded = strict_json_loads(raw)
+    except JsonDocumentError as exc:
+        raise RuntimeError("ffprobe returned invalid JSON") from exc
+    if not isinstance(decoded, dict):
+        raise RuntimeError("ffprobe returned a non-object JSON document")
+    streams = decoded.get("streams")
+    if not isinstance(streams, list) or not streams:
         raise RuntimeError(f"video stream not found: {video}")
     stream = streams[0]
+    if not isinstance(stream, dict):
+        raise RuntimeError("ffprobe returned an invalid video stream record")
     fps_text = stream.get("avg_frame_rate") or stream.get("r_frame_rate") or "0/1"
     fps = float(Fraction(fps_text))
     if fps <= 0:

@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw
 
-DEFAULT_CHARACTER_ROOT = Path("lumina_lite/assets/characters/yexi")
+DEFAULT_CHARACTER_ROOT = Path("lumina_lite/assets/avatars/yexi")
 DEFAULT_RUN_ROOT = Path("work/yexi-animation/edge-refine")
 
 

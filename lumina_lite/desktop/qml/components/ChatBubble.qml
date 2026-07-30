@@ -67,13 +67,15 @@ Item {
                 font.pixelSize: 14
                 wrapMode: TextEdit.Wrap
                 textFormat: TextEdit.MarkdownText
-                onLinkActivated: link => bridge.openMessageLink(link)
+                Accessible.name: (root.message ? root.message.speaker + ": " + root.message.content : "")
+                Accessible.role: Accessible.StaticText
+                onLinkActivated: link => bridge.system.openMessageLink(link)
             }
             Item {
                 visible: root.typing
                 width: 46
                 height: visible ? 18 : 0
-                Accessible.name: bridge.tr("main.typing")
+                Accessible.name: bridge.system.tr("main.typing")
 
                 Row {
                     anchors.verticalCenter: parent.verticalCenter

@@ -8,9 +8,12 @@ on:
       - "lumina_lite/assets/**"
       - "lumina_lite/companion/context.py"
       - "lumina_lite/companion/context_pack.py"
-      - "lumina_lite/companion/turn_service.py"
+      - "lumina_lite/companion/role/context_builder.py"
+      - "lumina_lite/companion/runtime_memory.py"
+      - "lumina_lite/desktop/avatar_frame_view.py"
       - "lumina_lite/desktop/avatar_playback.py"
-      - "lumina_lite/desktop/widgets/avatar_frame_view.py"
+      - "lumina_lite/desktop/avatar_presentation_controller.py"
+      - "lumina_lite/desktop/qml/components/AvatarStage.qml"
       - "lumina_lite/memory/**"
       - "requirements-lite.txt"
       - "requirements-dev.txt"
@@ -18,12 +21,15 @@ on:
       - ".github/workflows/performance.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   guard:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -36,11 +42,8 @@ jobs:
           python -m pytest -q
           tests/test_lumina_lite_runtime.py::test_runtime_maps_emotion_tags_to_avatar_motion_and_hides_tags
           tests/test_lumina_lite_runtime.py::test_avatar_director_uses_default_manifest
-          tests/test_lumina_lite_runtime.py::test_avatar_director_maps_companion_cues_to_available_manifest_motions
-          tests/test_lumina_lite_runtime.py::test_avatar_director_has_low_stimulation_cue_fallbacks
-          tests/test_lumina_lite_runtime.py::test_runtime_uses_manifest_motion_for_assessment_avatar_cue
           tests/test_lumina_lite_runtime.py::test_avatar_registry_lists_and_resolves_character_manifests
           tests/test_lumina_lite_runtime.py::test_memory_context_pack_enforces_section_budgets
-          tests/test_lumina_lite_runtime.py::test_memory_context_and_lists_reuse_one_markdown_snapshot
+          tests/test_lumina_lite_runtime.py::test_large_memory_and_history_collections_remain_pageable_and_writable
           tests/test_lumina_lite_runtime.py::test_fresh_memory_store_reads_current_persistent_index_without_reparsing_markdown
-          tests/test_lumina_lite_runtime.py::test_external_markdown_edit_invalidates_snapshot_and_derived_index
+          tests/test_lumina_lite_runtime.py::test_external_markdown_edit_invalidates_its_per_item_index

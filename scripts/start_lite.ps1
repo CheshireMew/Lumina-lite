@@ -9,7 +9,7 @@ if (Test-Path -LiteralPath $windowsPython -PathType Leaf) {
 } elseif (Test-Path -LiteralPath $unixPython -PathType Leaf) {
     $python = $unixPython
 } else {
-    $python = "python"
+    throw "Lumina Lite environment is missing. Run scripts/setup_lite_env.ps1 before starting the app."
 }
 
 Push-Location $root

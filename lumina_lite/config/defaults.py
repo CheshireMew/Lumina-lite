@@ -5,10 +5,6 @@ from typing import Any
 DEFAULT_SYSTEM_PROMPT = ""
 
 
-def render_system_prompt(template: str, *, name: str) -> str:
-    return str(template or "").replace("{$name}", str(name or "").strip())
-
-
 DEFAULT_CONFIG: dict[str, Any] = {
     "app": {
         "name": "Lumina Lite",
@@ -23,7 +19,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "background_image": "",
     },
     "companion": {
-        "character_id": "yexi",
+        "avatar_id": "yexi",
         "display_name": "",
         "user_id": "default_user",
         "user_name": "User",
@@ -31,7 +27,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "agent": {
         "mode": "chat",
-        "cli_id": "lumina_agent",
+        "cli_id": "lumina_cli",
         "auth_mode": "api",
         "workspace_root": "agent-workspace",
         "command_timeout_seconds": 120.0,
@@ -40,6 +36,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ai": {
         "chat_profile_id": "builtin:pollinations",
         "execution_profile_id": "",
+        "chat_verified_fingerprint": "",
+        "chat_verification_revision": 0,
         "profiles": [],
     },
     "memory": {

@@ -20,5 +20,10 @@ Column {
     }
     spacing: 7
     FormLabel { text: root.label }
-    StyledCombo { id: combo; width: parent.width; height: 42; Accessible.name: root.label }
+    StyledCombo {
+        id: combo
+        width: parent.width
+        height: 42
+        accessibleName: root.label
+    }
 }

@@ -24,7 +24,7 @@ class DesktopSection:
 
 @dataclass(frozen=True)
 class CompanionSection:
-    character_id: str = str(DEFAULT_CONFIG["companion"]["character_id"])
+    avatar_id: str = str(DEFAULT_CONFIG["companion"]["avatar_id"])
     display_name: str = str(DEFAULT_CONFIG["companion"]["display_name"])
     user_id: str = str(DEFAULT_CONFIG["companion"]["user_id"])
     user_name: str = str(DEFAULT_CONFIG["companion"]["user_name"])
@@ -33,6 +33,7 @@ class CompanionSection:
 
 @dataclass(frozen=True)
 class CliProviderConfig:
+    api: str = "openai-completions"
     base_url: str = ""
     api_key: str = ""
     model: str = ""
@@ -65,6 +66,7 @@ class ModelProviderProfile:
     max_output_tokens: int = 2_048
     openai_base_url: str = ""
     anthropic_base_url: str = ""
+    execution_api: str = "openai-completions"
     execution_model: str = ""
     heavy_model: str = ""
     balanced_model: str = ""
@@ -77,6 +79,12 @@ class ModelProviderProfile:
 class AiSection:
     chat_profile_id: str = str(DEFAULT_CONFIG["ai"]["chat_profile_id"])
     execution_profile_id: str = str(DEFAULT_CONFIG["ai"]["execution_profile_id"])
+    chat_verified_fingerprint: str = str(
+        DEFAULT_CONFIG["ai"]["chat_verified_fingerprint"]
+    )
+    chat_verification_revision: int = int(
+        DEFAULT_CONFIG["ai"]["chat_verification_revision"]
+    )
     profiles: tuple[ModelProviderProfile, ...] = ()
 
 
@@ -112,6 +120,7 @@ class ConfigRecoveryStatus:
     recovered: bool = False
     reason: str = ""
     source_path: str = ""
+    archive_path: str = ""
     invalid_fields: tuple[str, ...] = ()
 
 

@@ -7,40 +7,63 @@ import "../components"
 OverlayShell {
     id: root
     objectName: "setupWizard"
-    title: bridge.tr("setup.title")
-    subtitle: bridge.tr("setup.subtitle")
+    title: bridge.system.tr("setup.title")
+    subtitle: bridge.system.tr("setup.subtitle")
+    statusText: bridge.settings.configMutationDeferred
+                ? bridge.system.tr("settings.changes_deferred.status") : ""
     glyph: "\uE9D9"
     property int step: 0
     property var snapshot: ({})
+    property var accountStatus: bridge.settings.agentAccountStatus
     property string connectionTestState: ""
     property string connectionTestMessage: ""
     signal openRequested(string target)
 
     function refresh() {
-        snapshot = bridge.setupDiagnosticSnapshot()
+        snapshot = bridge.settings.setupDiagnosticSnapshot()
     }
 
     function statusRows() {
         const chat = snapshot.chat || {}
         const execution = snapshot.execution || {}
-        const accountAuth = snapshot.account_auth || {}
+        const accountAuth = root.accountStatus || {}
         const cli = snapshot.selected_cli || {}
         const workspace = snapshot.workspace || {}
+        const cliPending = !!execution.required && !!cli.probing
+        const authPending = !!execution.required && execution.auth_mode === "account"
+                            && ["checking", "starting", "cancelling"].indexOf(accountAuth.phase) >= 0
         return [
-            {"label": bridge.tr("setup.chat"), "ok": !!chat.configured, "detail": chat.name || chat.profile_id || "-"},
-            {"label": bridge.tr("setup.cli"), "ok": !execution.required || !!cli.installed, "detail": cli.name || execution.cli_id || "-"},
-            {"label": bridge.tr("setup.execution"), "ok": !!execution.configured && (execution.auth_mode !== "account" || !!accountAuth.authenticated), "detail": execution.required ? (accountAuth.detail || execution.name || execution.auth_mode || "-") : bridge.tr("setup.optional")},
-            {"label": bridge.tr("setup.workspace"), "ok": !!snapshot.workspace_ok, "detail": workspace.path || "-"}
+            {
+                "label": bridge.system.tr("setup.chat"),
+                "ok": !!chat.verified,
+                "pending": false,
+                "detail": !chat.configured
+                          ? (chat.name || chat.profile_id || "-")
+                          : (chat.verified
+                             ? bridge.system.tr("setup.chat_verified")
+                             : bridge.system.tr("setup.chat_not_verified"))
+            },
+            {"label": bridge.system.tr("setup.cli"), "ok": !execution.required || !!cli.installed, "pending": cliPending, "detail": cliPending ? bridge.system.tr("setup.probing") : (cli.name || execution.cli_id || "-")},
+            {"label": bridge.system.tr("setup.execution"), "ok": !!execution.configured && (execution.auth_mode !== "account" || !!accountAuth.authenticated), "pending": authPending, "detail": authPending ? bridge.system.tr("setup.probing") : (execution.required ? (execution.auth_mode === "account" ? (accountAuth.phaseText || "-") : (execution.name || execution.auth_mode || "-")) : bridge.system.tr("setup.optional"))},
+            {"label": bridge.system.tr("setup.workspace"), "ok": !!snapshot.workspace_ok, "pending": false, "detail": workspace.path || "-"}
         ]
     }
 
-    Component.onCompleted: refresh()
+    Component.onCompleted: {
+        refresh()
+        bridge.settings.refreshSpeechModelStatus()
+    }
     Connections {
-        target: bridge
+        target: bridge.settings
+        function onOptionsChanged() { root.refresh() }
         function onConnectionTestFinished(ok, message) {
             root.connectionTestState = ok ? "ok" : "error"
             root.connectionTestMessage = message
             root.refresh()
+        }
+        function onSetupCompletionFinished(ok, error) {
+            if (ok)
+                root.closeRequested()
         }
     }
 
@@ -59,7 +82,7 @@ OverlayShell {
                     anchors.margins: 12
                     spacing: 8
                     Repeater {
-                        model: [bridge.tr("setup.step.welcome"), bridge.tr("setup.step.diagnose"), bridge.tr("setup.step.agent"), bridge.tr("setup.step.voice"), bridge.tr("setup.step.finish")]
+                        model: [bridge.system.tr("setup.step.welcome"), bridge.system.tr("setup.step.diagnose"), bridge.system.tr("setup.step.agent"), bridge.system.tr("setup.step.voice"), bridge.system.tr("setup.step.finish")]
                         Rectangle {
                             width: parent.width
                             height: 44
@@ -85,95 +108,176 @@ OverlayShell {
                 surfaceColor: "#B010141F"
 
                 Column {
-                    anchors.fill: parent
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.right: parent.right
+                    anchors.bottom: setupFooter.top
                     anchors.margins: 24
+                    anchors.bottomMargin: 16
                     spacing: 16
 
                     Column {
+                        id: setupHeading
                         width: parent.width
                         spacing: 8
-                        Text { text: root.step === 0 ? bridge.tr("setup.welcome.title") : root.step === 1 ? bridge.tr("setup.diagnose.title") : root.step === 2 ? bridge.tr("setup.agent.title") : root.step === 3 ? bridge.tr("setup.voice.title") : bridge.tr("setup.finish.title"); color:Theme.text;font.family:Theme.font;font.pixelSize:22;font.weight:Font.DemiBold }
-                        Text { width:parent.width;text:root.step === 0 ? bridge.tr("setup.welcome.detail") : root.step === 1 ? bridge.tr("setup.diagnose.detail") : root.step === 2 ? bridge.tr("setup.agent.detail") : root.step === 3 ? bridge.tr("setup.voice.detail") : bridge.tr("setup.finish.detail");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:13;wrapMode:Text.Wrap;lineHeight:1.3 }
+                        Text { text: root.step === 0 ? bridge.system.tr("setup.welcome.title") : root.step === 1 ? bridge.system.tr("setup.diagnose.title") : root.step === 2 ? bridge.system.tr("setup.agent.title") : root.step === 3 ? bridge.system.tr("setup.voice.title") : bridge.system.tr("setup.finish.title"); color:Theme.text;font.family:Theme.font;font.pixelSize:22;font.weight:Font.DemiBold }
+                        Text { width:parent.width;text:root.step === 0 ? bridge.system.tr("setup.welcome.detail") : root.step === 1 ? bridge.system.tr("setup.diagnose.detail") : root.step === 2 ? bridge.system.tr("setup.agent.detail") : root.step === 3 ? bridge.system.tr("setup.voice.detail") : bridge.system.tr("setup.finish.detail");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:13;wrapMode:Text.Wrap;lineHeight:1.3 }
                     }
 
-                    Column {
+                    ScrollView {
+                        id: setupContentScroll
                         width: parent.width
-                        spacing: 10
-                        visible: root.step === 1
-                        Repeater {
-                            model: root.statusRows()
+                        height: parent.height - setupHeading.height - parent.spacing
+                        clip: true
+                        contentWidth: availableWidth
+
+                        Column {
+                            width: setupContentScroll.availableWidth
+                            spacing: 16
+
+                            Column {
+                                width: parent.width
+                                spacing: 10
+                                visible: root.step === 1
+                                Repeater {
+                                    model: root.statusRows()
+                                    Surface {
+                                        width: parent.width
+                                        height: 58
+                                        Row {
+                                            anchors.fill: parent
+                                            anchors.margins: 14
+                                            spacing: 12
+                                            Text { text:modelData.pending ? "\uE895" : (modelData.ok ? "\uE73E" : "\uE711");color:modelData.pending ? Theme.textMuted : (modelData.ok ? Theme.mint : Theme.gold);font.family:Theme.iconFont;font.pixelSize:16;anchors.verticalCenter:parent.verticalCenter }
+                                            Column { width:parent.width-50;spacing:3;anchors.verticalCenter:parent.verticalCenter; Text{text:modelData.label;color:Theme.text;font.family:Theme.font;font.pixelSize:13;font.weight:Font.DemiBold} Text{text:modelData.detail;color:Theme.textMuted;font.family:Theme.font;font.pixelSize:11;elide:Text.ElideMiddle;width:parent.width} }
+                                        }
+                                    }
+                                }
+                                Row {
+                                    spacing: 10
+                                    PrimaryButton { text:bridge.system.tr("setup.refresh"); subtle:true; onClicked:{bridge.settings.rescanCliCatalogs();root.refresh()} }
+                                    PrimaryButton {
+                                        text: bridge.settings.connectionTestBusy ? bridge.system.tr("connections.testing") : bridge.system.tr("setup.test_chat")
+                                        enabled: !bridge.settings.connectionTestBusy
+                                        onClicked: {
+                                            root.connectionTestState = "running"
+                                            root.connectionTestMessage = bridge.system.tr("setup.testing")
+                                            bridge.settings.testActiveChatConnection()
+                                        }
+                                    }
+                                    PrimaryButton { text:bridge.system.tr("setup.open_connections"); subtle:true; onClicked:root.openRequested("connections") }
+                                }
+                                Text { visible:root.connectionTestMessage.length>0;width:parent.width;text:root.connectionTestMessage;color:root.connectionTestState==="ok"?Theme.mint:(root.connectionTestState==="error"?Theme.gold:Theme.textMuted);font.family:Theme.font;font.pixelSize:11;wrapMode:Text.Wrap }
+                            }
+
+                            Column {
+                                width: parent.width
+                                spacing: 12
+                                visible: root.step === 2
+                                Surface { width:parent.width;height:88; Column{anchors.fill:parent;anchors.margins:14;spacing:6;Text{text:bridge.system.trv("setup.permission", {"mode":root.snapshot.permission_mode || "plan"});color:Theme.text;font.family:Theme.font;font.pixelSize:14;font.weight:Font.DemiBold}Text{width:parent.width;text:bridge.system.tr("settings.permission_workspace_rule");color:Theme.gold;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap}} }
+                                AgentAccountCard {
+                                    width: parent.width
+                                    visible: !!(root.snapshot.execution || {}).required
+                                             && (root.snapshot.execution || {}).auth_mode === "account"
+                                    status: root.accountStatus
+                                    onLoginRequested: bridge.settings.loginAgentAccount()
+                                    onCancelRequested: bridge.settings.cancelAgentAccountLogin()
+                                    onRefreshRequested: bridge.settings.refreshAgentAccountStatus()
+                                }
+                                Text { width:parent.width;text:bridge.system.tr("setup.outside_read_rule");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap }
+                                PrimaryButton { text:bridge.system.tr("setup.open_settings");subtle:true;onClicked:root.openRequested("settings") }
+                            }
+
+                            Column {
+                                width: parent.width
+                                spacing: 12
+                                visible: root.step === 3
+                        Surface { width:parent.width;height:72; Row{anchors.fill:parent;anchors.margins:14;spacing:12;Text{text:"\uE720";color:Theme.accent;font.family:Theme.iconFont;font.pixelSize:18;anchors.verticalCenter:parent.verticalCenter}Text{text:bridge.system.trv("setup.mics", {"count":root.snapshot.audio_device_count || 0});color:Theme.text;font.family:Theme.font;font.pixelSize:13;anchors.verticalCenter:parent.verticalCenter}} }
+                        Surface { width:parent.width;height:72; Row{anchors.fill:parent;anchors.margins:14;spacing:12;Text{text:"\uE767";color:Theme.mint;font.family:Theme.iconFont;font.pixelSize:18;anchors.verticalCenter:parent.verticalCenter}Text{text:bridge.system.trv("setup.voices", {"provider":root.snapshot.tts_provider || "none", "count":root.snapshot.tts_voice_count || 0});color:Theme.text;font.family:Theme.font;font.pixelSize:13;anchors.verticalCenter:parent.verticalCenter}} }
+                        Surface {
+                            id: setupSpeechModelCard
+                            width: parent.width
+                            height: setupSpeechModelStatus.active ? 186 : ((setupSpeechModelStatus.error || "").length > 0 ? 180 : 150)
+                            visible: root.snapshot.stt_provider === "sensevoice"
+                            property var setupSpeechModelStatus: bridge.settings.speechModelStatus
+                            surfaceColor: setupSpeechModelStatus.ready ? "#1648C9A9" : "#161F2430"
+                            Column {
+                                anchors.fill: parent
+                                anchors.margins: 14
+                                spacing: 8
+                                Row {
+                                    width: parent.width
+                                    spacing: 10
+                                    Text { width:parent.width-setupSpeechPhase.width-10;text:bridge.system.tr("settings.speech_model.title");color:Theme.text;font.family:Theme.font;font.pixelSize:13;font.weight:Font.DemiBold }
+                                    Text { id:setupSpeechPhase;text:setupSpeechModelCard.setupSpeechModelStatus.phaseText || "";color:setupSpeechModelCard.setupSpeechModelStatus.ready ? Theme.mint : Theme.gold;font.family:Theme.font;font.pixelSize:11 }
+                                }
+                                Text { width:parent.width;text:bridge.system.tr("settings.speech_model.description");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:11;wrapMode:Text.Wrap }
+                                Text { width:parent.width;visible:(setupSpeechModelCard.setupSpeechModelStatus.error || "").length > 0;text:setupSpeechModelCard.setupSpeechModelStatus.error || "";color:Theme.gold;font.family:Theme.font;font.pixelSize:10;wrapMode:Text.Wrap }
+                                ProgressBar {
+                                    width: parent.width
+                                    height: 8
+                                    visible: setupSpeechModelCard.setupSpeechModelStatus.active
+                                    from: 0
+                                    to: 1
+                                    value: setupSpeechModelCard.setupSpeechModelStatus.progress || 0
+                                    Accessible.name: bridge.system.tr("settings.speech_model.title")
+                                    Accessible.description: setupSpeechModelCard.setupSpeechModelStatus.progressText || ""
+                                }
+                                Row {
+                                    spacing: 10
+                                    Text { visible:setupSpeechModelCard.setupSpeechModelStatus.active;text:setupSpeechModelCard.setupSpeechModelStatus.progressText || "";color:Theme.textMuted;font.family:Theme.monoFont;font.pixelSize:10;anchors.verticalCenter:parent.verticalCenter }
+                                    PrimaryButton {
+                                        visible: setupSpeechModelCard.setupSpeechModelStatus.canDownload
+                                        text: setupSpeechModelCard.setupSpeechModelStatus.resumable ? bridge.system.tr("settings.speech_model.resume") : bridge.system.tr("settings.speech_model.download")
+                                        onClicked: bridge.settings.prepareSpeechModel()
+                                    }
+                                    PrimaryButton {
+                                        visible: setupSpeechModelCard.setupSpeechModelStatus.canCancel
+                                        danger: true
+                                        text: bridge.system.tr("settings.speech_model.cancel")
+                                        onClicked: bridge.settings.cancelSpeechModelPreparation()
+                                    }
+                                }
+                            }
+                        }
+                                Text { width:parent.width;text:bridge.system.tr("setup.voice_optional");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap }
+                                PrimaryButton { text:bridge.system.tr("setup.open_settings");subtle:true;onClicked:root.openRequested("settings") }
+                            }
+
                             Surface {
                                 width: parent.width
-                                height: 58
-                                Row {
-                                    anchors.fill: parent
-                                    anchors.margins: 14
-                                    spacing: 12
-                                    Text { text:modelData.ok ? "\uE73E" : "\uE711";color:modelData.ok ? Theme.mint : Theme.gold;font.family:Theme.iconFont;font.pixelSize:16;anchors.verticalCenter:parent.verticalCenter }
-                                    Column { width:parent.width-50;spacing:3;anchors.verticalCenter:parent.verticalCenter; Text{text:modelData.label;color:Theme.text;font.family:Theme.font;font.pixelSize:13;font.weight:Font.DemiBold} Text{text:modelData.detail;color:Theme.textMuted;font.family:Theme.font;font.pixelSize:11;elide:Text.ElideMiddle;width:parent.width} }
-                                }
+                                height: 100
+                                visible: root.step === 4
+                                surfaceColor: root.snapshot.ready ? "#1848C9A9" : "#18E5B66A"
+                                Column { anchors.fill:parent;anchors.margins:16;spacing:8; Text{text:root.snapshot.ready ? bridge.system.tr("setup.ready") : bridge.system.tr("setup.needs_attention");color:Theme.text;font.family:Theme.font;font.pixelSize:16;font.weight:Font.DemiBold} Text{width:parent.width;text:root.snapshot.ready ? bridge.system.tr("setup.finish_note_ready") : bridge.system.tr("setup.finish_note_unready");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap} }
                             }
+
+                            Item { width:1;height:12 }
                         }
-                        Row {
-                            spacing: 10
-                            PrimaryButton { text:bridge.tr("setup.refresh"); subtle:true; onClicked:root.refresh() }
-                            PrimaryButton {
-                                text: bridge.tr("setup.test_chat")
-                                onClicked: {
-                                    root.connectionTestState = "running"
-                                    root.connectionTestMessage = bridge.tr("setup.testing")
-                                    bridge.testActiveChatConnection()
-                                }
-                            }
-                            PrimaryButton { text:bridge.tr("setup.open_connections"); subtle:true; onClicked:root.openRequested("connections") }
-                        }
-                        Text { visible:root.connectionTestMessage.length>0;width:parent.width;text:root.connectionTestMessage;color:root.connectionTestState==="ok"?Theme.mint:(root.connectionTestState==="error"?Theme.gold:Theme.textMuted);font.family:Theme.font;font.pixelSize:11;wrapMode:Text.Wrap }
                     }
-
-                    Column {
-                        width: parent.width
-                        spacing: 12
-                        visible: root.step === 2
-                        Surface { width:parent.width;height:88; Column{anchors.fill:parent;anchors.margins:14;spacing:6;Text{text:bridge.tr("setup.permission", {"mode":root.snapshot.permission_mode || "plan"});color:Theme.text;font.family:Theme.font;font.pixelSize:14;font.weight:Font.DemiBold}Text{width:parent.width;text:bridge.tr("settings.permission_workspace_rule");color:Theme.gold;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap}} }
-                        Text { width:parent.width;text:bridge.tr("setup.outside_read_rule");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap }
-                        PrimaryButton { text:bridge.tr("setup.open_settings");subtle:true;onClicked:root.openRequested("settings") }
-                    }
-
-                    Column {
-                        width: parent.width
-                        spacing: 12
-                        visible: root.step === 3
-                        Surface { width:parent.width;height:72; Row{anchors.fill:parent;anchors.margins:14;spacing:12;Text{text:"\uE720";color:Theme.accent;font.family:Theme.iconFont;font.pixelSize:18;anchors.verticalCenter:parent.verticalCenter}Text{text:bridge.tr("setup.mics", {"count":root.snapshot.audio_device_count || 0});color:Theme.text;font.family:Theme.font;font.pixelSize:13;anchors.verticalCenter:parent.verticalCenter}} }
-                        Surface { width:parent.width;height:72; Row{anchors.fill:parent;anchors.margins:14;spacing:12;Text{text:"\uE767";color:Theme.mint;font.family:Theme.iconFont;font.pixelSize:18;anchors.verticalCenter:parent.verticalCenter}Text{text:bridge.tr("setup.voices", {"provider":root.snapshot.tts_provider || "none", "count":root.snapshot.tts_voice_count || 0});color:Theme.text;font.family:Theme.font;font.pixelSize:13;anchors.verticalCenter:parent.verticalCenter}} }
-                        Text { width:parent.width;text:bridge.tr("setup.voice_optional");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap }
-                        PrimaryButton { text:bridge.tr("setup.open_settings");subtle:true;onClicked:root.openRequested("settings") }
-                    }
-
-                    Surface {
-                        width: parent.width
-                        height: 100
-                        visible: root.step === 4
-                        surfaceColor: root.snapshot.ready ? "#1848C9A9" : "#18E5B66A"
-                        Column { anchors.fill:parent;anchors.margins:16;spacing:8; Text{text:root.snapshot.ready ? bridge.tr("setup.ready") : bridge.tr("setup.needs_attention");color:Theme.text;font.family:Theme.font;font.pixelSize:16;font.weight:Font.DemiBold} Text{width:parent.width;text:bridge.tr("setup.finish_note");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap} }
-                    }
-
-                    Item { width:1;height:1;Layout.fillHeight:true }
                 }
 
                 Row {
+                    id: setupFooter
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
                     anchors.margins: 24
                     spacing: 10
-                    PrimaryButton { text:bridge.tr("setup.previous");subtle:true;visible:root.step>0;onClicked:root.step-- }
+                    PrimaryButton { text:bridge.system.tr("setup.previous");subtle:true;visible:root.step>0;onClicked:root.step-- }
                     PrimaryButton {
-                        text: root.step < 4 ? bridge.tr("setup.next") : bridge.tr("setup.complete")
+                        objectName: "setupPrimaryAction"
+                        text: root.step < 4
+                              ? bridge.system.tr("setup.next")
+                              : (root.snapshot.ready
+                                 ? bridge.system.tr("setup.complete")
+                                 : bridge.system.tr("setup.defer_and_close"))
+                        enabled: root.step < 4 || !bridge.settings.configMutationBusy
                         onClicked: {
                             if (root.step < 4) {
                                 root.step++
                                 root.refresh()
-                            } else if (bridge.completeSetupWizard()) {
-                                root.closeRequested()
+                            } else {
+                                bridge.settings.completeSetupWizard()
                             }
                         }
                     }

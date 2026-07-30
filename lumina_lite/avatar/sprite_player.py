@@ -5,6 +5,12 @@ from pathlib import Path
 from lumina_lite.avatar.manifest import AvatarManifest, MotionAnchor, MotionSpec
 
 FRAME_EXTENSIONS = (".png", ".webp")
+MAX_AVATAR_FRAMES_PER_MOTION = 2_048
+MAX_AVATAR_DIRECTORY_ENTRIES_PER_MOTION = 4_096
+
+
+class AvatarAssetLimitError(ValueError):
+    pass
 
 
 class SpritePlayer:
@@ -22,24 +28,13 @@ class SpritePlayer:
         self.current_motion = selected
         return selected
 
-    def current_frame_path(self) -> Path | None:
-        frames = self.current_frame_paths()
-        return frames[0] if frames else None
-
-    def has_motion(self, motion: str) -> bool:
-        if not self._manifest:
-            return True
-        if not self._has_frame_assets and self._manifest.fallback_image is None:
-            return motion in self._manifest.motions
-        return motion in self._manifest.motions and self._resolve_motion(motion) == motion
-
     def current_frame_paths(self) -> list[Path]:
         if not self._manifest:
             return []
         spec = self.current_motion_spec()
         if not spec:
             return [self._manifest.fallback_image] if self._manifest.fallback_image else []
-        frames = _motion_frames(spec)
+        frames = motion_frame_paths(spec)
         if frames:
             return frames
         return [self._manifest.fallback_image] if self._manifest.fallback_image else []
@@ -72,31 +67,74 @@ class SpritePlayer:
         return self._manifest.display_name if self._manifest else "Lumina"
 
     def _resolve_motion(self, motion: str) -> str:
-        assert self._manifest is not None
-        candidate = motion if motion in self._manifest.motions else self._manifest.default_motion
-        if not self._has_frame_assets and self._manifest.fallback_image is None:
+        manifest = self._manifest
+        if manifest is None:
+            raise RuntimeError("A manifest is required to resolve an avatar motion.")
+        candidate = motion if motion in manifest.motions else manifest.default_motion
+        if not self._has_frame_assets and manifest.fallback_image is None:
             return candidate
-        visited: set[str] = set()
-        while candidate and candidate not in visited:
-            visited.add(candidate)
-            spec = self._manifest.motions.get(candidate)
-            if spec is None:
-                break
-            if _motion_frames(spec):
-                return candidate
-            candidate = spec.fallback if spec.fallback in self._manifest.motions else self._manifest.default_motion
-        return self._manifest.default_motion
+        resolved = _first_renderable_motion(manifest, candidate)
+        if resolved is not None:
+            return resolved
+        if candidate != manifest.default_motion:
+            resolved = _first_renderable_motion(
+                manifest,
+                manifest.default_motion,
+            )
+            if resolved is not None:
+                return resolved
+        return manifest.default_motion
 
 
-def _motion_frames(spec: MotionSpec) -> list[Path]:
+def _first_renderable_motion(
+    manifest: AvatarManifest,
+    start: str,
+) -> str | None:
+    candidate = start
+    visited: set[str] = set()
+    while candidate and candidate not in visited:
+        visited.add(candidate)
+        spec = manifest.motions.get(candidate)
+        if spec is None:
+            return None
+        if motion_frame_paths(spec):
+            return candidate
+        candidate = spec.fallback
+    return None
+
+
+def motion_frame_paths(spec: MotionSpec) -> list[Path]:
     if not spec.path.is_dir():
         return []
-    return sorted(
-        path
-        for path in spec.path.iterdir()
-        if path.is_file() and path.suffix.lower() in FRAME_EXTENSIONS
+    frames: list[Path] = []
+    for entry_count, path in enumerate(spec.path.iterdir(), start=1):
+        if entry_count > MAX_AVATAR_DIRECTORY_ENTRIES_PER_MOTION:
+            raise AvatarAssetLimitError(
+                f"Avatar motion directory exceeds the "
+                f"{MAX_AVATAR_DIRECTORY_ENTRIES_PER_MOTION}-entry limit: "
+                f"{spec.path}"
+            )
+        if not path.is_file() or path.suffix.lower() not in FRAME_EXTENSIONS:
+            continue
+        frames.append(path)
+        if len(frames) > MAX_AVATAR_FRAMES_PER_MOTION:
+            raise AvatarAssetLimitError(
+                f"Avatar motion exceeds the "
+                f"{MAX_AVATAR_FRAMES_PER_MOTION}-frame limit: {spec.path}"
+            )
+    return sorted(frames)
+
+
+def manifest_has_renderable_assets(manifest: AvatarManifest) -> bool:
+    return _manifest_has_frames(manifest) or bool(
+        manifest.fallback_image
+        and manifest.fallback_image.is_file()
     )
 
 
 def _manifest_has_frames(manifest: AvatarManifest) -> bool:
-    return any(_motion_frames(spec) for spec in manifest.motions.values())
+    has_frames = False
+    for spec in manifest.motions.values():
+        if motion_frame_paths(spec):
+            has_frames = True
+    return has_frames

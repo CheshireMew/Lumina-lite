@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lumina_lite.companion.iteration_controller import build_iteration_status, write_iteration_status_report
+from lumina_lite.tooling.iteration_controller import build_iteration_status, write_iteration_status_report
 
 
 def print_iteration_status_summary(status: dict[str, object]) -> None:

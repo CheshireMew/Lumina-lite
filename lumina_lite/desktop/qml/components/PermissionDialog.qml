@@ -3,14 +3,64 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import "../Theme.js" as Theme
 
-Item {
+FocusScope {
     id: root
+    objectName: "permissionDialog"
     property var prompt: ({})
+    readonly property int activeOptionIndex: {
+        for (let index = 0; index < permissionOptions.count; ++index) {
+            const option = permissionOptions.itemAt(index)
+            if (option && option.activeFocus)
+                return index
+        }
+        return -1
+    }
+    readonly property var activeOption: activeOptionIndex >= 0
+                                        ? ((prompt.options || [])[activeOptionIndex] || ({}))
+                                        : ({})
+    readonly property string activeOptionText: activeOption.label || ""
     visible: !!(prompt && prompt.question_id)
+    focus: visible
+    Accessible.name: prompt.title || bridge.system.tr("main.agent_permission.title")
+    Accessible.description: prompt.message || ""
+    Accessible.role: Accessible.Dialog
+
+    function focusFirstOption() {
+        const first = permissionOptions.itemAt(0)
+        if (first)
+            first.forceActiveFocus()
+    }
 
     function isDenyOption(value) {
         const normalized = String(value || "").toLowerCase()
         return normalized === "no" || normalized === "deny" || normalized === "reject" || normalized === "false"
+    }
+
+    function submitActiveOption() {
+        const value = root.activeOption.value
+        if (value !== undefined && value !== null && String(value).length > 0)
+            bridge.agent.answerPermission(value)
+    }
+
+    onVisibleChanged: {
+        if (visible)
+            Qt.callLater(root.focusFirstOption)
+    }
+    onPromptChanged: {
+        if (visible)
+            Qt.callLater(root.focusFirstOption)
+    }
+    Keys.onEscapePressed: function(event) {
+        bridge.agent.answerPermission("no")
+        event.accepted = true
+    }
+    Keys.onReturnPressed: function(event) {
+        root.submitActiveOption()
+        event.accepted = true
+    }
+    Keys.onEnterPressed: function(event) {
+        root.submitActiveOption()
+        event.accepted = true
     }
 
     Rectangle {
@@ -36,7 +86,7 @@ Item {
         id: panel
         objectName: "permissionPanel"
         width: Math.min(560, parent.width - 48)
-        height: Math.min(parent.height - 40, Math.max(390, content.implicitHeight + 56))
+        height: Math.min(620, parent.height - 40)
         anchors.centerIn: parent
         elevated: true
         surfaceRadius: Theme.radiusLarge
@@ -58,21 +108,19 @@ Item {
             }
         }
 
-        Column {
+        ColumnLayout {
             id: content
-            anchors.left: parent.left
-            anchors.right: parent.right
+            anchors.fill: parent
             anchors.margins: 28
-            anchors.verticalCenter: parent.verticalCenter
             spacing: 18
 
-            Row {
-                width: parent.width
+            RowLayout {
+                Layout.fillWidth: true
                 spacing: 14
 
                 Rectangle {
-                    width: 48
-                    height: 48
+                    Layout.preferredWidth: 48
+                    Layout.preferredHeight: 48
                     radius: 16
                     color: "#22E8799A"
                     border.width: 1
@@ -87,20 +135,21 @@ Item {
                     }
                 }
 
-                Column {
-                    width: parent.width - 62
-                    anchors.verticalCenter: parent.verticalCenter
+                ColumnLayout {
+                    Layout.fillWidth: true
                     spacing: 3
 
                     Text {
-                        text: bridge.tr("main.agent_permission.eyebrow")
+                        Layout.fillWidth: true
+                        text: bridge.system.tr("main.agent_permission.eyebrow")
                         color: Theme.accent
                         font.family: Theme.font
                         font.pixelSize: 11
                         font.weight: Font.DemiBold
                     }
                     Text {
-                        text: root.prompt.title || bridge.tr("main.agent_permission.title")
+                        Layout.fillWidth: true
+                        text: root.prompt.title || bridge.system.tr("main.agent_permission.title")
                         color: Theme.text
                         font.family: Theme.font
                         font.pixelSize: 20
@@ -109,133 +158,147 @@ Item {
                 }
             }
 
-            Column {
-                width: parent.width
-                spacing: 9
-
-                Row {
-                    spacing: 8
-                    Pill {
-                        text: root.prompt.engine || "Agent CLI"
-                        accentColor: Theme.gold
-                    }
-                    Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: bridge.tr("main.agent_permission.request_source")
-                        color: Theme.textFaint
-                        font.family: Theme.font
-                        font.pixelSize: 11
-                    }
-                }
-
-                Text {
-                    width: parent.width
-                    text: root.prompt.message || bridge.tr("main.agent_permission.default_question")
-                    color: Theme.text
-                    font.family: Theme.font
-                    font.pixelSize: 15
-                    lineHeight: 1.25
-                    wrapMode: Text.Wrap
-                }
-            }
-
-            Surface {
-                width: parent.width
-                height: detailColumn.implicitHeight + 28
-                visible: permissionDetail.text.length > 0 || workspacePath.text.length > 0
-                surfaceRadius: Theme.radius
-                surfaceColor: "#8F101520"
-
+            ScrollView {
+                id: permissionScroll
+                objectName: "permissionScroll"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                 Column {
-                    id: detailColumn
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.margins: 14
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 8
+                    width: permissionScroll.availableWidth
+                    spacing: 12
+
+                    Row {
+                        spacing: 8
+                        Pill {
+                            text: root.prompt.engine || "Agent CLI"
+                            accentColor: Theme.gold
+                        }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: bridge.system.tr("main.agent_permission.request_source")
+                            color: Theme.textFaint
+                            font.family: Theme.font
+                            font.pixelSize: 11
+                        }
+                    }
 
                     Text {
-                        visible: permissionDetail.text.length > 0
-                        text: bridge.tr("main.agent_permission.action_detail")
-                        color: Theme.textFaint
-                        font.family: Theme.font
-                        font.pixelSize: 10
-                        font.weight: Font.DemiBold
-                    }
-                    TextEdit {
-                        id: permissionDetail
-                        objectName: "permissionActionDetail"
                         width: parent.width
-                        visible: text.length > 0
-                        text: root.prompt.detail || ""
+                        text: root.prompt.message || bridge.system.tr("main.agent_permission.default_question")
                         color: Theme.text
-                        readOnly: true
-                        selectByMouse: true
-                        selectionColor: Theme.accent
-                        selectedTextColor: Theme.bg0
                         font.family: Theme.font
-                        font.pixelSize: 12
-                        wrapMode: TextEdit.WrapAnywhere
+                        font.pixelSize: 15
+                        lineHeight: 1.25
+                        wrapMode: Text.Wrap
                     }
-                    Rectangle {
+
+                    Surface {
                         width: parent.width
-                        height: 1
-                        visible: permissionDetail.text.length > 0 && workspacePath.text.length > 0
-                        color: Theme.border
-                    }
-                    Text {
-                        visible: workspacePath.text.length > 0
-                        text: bridge.tr("main.agent_permission.workspace")
-                        color: Theme.textFaint
-                        font.family: Theme.font
-                        font.pixelSize: 10
-                        font.weight: Font.DemiBold
-                    }
-                    TextEdit {
-                        id: workspacePath
-                        objectName: "permissionWorkspacePath"
-                        width: parent.width
-                        visible: text.length > 0
-                        text: root.prompt.workspace_root || ""
-                        color: Theme.mint
-                        readOnly: true
-                        selectByMouse: true
-                        selectionColor: Theme.mint
-                        selectedTextColor: Theme.bg0
-                        font.family: Theme.font
-                        font.pixelSize: 11
-                        wrapMode: TextEdit.WrapAnywhere
+                        height: detailColumn.implicitHeight + 28
+                        visible: permissionDetail.text.length > 0 || workspacePath.text.length > 0
+                        surfaceRadius: Theme.radius
+                        surfaceColor: "#8F101520"
+
+                        Column {
+                            id: detailColumn
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.margins: 14
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 8
+
+                            Text {
+                                visible: permissionDetail.text.length > 0
+                                text: bridge.system.tr("main.agent_permission.action_detail")
+                                color: Theme.textFaint
+                                font.family: Theme.font
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                            }
+                            TextEdit {
+                                id: permissionDetail
+                                objectName: "permissionActionDetail"
+                                width: parent.width
+                                visible: text.length > 0
+                                text: root.prompt.detail || ""
+                                color: Theme.text
+                                readOnly: true
+                                selectByMouse: true
+                                selectionColor: Theme.accent
+                                selectedTextColor: Theme.bg0
+                                font.family: Theme.font
+                                font.pixelSize: 12
+                                wrapMode: TextEdit.WrapAnywhere
+                            }
+                            Rectangle {
+                                width: parent.width
+                                height: 1
+                                visible: permissionDetail.text.length > 0 && workspacePath.text.length > 0
+                                color: Theme.border
+                            }
+                            Text {
+                                visible: workspacePath.text.length > 0
+                                text: bridge.system.tr("main.agent_permission.workspace")
+                                color: Theme.textFaint
+                                font.family: Theme.font
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                            }
+                            TextEdit {
+                                id: workspacePath
+                                objectName: "permissionWorkspacePath"
+                                width: parent.width
+                                visible: text.length > 0
+                                text: root.prompt.workspace_root || ""
+                                color: Theme.mint
+                                readOnly: true
+                                selectByMouse: true
+                                selectionColor: Theme.mint
+                                selectedTextColor: Theme.bg0
+                                font.family: Theme.font
+                                font.pixelSize: 11
+                                wrapMode: TextEdit.WrapAnywhere
+                            }
+                        }
                     }
                 }
             }
 
             Rectangle {
-                width: parent.width
-                height: 1
+                Layout.fillWidth: true
+                Layout.preferredHeight: 1
                 color: Theme.border
             }
 
             RowLayout {
-                width: parent.width
+                Layout.fillWidth: true
                 spacing: 10
 
                 Repeater {
-                    model: root.prompt.options || []
+                    id: permissionOptions
+                    objectName: "permissionOptionsRepeater"
+                    model: (root.prompt.options || []).length
                     PrimaryButton {
+                        required property int index
+                        property var option: (root.prompt.options || [])[index] || ({})
+                        objectName: "permissionOptionButton"
                         Layout.fillWidth: true
                         implicitHeight: 46
-                        text: modelData.label
-                        glyph: root.isDenyOption(modelData.value) ? "\uE711" : "\uE73E"
-                        subtle: root.isDenyOption(modelData.value)
+                        text: option.label || ""
+                        glyph: root.isDenyOption(option.value) ? "\uE711" : "\uE73E"
+                        subtle: root.isDenyOption(option.value)
                         danger: false
-                        onClicked: bridge.answerPermission(modelData.value)
+                        Accessible.description: root.prompt.message || ""
+                        onClicked: bridge.agent.answerPermission(option.value)
                     }
                 }
             }
 
             Text {
-                width: parent.width
-                text: bridge.tr("main.agent_permission.once_hint")
+                Layout.fillWidth: true
+                text: bridge.system.tr("main.agent_permission.once_hint")
                 color: Theme.textFaint
                 font.family: Theme.font
                 font.pixelSize: 10

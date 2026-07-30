@@ -99,7 +99,7 @@ class MicrophoneCapture:
     def start(self) -> None:
         if self.stream is not None:
             return
-        self.stream = cast(
+        stream = cast(
             _InputStream,
             sd.InputStream(
                 device=self.device_index,
@@ -110,19 +110,54 @@ class MicrophoneCapture:
                 callback=self._audio_callback,
             ),
         )
-        self.stream.start()
-        self.on_status("idle")
+        self.stream = stream
+        try:
+            stream.start()
+            self.on_status("idle")
+        except Exception:
+            try:
+                self.stop()
+            except Exception:
+                logger.exception(
+                    "Microphone cleanup also failed after capture start failed"
+                )
+            raise
 
     def stop(self) -> None:
         if self.stream is None:
             return
+        stream = self.stream
+        self.stream = None
+        errors: list[tuple[str, Exception]] = []
         try:
-            self.stream.stop()
-            self.stream.close()
-        finally:
-            self.stream = None
-            self.vad.reset()
+            stream.stop()
+        except Exception as exc:
+            errors.append(("stop", exc))
+            logger.exception("Microphone stream stop failed")
+        try:
+            stream.close()
+        except Exception as exc:
+            errors.append(("close", exc))
+            logger.exception("Microphone stream close failed")
+        try:
+            with self._vad_lock:
+                self.vad.reset()
+        except Exception as exc:
+            errors.append(("vad_reset", exc))
+            logger.exception("Microphone VAD reset failed")
+        try:
             self.on_status("idle")
+        except Exception as exc:
+            errors.append(("status", exc))
+            logger.exception("Microphone idle status callback failed")
+        if errors:
+            detail = "; ".join(
+                f"{phase}={type(error).__name__}: {error}"
+                for phase, error in errors
+            )
+            raise RuntimeError(
+                f"Microphone capture shutdown failed: {detail}"
+            ) from errors[0][1]
 
     def set_suspended(self, suspended: bool) -> None:
         if suspended:

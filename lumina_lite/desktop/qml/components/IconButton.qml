@@ -32,8 +32,8 @@ Button {
         color: root.selected
                ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.24)
                : (root.hovered ? "#14FFFFFF" : "transparent")
-        border.width: root.selected ? 1 : 0
-        border.color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.52)
+        border.width: root.activeFocus ? 2 : (root.selected ? 1 : 0)
+        border.color: root.activeFocus ? Theme.accent : Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.52)
         scale: root.down ? 0.94 : 1.0
         Behavior on scale { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
         Behavior on color { ColorAnimation { duration: 130 } }

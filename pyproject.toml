@@ -9,8 +9,10 @@ select = ["E4", "E7", "E9", "F", "I", "B"]
 [tool.ruff.lint.per-file-ignores]
 "tests/runtime_test_*.py" = ["F401", "F403", "F405"]
 "scripts/continue_lite_iteration.py" = ["E402"]
+"scripts/eval_role_cli_abc.py" = ["E402"]
 "scripts/iteration_status.py" = ["E402"]
 "scripts/run_lite_iteration_checks.py" = ["E402"]
+"scripts/yexi_split_combined_motion_video.py" = ["E402"]
 
 [tool.mypy]
 python_version = "3.10"

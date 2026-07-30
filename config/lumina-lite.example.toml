@@ -11,8 +11,8 @@ avatar_always_on_top = true
 background_image = ""
 
 [companion]
-# 默认人物。可选项来自 lumina_lite/assets/characters/*/avatar.json。
-character_id = "yexi"
+# 默认人物。可选项来自 lumina_lite/assets/avatars/*/avatar.json。
+avatar_id = "yexi"
 # 留空时使用角色资源自带名称；填写后作为界面、对话与桌宠窗口中的角色名。
 display_name = ""
 user_id = "default_user"
@@ -22,25 +22,28 @@ system_prompt = """"""
 [agent]
 # 默认陪伴模式，直接聊天且不做任务判断。改成 "agent" 后，聊天模型结合上下文和实时后台任务状态生成 TurnDecision：task 创建后台任务，task_control 查询、取消、追加或回答授权。
 mode = "chat"
-# 任务执行 CLI：lumina_agent / claude_code / codex_cli / grok_build。路径由程序自动检测。
-cli_id = "lumina_agent"
+# 任务执行 CLI：lumina_cli / claude_code / codex_cli / grok_build。路径由程序自动检测。
+cli_id = "lumina_cli"
 # 模型来源：account 使用 CLI 登录账号；api 使用下方 execution_profile_id。
 auth_mode = "api"
 # CLI 权限模式：plan / accept_edits / auto。界面会按当前 CLI 显示对应含义。
 # Claude Code 映射为 plan / acceptEdits；Codex CLI 映射为 read-only / workspace-write；
 # Grok Build 通过 ACP 把真实权限请求交给 Lumina；
-# Lumina Agent 映射为逐次询问 / 工作区内自动允许修改。所有 CLI 都受授权工作区限制。
+# Lumina CLI 使用自己的持久任务服务和 Windows AppContainer；其他 CLI 继续由 Lite 的本地任务服务管理。
 permission_mode = "plan"
 # Agent 授权文件夹。Agent 只能修改这里面的内容，不能修改文件夹外路径。
 workspace_root = "agent-workspace"
 command_timeout_seconds = 120
 
 [ai]
-# 内置模板和用户保存的连接由“神经链接”统一管理。内置 Pollinations 必须保持
-# 免费、匿名、无需 API Key；聊天与执行分别绑定一个模型服务商资料。
+# 内置模板和用户保存的连接由“神经链接”统一管理。内置 Pollinations 只代表
+# 免费、匿名、无需 API Key 的能力；若当前没有可用匿名接口，界面会明确标为
+# 不可用，绝不会静默切换到要求密钥的接口。聊天与执行分别绑定服务商资料。
 chat_profile_id = "builtin:pollinations"
 execution_profile_id = ""
 # 用户 API 资料保存为 [[ai.profiles]]；内置预设不会复制进配置文件。
+# 自定义资料还需声明 execution_api：
+# openai-completions / openai-responses / anthropic-messages。
 
 [memory]
 path = "memory"

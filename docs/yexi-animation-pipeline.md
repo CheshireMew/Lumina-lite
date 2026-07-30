@@ -289,7 +289,7 @@ metrics.json       全流程指标
 正式资源目录：
 
 ```text
-lumina_lite/assets/characters/yexi/<motion>/
+lumina_lite/assets/avatars/yexi/<motion>/
 work/yexi-animation/video-runs/<run-name>/qa/<motion>_preview.gif
 ```
 
@@ -383,7 +383,7 @@ metrics.json -> alignment.offsets
 `idle` 已接入角色 manifest：
 
 ```text
-lumina_lite/assets/characters/yexi/idle/
+lumina_lite/assets/avatars/yexi/idle/
 work/yexi-animation/video-runs/idle_20s_cuda_source_layout/qa/
 ```
 
@@ -426,7 +426,7 @@ green edge refine: edge_green 43737 -> 0
 `wave` 已接入角色 manifest：
 
 ```text
-lumina_lite/assets/characters/yexi/wave/
+lumina_lite/assets/avatars/yexi/wave/
 work/yexi-animation/video-runs/<wave-run-name>/qa/
 ```
 

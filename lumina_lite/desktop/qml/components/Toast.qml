@@ -20,6 +20,6 @@ Surface {
         Text { text:root.toastData.title || ""; color:Theme.text; font.family:Theme.font; font.pixelSize:12; font.weight:Font.DemiBold }
         Text { id:message; width:parent.width; text:root.toastData.message || ""; color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11; wrapMode:Text.Wrap }
     }
-    IconButton { anchors.right:parent.right; anchors.rightMargin:8; anchors.verticalCenter:parent.verticalCenter; glyph:"\uE711"; buttonSize:32; onClicked:bridge.clearToast() }
-    Timer { running:root.visible; interval:5200; onTriggered:bridge.clearToast() }
+    IconButton { anchors.right:parent.right; anchors.rightMargin:8; anchors.verticalCenter:parent.verticalCenter; glyph:"\uE711"; buttonSize:32; onClicked:bridge.system.clearToast() }
+    Timer { running:root.visible; interval:5200; onTriggered:bridge.system.clearToast() }
 }

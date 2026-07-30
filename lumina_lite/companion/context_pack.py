@@ -14,15 +14,10 @@ class ContextMessage:
 @dataclass(frozen=True)
 class ContextPack:
     user_message: str
+    request_role: str = "user"
     request_purpose: str = "chat"
     system_prompt: str = ""
     companion_state: str = ""
-    user_profile_context: str = ""
-    character_profile_context: str = ""
-    relationship_context: str = ""
-    episodes_context: str = ""
-    continuity_context: str = ""
-    capability_boundary: str = ""
     conversation_messages: tuple[ContextMessage, ...] = ()
     input_token_budget: int = 0
     input_token_estimate: int = 0

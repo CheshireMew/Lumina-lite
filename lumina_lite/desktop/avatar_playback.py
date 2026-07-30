@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import threading
 import weakref
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
@@ -14,7 +16,14 @@ from lumina_lite.desktop.avatar_frame_view import AvatarFrameView, parse_anchor
 from lumina_lite.desktop.event_bridge import QtEventBridge
 
 PlaceholderFactory = Callable[[str, str], QPixmap]
+CacheValue = TypeVar("CacheValue")
 MOTION_TRANSITION_MS = 160
+FRAME_WINDOW_AHEAD = 10
+FRAME_WINDOW_BEHIND = 2
+DECODED_CACHE_MAX_FRAMES = FRAME_WINDOW_AHEAD + FRAME_WINDOW_BEHIND + 1
+DECODED_CACHE_MAX_BYTES = 32 * 1024 * 1024
+PIXMAP_CACHE_MAX_FRAMES = 6
+PIXMAP_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 
 class FrameLoadSignals(QObject):
@@ -74,9 +83,12 @@ class AvatarPlaybackController(QObject):
         self._has_presented_asset = False
         self._motion_transition_pending = False
         self._load_generation = 0
-        self._decoded_images: dict[str, QImage] = {}
-        self._pixmaps: dict[str, QPixmap] = {}
+        self._decoded_images: OrderedDict[str, QImage] = OrderedDict()
+        self._pixmaps: OrderedDict[str, QPixmap] = OrderedDict()
+        self._requested_paths: set[str] = set()
+        self._desired_paths: set[str] = set()
         self._load_tasks: set[FrameLoadTask] = set()
+        self._completion_emitted = False
         self._bindings: dict[int, tuple[weakref.ReferenceType[AvatarFrameView], object]] = {}
         self._frame_timer = QTimer(self)
         self._frame_timer.timeout.connect(self._advance_frame)
@@ -105,6 +117,10 @@ class AvatarPlaybackController(QObject):
         self._frame_timer.stop()
         self._load_generation += 1
         self._cancel_load_tasks()
+        self._requested_paths.clear()
+        self._desired_paths.clear()
+        self._decoded_images.clear()
+        self._pixmaps.clear()
 
     def bind_view(self, view: AvatarFrameView, placeholder_factory: PlaceholderFactory) -> None:
         key = id(view)
@@ -168,18 +184,25 @@ class AvatarPlaybackController(QObject):
         self._frame_paths = [path for path in frame_paths if path]
         self._frame_index = 0
         self._timeline_started = False
+        self._completion_emitted = False
         self._motion_transition_pending = bool(
             self._frame_paths and self._has_presented_asset and motion != previous_motion
         )
+        self._requested_paths.clear()
+        self._desired_paths.clear()
         self._decoded_images.clear()
         self._pixmaps.clear()
         self.metadata_changed.emit(self._display_name, self._motion)
         self._display_current_frame()
         if self._frame_paths:
-            self._start_frame_load(self._load_generation, self._frame_paths)
-        if len(self._frame_paths) > 1:
-            interval_ms = frame_duration_ms if frame_duration_ms > 0 else int(1000 / max(1, fps))
+            interval_ms = (
+                frame_duration_ms
+                if frame_duration_ms > 0
+                else int(1000 / max(1, fps))
+            )
             self._frame_interval_ms = max(16, interval_ms)
+        if self._frame_paths:
+            self._request_frame_window()
 
     def _advance_frame(self) -> None:
         if not self._frame_paths:
@@ -189,26 +212,35 @@ class AvatarPlaybackController(QObject):
         if next_index >= len(self._frame_paths):
             if not self._loop:
                 self._frame_timer.stop()
-                self.motion_finished.emit(self._motion)
+                if not self._completion_emitted:
+                    self._completion_emitted = True
+                    self.motion_finished.emit(self._motion)
                 return
             else:
                 next_index = 0
         next_path = self._frame_paths[next_index]
         if next_path not in self._decoded_images:
+            self._request_frame_window()
             return
         self._frame_index = next_index
         self._display_current_frame()
+        self._request_frame_window()
 
     def _display_current_frame(self, *, binding_keys: tuple[int, ...] | None = None) -> None:
         frame_path = self._frame_paths[self._frame_index] if self._frame_paths else ""
         self.frame_changed.emit(frame_path, self._anchor_x, self._anchor_y)
         pixmap = self._pixmaps.get(frame_path, QPixmap()) if frame_path else QPixmap()
+        if frame_path and not pixmap.isNull():
+            self._pixmaps.move_to_end(frame_path)
         if pixmap.isNull() and frame_path:
             image = self._decoded_images.get(frame_path)
             if image is not None and not image.isNull():
+                self._decoded_images.move_to_end(frame_path)
                 pixmap = QPixmap.fromImage(image)
                 if not pixmap.isNull():
                     self._pixmaps[frame_path] = pixmap
+                    self._pixmaps.move_to_end(frame_path)
+                    self._trim_pixmap_cache(protected_path=frame_path)
         if frame_path and pixmap.isNull() and self._has_presented_asset:
             return
         transition = self._motion_transition_pending and not pixmap.isNull()
@@ -249,27 +281,139 @@ class AvatarPlaybackController(QObject):
             self._motion_transition_pending = False
 
     def _start_frame_load(self, generation: int, frame_paths: list[str]) -> None:
-        task = FrameLoadTask(generation, list(dict.fromkeys(frame_paths)))
+        unique_paths = list(dict.fromkeys(frame_paths))
+        if not unique_paths:
+            return
+        task = FrameLoadTask(generation, unique_paths)
         task.signals.image_ready.connect(self._accept_decoded_image)
         task.signals.finished.connect(self._finish_frame_load)
         self._load_tasks.add(task)
         QThreadPool.globalInstance().start(task)
 
     def _accept_decoded_image(self, generation: int, frame_path: str, image: QImage) -> None:
-        if generation != self._load_generation or frame_path not in self._frame_paths:
+        if generation != self._load_generation:
             return
+        self._requested_paths.discard(frame_path)
+        if frame_path not in self._desired_paths:
+            return
+        self._decoded_images.pop(frame_path, None)
         self._decoded_images[frame_path] = image
+        self._trim_decoded_cache(
+            protected_path=self._frame_paths[self._frame_index] if self._frame_paths else ""
+        )
         current_path = self._frame_paths[self._frame_index] if self._frame_paths else ""
         if frame_path == current_path:
             self._display_current_frame()
-            if not self._timeline_started and len(self._frame_paths) > 1:
+            timeline_required = len(self._frame_paths) > 1 or (
+                len(self._frame_paths) == 1 and not self._loop
+            )
+            if not self._timeline_started and timeline_required:
                 self._timeline_started = True
                 self._frame_timer.start(self._frame_interval_ms)
 
     def _finish_frame_load(self, task: object) -> None:
         if isinstance(task, FrameLoadTask):
             self._load_tasks.discard(task)
+            if task.generation == self._load_generation:
+                self._requested_paths.difference_update(task.frame_paths)
+                self._request_frame_window()
 
     def _cancel_load_tasks(self) -> None:
         for task in self._load_tasks:
             task.cancel()
+
+    def _request_frame_window(self) -> None:
+        desired_paths = self._frame_window_paths()
+        self._desired_paths = set(desired_paths)
+        current_path = self._frame_paths[self._frame_index] if self._frame_paths else ""
+        self._trim_decoded_cache(protected_path=current_path)
+        missing_paths = [
+            path
+            for path in desired_paths
+            if path not in self._decoded_images and path not in self._requested_paths
+        ]
+        if not missing_paths:
+            return
+        self._requested_paths.update(missing_paths)
+        self._start_frame_load(self._load_generation, missing_paths)
+
+    def _frame_window_paths(self) -> list[str]:
+        frame_count = len(self._frame_paths)
+        if frame_count == 0:
+            return []
+        indices = [self._frame_index]
+        for offset in range(1, FRAME_WINDOW_AHEAD + 1):
+            index = self._frame_index + offset
+            if self._loop:
+                index %= frame_count
+            elif index >= frame_count:
+                break
+            indices.append(index)
+        for offset in range(1, FRAME_WINDOW_BEHIND + 1):
+            index = self._frame_index - offset
+            if self._loop:
+                index %= frame_count
+            elif index < 0:
+                break
+            indices.append(index)
+        return list(dict.fromkeys(self._frame_paths[index] for index in indices))
+
+    def _trim_decoded_cache(self, *, protected_path: str) -> None:
+        for frame_path in tuple(self._decoded_images):
+            if frame_path not in self._desired_paths and frame_path != protected_path:
+                self._decoded_images.pop(frame_path, None)
+        self._trim_lru(
+            self._decoded_images,
+            max_items=DECODED_CACHE_MAX_FRAMES,
+            max_bytes=DECODED_CACHE_MAX_BYTES,
+            protected_path=protected_path,
+            cost=_image_cost,
+        )
+
+    def _trim_pixmap_cache(self, *, protected_path: str) -> None:
+        self._trim_lru(
+            self._pixmaps,
+            max_items=PIXMAP_CACHE_MAX_FRAMES,
+            max_bytes=PIXMAP_CACHE_MAX_BYTES,
+            protected_path=protected_path,
+            cost=_pixmap_cost,
+        )
+
+    @staticmethod
+    def _trim_lru(
+        entries: OrderedDict[str, CacheValue],
+        *,
+        max_items: int,
+        max_bytes: int,
+        protected_path: str,
+        cost: Callable[[CacheValue], int],
+    ) -> None:
+        while len(entries) > max_items or sum(cost(value) for value in entries.values()) > max_bytes:
+            removable_path = next(
+                (path for path in entries if path != protected_path),
+                None,
+            )
+            if removable_path is None:
+                return
+            entries.pop(removable_path, None)
+
+    def cache_metrics(self) -> dict[str, int]:
+        return {
+            "decoded_frames": len(self._decoded_images),
+            "decoded_bytes": sum(_image_cost(image) for image in self._decoded_images.values()),
+            "pixmap_frames": len(self._pixmaps),
+            "pixmap_bytes": sum(_pixmap_cost(pixmap) for pixmap in self._pixmaps.values()),
+        }
+
+
+def _image_cost(image: QImage) -> int:
+    if image.isNull():
+        return 1
+    return max(1, image.sizeInBytes())
+
+
+def _pixmap_cost(pixmap: QPixmap) -> int:
+    if pixmap.isNull():
+        return 1
+    bytes_per_pixel = max(1, (pixmap.depth() + 7) // 8)
+    return max(1, pixmap.width() * pixmap.height() * bytes_per_pixel)

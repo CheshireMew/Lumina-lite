@@ -1,0 +1,25 @@
+{
+  "avatar_id": "default",
+  "display_name": "Lumina",
+  "default_motion": "idle",
+  "fallback_image": "lumina.svg",
+  "motions": {
+    "idle": {
+      "path": "idle",
+      "fps": 8,
+      "loop": true
+    },
+    "thinking": {
+      "path": "thinking",
+      "fps": 8,
+      "loop": true,
+      "fallback": "idle"
+    },
+    "speaking": {
+      "path": "speaking",
+      "fps": 12,
+      "loop": true,
+      "fallback": "idle"
+    }
+  }
+}

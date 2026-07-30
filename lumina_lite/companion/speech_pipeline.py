@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import re
 
-from lumina_lite.companion.assessment import CompanionTurnAssessment
-
 MOTION_BY_EMOTION_TAG = {
     "joy": "happy",
     "happy": "happy",
@@ -26,12 +24,13 @@ EMOTION_TAGS = frozenset(MOTION_BY_EMOTION_TAG)
 
 SPEECH_CHUNK_TARGET_CHARS = 80
 SPEECH_CHUNK_HARD_LIMIT_CHARS = 140
+SPEECH_MESSAGE_MAX_CHARS = 4_000
+SPEECH_MAX_CHUNKS = 32
 
 
 def clean_spoken_text(text: str) -> str:
     cleaned = str(text or "")
     cleaned = _strip_emoji(cleaned)
-    cleaned = cleaned.replace("&", "")
     cleaned = re.sub(r"[ \t]+", " ", cleaned)
     cleaned = re.sub(r"[ \t]+([。！？!?,，、；;：:])", r"\1", cleaned)
     return cleaned.strip()
@@ -53,7 +52,7 @@ def _is_emoji_codepoint(codepoint: int) -> bool:
 
 
 def speech_chunks(text: str) -> list[str]:
-    message = re.sub(r"[ \t]+", " ", text.strip())
+    message = re.sub(r"[ \t]+", " ", text.strip())[:SPEECH_MESSAGE_MAX_CHARS]
     if not message:
         return []
     paragraphs = [
@@ -67,7 +66,9 @@ def speech_chunks(text: str) -> list[str]:
     chunks: list[str] = []
     for paragraph in paragraphs or [message]:
         chunks.extend(_speech_chunks_for_paragraph(paragraph))
-    return chunks or [message]
+        if len(chunks) >= SPEECH_MAX_CHUNKS:
+            break
+    return chunks[:SPEECH_MAX_CHUNKS] or [message]
 
 
 def _speech_chunks_for_paragraph(paragraph: str) -> list[str]:
@@ -124,18 +125,15 @@ def _speech_hard_split_index(text: str) -> int:
     return SPEECH_CHUNK_TARGET_CHARS
 
 
-def tts_style_for_assessment(assessment: CompanionTurnAssessment) -> str:
-    if assessment.response_style == "practical" and assessment.intimacy == "needs_space":
-        return "clear"
-    if assessment.emotion in {"low", "frustrated"} or assessment.intimacy == "needs_comfort":
+def tts_style_for_affect(affect: str) -> str:
+    normalized = affect.strip().lower()
+    if normalized == "sad":
         return "soft"
-    if assessment.emotion == "happy":
+    if normalized == "happy":
         return "bright"
-    if assessment.recent_user_state and assessment.response_style == "practical":
-        return "soft"
-    if assessment.response_style == "practical":
+    if normalized in {"thinking", "serious"}:
         return "clear"
-    if assessment.response_style == "quiet":
+    if normalized == "sleepy":
         return "quiet"
     return "natural"
 

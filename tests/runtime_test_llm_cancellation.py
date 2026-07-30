@@ -9,19 +9,20 @@ import pytest
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextPack
 from lumina_lite.companion.events import EventBus
-from lumina_lite.companion.turn_service import TurnService
+from lumina_lite.companion.role.harness import RoleHarness
 from lumina_lite.config.models import AppConfig, AppSection, MemorySection, ProvidersSection
 from lumina_lite.memory.markdown_store import MarkdownMemoryStore
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.providers.llm.openai_compatible import OpenAICompatibleLLMProvider
 from lumina_lite.providers.registry import ProviderRegistry
+from lumina_lite.providers.types import ProviderRequestError
 
 
 def _context() -> CompanionContext:
     return CompanionContext(
         user_id="tester",
         user_name="Tester",
-        character_id="default",
+        avatar_id="default",
         session_id="test",
     )
 
@@ -84,6 +85,228 @@ def test_openai_provider_rejects_requests_without_explicit_start() -> None:
         provider.stream_reply(_context(), _pack())
 
 
+class _StaticResponse:
+    def __init__(self, lines: list[bytes]) -> None:
+        self._lines = lines
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def __iter__(self):
+        return iter(self._lines)
+
+    def read(self, size: int = -1) -> bytes:
+        body = b"".join(self._lines)
+        return body if size < 0 else body[:size]
+
+    def close(self) -> None:
+        return None
+
+
+def test_sync_error_payload_preserves_service_failure(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "lumina_lite.providers.llm.openai_compatible.urlopen",
+        lambda request, timeout: _StaticResponse(
+            [b'{"error":{"code":"insufficient_quota","message":"Credits exhausted"}}']
+        ),
+    )
+    provider = _provider()
+
+    provider.start()
+    with pytest.raises(ProviderRequestError) as captured:
+        provider.generate_reply(_context(), _pack())
+
+    assert captured.value.kind == "rate_limit"
+    assert captured.value.detail == "Credits exhausted"
+
+
+def test_stream_error_payload_is_not_reported_as_an_empty_success(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "lumina_lite.providers.llm.openai_compatible.urlopen",
+        lambda request, timeout: _StaticResponse(
+            [b'data: {"error":{"type":"authentication_error","message":"Bad API key"}}\n']
+        ),
+    )
+    provider = _provider()
+
+    provider.start()
+    with pytest.raises(ProviderRequestError) as captured:
+        list(provider.stream_reply(_context(), _pack()))
+
+    assert captured.value.kind == "authentication"
+    assert captured.value.detail == "Bad API key"
+
+
+def test_malformed_stream_data_is_not_silently_discarded(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "lumina_lite.providers.llm.openai_compatible.urlopen",
+        lambda request, timeout: _StaticResponse([b"data: {broken json}\n"]),
+    )
+    provider = _provider()
+
+    provider.start()
+    with pytest.raises(ProviderRequestError) as captured:
+        list(provider.stream_reply(_context(), _pack()))
+
+    assert captured.value.kind == "invalid_response"
+    assert "malformed JSON" in captured.value.detail
+
+
+def test_textless_completed_stream_is_not_reported_as_success(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "lumina_lite.providers.llm.openai_compatible.urlopen",
+        lambda request, timeout: _StaticResponse(
+            [
+                b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n',
+                b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n',
+                b"data: [DONE]\n",
+            ]
+        ),
+    )
+    provider = _provider()
+
+    provider.start()
+    with pytest.raises(ProviderRequestError) as captured:
+        list(provider.stream_reply(_context(), _pack()))
+
+    assert captured.value.kind == "invalid_response"
+    assert "without any text" in captured.value.detail
+
+
+def test_sync_response_accepts_standard_text_content_parts(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "lumina_lite.providers.llm.openai_compatible.urlopen",
+        lambda request, timeout: _StaticResponse(
+            [
+                json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": [
+                                        {"type": "text", "text": "hello "},
+                                        {"type": "text", "text": "world"},
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            ]
+        ),
+    )
+    provider = _provider()
+
+    provider.start()
+
+    assert provider.generate_reply(_context(), _pack()) == "hello world"
+
+
+def test_sync_response_is_rejected_before_an_unbounded_read(monkeypatch) -> None:
+    import lumina_lite.providers.llm.openai_compatible as openai_module
+
+    class OversizedResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self, size: int) -> bytes:
+            assert size == openai_module.MAX_JSON_RESPONSE_BYTES + 1
+            return b"x" * size
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        openai_module,
+        "urlopen",
+        lambda request, timeout: OversizedResponse(),
+    )
+    provider = _provider()
+    provider.start()
+
+    with pytest.raises(ProviderRequestError) as captured:
+        provider.generate_reply(_context(), _pack())
+
+    assert captured.value.kind == "invalid_response"
+    assert "byte limit" in captured.value.detail
+
+
+def test_stream_uses_bounded_readline_and_rejects_oversized_line(
+    monkeypatch,
+) -> None:
+    import lumina_lite.providers.llm.openai_compatible as openai_module
+
+    class OversizedStream:
+        def __init__(self) -> None:
+            self.read_sizes: list[int] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def readline(self, size: int) -> bytes:
+            self.read_sizes.append(size)
+            return b"x" * size
+
+        def close(self) -> None:
+            return None
+
+    response = OversizedStream()
+    monkeypatch.setattr(
+        openai_module,
+        "urlopen",
+        lambda request, timeout: response,
+    )
+    provider = _provider()
+    provider.start()
+
+    with pytest.raises(ProviderRequestError) as captured:
+        list(provider.stream_reply(_context(), _pack()))
+
+    assert captured.value.kind == "invalid_response"
+    assert "stream line exceeded" in captured.value.detail
+    assert response.read_sizes == [openai_module.MAX_STREAM_LINE_BYTES + 1]
+
+
+def test_stream_rejects_many_small_lines_after_total_response_limit(
+    monkeypatch,
+) -> None:
+    import lumina_lite.providers.llm.openai_compatible as openai_module
+
+    monkeypatch.setattr(openai_module, "MAX_STREAM_RESPONSE_BYTES", 120)
+    response = _StaticResponse(
+        [
+            (
+                b'data: {"choices":[{"delta":{"content":"'
+                + str(index).encode("ascii")
+                + b'"}}]}\n'
+            )
+            for index in range(20)
+        ]
+    )
+    monkeypatch.setattr(
+        openai_module,
+        "urlopen",
+        lambda request, timeout: response,
+    )
+    provider = _provider()
+    provider.start()
+
+    with pytest.raises(ProviderRequestError) as captured:
+        list(provider.stream_reply(_context(), _pack()))
+
+    assert captured.value.kind == "invalid_response"
+    assert "model stream exceeded" in captured.value.detail
+
+
 class _BlockingResponse:
     def __init__(self, reply: str) -> None:
         self._payload = json.dumps(
@@ -100,10 +323,10 @@ class _BlockingResponse:
     def __exit__(self, exc_type, exc, tb):
         return False
 
-    def read(self) -> bytes:
+    def read(self, size: int = -1) -> bytes:
         self.read_started.set()
         self.release_read.wait(2)
-        return self._payload
+        return self._payload if size < 0 else self._payload[:size]
 
     def close(self) -> None:
         self.close_count += 1
@@ -175,7 +398,7 @@ class _CancelDuringStartProvider:
         self.stop_count += 1
 
 
-def _turn_service(tmp_path: Path, provider: _CancelDuringStartProvider) -> TurnService:
+def _role_harness(tmp_path: Path, provider: _CancelDuringStartProvider) -> RoleHarness:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         memory=MemorySection(path=tmp_path / "memory"),
@@ -189,20 +412,21 @@ def _turn_service(tmp_path: Path, provider: _CancelDuringStartProvider) -> TurnS
     )
     registry = ProviderRegistry(config)
     registry.llm = provider
-    return TurnService(memory=memory, providers=registry)
+    return RoleHarness(memory=memory, providers=registry, display_name="夜希")
 
 
-def test_turn_service_rechecks_cancellation_after_start_before_sync_request(tmp_path: Path) -> None:
+def test_role_harness_rechecks_cancellation_after_start_before_sync_request(tmp_path: Path) -> None:
     provider = _CancelDuringStartProvider()
-    turns = _turn_service(tmp_path, provider)
+    harness = _role_harness(tmp_path, provider)
 
-    reply = turns.generate_reply(
+    reply = harness.respond(
         _context(),
-        _pack(),
+        user_message="hello",
+        fallback="cancelled",
         should_stop=lambda: provider.cancelled,
     )
 
-    assert reply == ""
+    assert reply.speech == "cancelled"
     assert provider.start_count == 1
     assert provider.stop_count == 1
     assert provider.generate_count == 0

@@ -49,8 +49,8 @@ Button {
                : root.danger
                  ? (root.hovered ? "#D45C6674" : "#B84D5564")
                  : (root.hovered ? Theme.accentStrong : Theme.accent)
-        border.width: root.subtle ? 1 : 0
-        border.color: Theme.border
+        border.width: root.activeFocus ? 2 : (root.subtle ? 1 : 0)
+        border.color: root.activeFocus ? Theme.accent : Theme.border
         scale: root.down ? 0.97 : 1.0
         opacity: root.enabled ? 1 : 0.45
         Behavior on scale { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }

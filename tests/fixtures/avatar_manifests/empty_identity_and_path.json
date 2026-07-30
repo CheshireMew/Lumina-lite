@@ -1,0 +1,12 @@
+{
+  "avatar_id": "",
+  "display_name": "Empty Identity",
+  "default_motion": "idle",
+  "motions": {
+    "idle": {
+      "path": "",
+      "fps": 8,
+      "loop": true
+    }
+  }
+}

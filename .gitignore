@@ -85,4 +85,12 @@ Thumbs.db
 /archive/*
 !/archive/legacy-source-20260710/
 !/archive/legacy-source-20260710/**
+!/archive/legacy_companion_architecture/
+!/archive/legacy_companion_architecture/**
+!/archive/legacy_architecture_docs/
+!/archive/legacy_architecture_docs/**
+!/archive/legacy_widget_tests/
+!/archive/legacy_widget_tests/**
+!/archive/legacy_pi_agent_20260729/
+!/archive/legacy_pi_agent_20260729/**
 openspec/

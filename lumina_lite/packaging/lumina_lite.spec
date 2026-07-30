@@ -1,10 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import json
+import os
 from pathlib import Path
 
 
 ROOT = Path(SPECPATH).parents[1]
+LUMINA_CLI_BUNDLE = Path(os.environ["LUMINA_CLI_BUNDLE_ROOT"]).resolve()
 
 
 # PyInstaller's PySide6 hooks collect every optional plugin shipped by the
@@ -54,6 +56,7 @@ a = Analysis(
         (str(ROOT / "config" / "lumina-lite.example.toml"), "config"),
         (str(ROOT / "lumina_lite" / "assets"), "lumina_lite/assets"),
         (str(ROOT / "lumina_lite" / "desktop" / "qml"), "lumina_lite/desktop/qml"),
+        (str(LUMINA_CLI_BUNDLE), "lumina-cli"),
     ],
     hiddenimports=[
         "numpy",
@@ -93,7 +96,10 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
+    # Preserve standard streams for diagnostics and child-process coordination,
+    # while hiding the console created for normal GUI startup.
     console=True,
+    hide_console="hide-early",
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
