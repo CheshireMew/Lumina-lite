@@ -7,9 +7,16 @@ $dist = Join-Path $root "dist_lite"
 $work = Join-Path $root "build_lite"
 $pyinstallerCache = Join-Path $root ".pyinstaller-cache"
 $qtAllowlistPath = Join-Path $root "lumina_lite/packaging/qt_runtime_allowlist.json"
+$luminaCliVerifier = Join-Path $root "scripts/verify_lumina_cli_runtime.ps1"
 $luminaCliBundleRoot = $env:LUMINA_CLI_BUNDLE_ROOT
-$expectedLuminaCliVersion = "0.2.0"
 $resolvedRoot = [IO.Path]::GetFullPath($root).TrimEnd([IO.Path]::DirectorySeparatorChar)
+
+if ([string]::IsNullOrWhiteSpace($luminaCliBundleRoot)) {
+    throw "Set LUMINA_CLI_BUNDLE_ROOT to a verified Lumina CLI runtime bundle before packaging Lite."
+}
+$luminaCliBundleRoot = [IO.Path]::GetFullPath($luminaCliBundleRoot)
+& $luminaCliVerifier -BundleRoot $luminaCliBundleRoot
+$env:LUMINA_CLI_BUNDLE_ROOT = $luminaCliBundleRoot
 
 if (!(Test-Path $venvPython)) {
     powershell -ExecutionPolicy Bypass -File (Join-Path $root "scripts/setup_lite_env.ps1")
@@ -29,28 +36,6 @@ if ($existingOutputs.Count -gt 0) {
     }
     Write-Host "Previous build outputs archived: $archiveRoot"
 }
-
-if ([string]::IsNullOrWhiteSpace($luminaCliBundleRoot)) {
-    throw "Set LUMINA_CLI_BUNDLE_ROOT to the verified Lumina CLI $expectedLuminaCliVersion bundle before packaging Lite."
-}
-$luminaCliBundleRoot = [IO.Path]::GetFullPath($luminaCliBundleRoot)
-$luminaCliBundleExecutable = Join-Path $luminaCliBundleRoot "lumina.exe"
-$luminaCliAgentHost = Join-Path $luminaCliBundleRoot "lumina-agent.exe"
-$luminaCliSandboxHelper = Join-Path $luminaCliBundleRoot "lumina-sandbox.ps1"
-if (!(Test-Path -LiteralPath $luminaCliBundleExecutable -PathType Leaf)) {
-    throw "Lumina CLI bundle entry not found: $luminaCliBundleExecutable"
-}
-if (!(Test-Path -LiteralPath $luminaCliAgentHost -PathType Leaf)) {
-    throw "Lumina CLI native Agent host not found: $luminaCliAgentHost"
-}
-if (!(Test-Path -LiteralPath $luminaCliSandboxHelper -PathType Leaf)) {
-    throw "Lumina CLI Windows sandbox helper not found: $luminaCliSandboxHelper"
-}
-$luminaCliBundleVersion = (& $luminaCliBundleExecutable --version).Trim()
-if ($LASTEXITCODE -ne 0 -or $luminaCliBundleVersion -ne $expectedLuminaCliVersion) {
-    throw "Lumina CLI bundle version mismatch. Expected $expectedLuminaCliVersion, got '$luminaCliBundleVersion'."
-}
-$env:LUMINA_CLI_BUNDLE_ROOT = $luminaCliBundleRoot
 
 New-Item -ItemType Directory -Force -Path $pyinstallerCache | Out-Null
 $env:PYINSTALLER_CONFIG_DIR = $pyinstallerCache
@@ -108,22 +93,8 @@ $executable = Join-Path $package "LuminaLite.exe"
 if (!(Test-Path -LiteralPath $executable -PathType Leaf)) {
     throw "Packaged executable not found: $executable"
 }
-$packagedLuminaCli = Join-Path $package "_internal/lumina-cli/lumina.exe"
-$packagedLuminaAgent = Join-Path $package "_internal/lumina-cli/lumina-agent.exe"
-$packagedLuminaSandbox = Join-Path $package "_internal/lumina-cli/lumina-sandbox.ps1"
-if (!(Test-Path -LiteralPath $packagedLuminaCli -PathType Leaf)) {
-    throw "Packaged Lumina CLI runtime not found: $packagedLuminaCli"
-}
-if (!(Test-Path -LiteralPath $packagedLuminaAgent -PathType Leaf)) {
-    throw "Packaged Lumina CLI native Agent host not found: $packagedLuminaAgent"
-}
-if (!(Test-Path -LiteralPath $packagedLuminaSandbox -PathType Leaf)) {
-    throw "Packaged Lumina CLI sandbox helper not found: $packagedLuminaSandbox"
-}
-$packagedLuminaCliVersion = (& $packagedLuminaCli --version).Trim()
-if ($LASTEXITCODE -ne 0 -or $packagedLuminaCliVersion -ne $expectedLuminaCliVersion) {
-    throw "Packaged Lumina CLI version mismatch. Expected $expectedLuminaCliVersion, got '$packagedLuminaCliVersion'."
-}
+$packagedLuminaCliRoot = Join-Path $package "_internal/lumina-cli"
+& $luminaCliVerifier -BundleRoot $packagedLuminaCliRoot
 
 $smokeRoot = Join-Path $work "packaged-smoke"
 $smokeData = Join-Path $smokeRoot "data"

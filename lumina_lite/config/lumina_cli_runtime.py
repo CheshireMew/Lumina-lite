@@ -4,10 +4,10 @@ import os
 import sys
 from pathlib import Path
 
-from lumina_lite.subprocess_environment import find_external_executable
 from lumina_lite.companion.lumina_cli_protocol import (
     LUMINA_CLI_RUNTIME_VERSION,
 )
+from lumina_lite.subprocess_environment import find_external_executable
 
 LUMINA_CLI_VERSION = LUMINA_CLI_RUNTIME_VERSION
 LUMINA_CLI_BUNDLED_RELATIVE_PATH = Path("lumina-cli/lumina.exe")

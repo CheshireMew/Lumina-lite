@@ -213,14 +213,13 @@ class LuminaCliBackend:
                 self._client.request("task.cancel", {"id": task_id})
             else:
                 grant = self._grant(task_id, approved=True)
+                workspace_roots = _string_list(request.get("workspaceRoots"))
+                commands = _string_list(request.get("commands"))
                 grant.update(
                     {
-                        "workspaceRoots": list(
-                            request.get("workspaceRoots") or grant["workspaceRoots"]
-                        ),
-                        "commands": list(
-                            request.get("commands") or grant["commands"]
-                        ),
+                        "workspaceRoots": workspace_roots
+                        or [str(self._workspace_root)],
+                        "commands": commands,
                         "network": bool(request.get("network")),
                         "access": str(request.get("access") or "write"),
                     }
@@ -565,7 +564,9 @@ class LuminaCliBackend:
                     "options_raw": ["yes", "no"],
                     "detail": ", ".join(
                         str(value)
-                        for value in request.get("workspaceRoots", [])
+                        for value in _string_list(
+                            request.get("workspaceRoots")
+                        )
                     ),
                 },
             )
@@ -580,6 +581,12 @@ def _permission_mode(value: str) -> str:
     if normalized in {"auto", "accept_edits"}:
         return normalized
     return "plan"
+
+
+def _string_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str) and item.strip()]
 
 
 def _task_result(

@@ -1,32 +1,37 @@
 param(
-    [string]$SourceRoot = $env:LUMINA_CLI_DEV_ROOT
+    [string]$BundleRoot = $env:LUMINA_CLI_BUNDLE_ROOT
 )
 
 $ErrorActionPreference = "Stop"
 $expectedVersion = "0.2.0"
 
-if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
-    throw "Set LUMINA_CLI_DEV_ROOT to the independent Lumina CLI checkout."
+if ([string]::IsNullOrWhiteSpace($BundleRoot)) {
+    throw "Set LUMINA_CLI_BUNDLE_ROOT to the Lumina CLI $expectedVersion runtime bundle."
 }
 
-$resolvedRoot = [System.IO.Path]::GetFullPath($SourceRoot)
-$packageFile = Join-Path $resolvedRoot "packages\cli\package.json"
-$entry = Join-Path $resolvedRoot "packages\cli\dist\cli.js"
-$agentHost = Join-Path $resolvedRoot "packages\coding-agent\dist\lumina-agent.exe"
-if (!(Test-Path -LiteralPath $packageFile -PathType Leaf)) {
-    throw "Lumina CLI package metadata not found: $packageFile"
+$resolvedRoot = [System.IO.Path]::GetFullPath($BundleRoot)
+if (!(Test-Path -LiteralPath $resolvedRoot -PathType Container)) {
+    throw "Lumina CLI bundle directory not found: $resolvedRoot"
 }
 
-$metadata = Get-Content -LiteralPath $packageFile -Raw | ConvertFrom-Json
-if ([string]$metadata.version -ne $expectedVersion) {
-    throw "Lumina Lite expects Lumina CLI $expectedVersion, got '$($metadata.version)'."
-}
-if (!(Test-Path -LiteralPath $entry -PathType Leaf)) {
-    throw "Lumina CLI is not built: $entry"
-}
-if (!(Test-Path -LiteralPath $agentHost -PathType Leaf)) {
-    throw "Lumina CLI native Agent host is not built: $agentHost"
+$requiredFiles = @(
+    "lumina.exe",
+    "lumina-agent.exe",
+    "lumina-sandbox.ps1"
+)
+foreach ($fileName in $requiredFiles) {
+    $filePath = Join-Path $resolvedRoot $fileName
+    if (!(Test-Path -LiteralPath $filePath -PathType Leaf)) {
+        throw "Lumina CLI bundle file not found: $filePath"
+    }
 }
 
-Write-Host "Verified Lumina CLI $expectedVersion: $entry"
-Write-Host "Verified native Agent host: $agentHost"
+$entry = Join-Path $resolvedRoot "lumina.exe"
+$versionOutput = & $entry --version
+$versionExitCode = $LASTEXITCODE
+$actualVersion = ($versionOutput | Out-String).Trim()
+if ($versionExitCode -ne 0 -or $actualVersion -ne $expectedVersion) {
+    throw "Lumina CLI bundle version mismatch. Expected $expectedVersion, got '$actualVersion'."
+}
+
+Write-Host "Verified Lumina CLI ${expectedVersion}: $resolvedRoot"

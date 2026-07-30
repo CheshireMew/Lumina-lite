@@ -21,6 +21,7 @@ from lumina_lite.tooling.iteration_controller import (
     write_stabilization_report,
 )
 from lumina_lite.tooling.json_artifacts import json_digest
+from lumina_lite.tooling.quality_gate import QUALITY_STEPS, quality_step_command
 
 RUNTIME_TEST_TIMEOUT_SECONDS = 600
 
@@ -126,15 +127,21 @@ def default_lite_checks() -> list[IterationCheck]:
                 },
             ),
         ),
-        IterationCheck(
-            name="compile",
-            action=AgentAction(
-                "run_command",
-                {
-                    "command": [sys.executable, "-m", "compileall", "-q", "lumina_lite"],
-                    "timeout_seconds": 120,
-                },
-            ),
+        *(
+            IterationCheck(
+                name=step,
+                action=AgentAction(
+                    "run_command",
+                    {
+                        "command": quality_step_command(
+                            step,
+                            python_executable=sys.executable,
+                        ),
+                        "timeout_seconds": 120,
+                    },
+                ),
+            )
+            for step in QUALITY_STEPS
         ),
         IterationCheck(
             name="runtime_tests",

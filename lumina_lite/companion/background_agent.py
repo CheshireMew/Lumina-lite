@@ -4,14 +4,16 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
+from typing import Any
 from uuid import uuid4
 
 from lumina_lite.avatar.avatar_director import AvatarDirector
+from lumina_lite.companion.agent_backend_lumina import LuminaCliBackend
 from lumina_lite.companion.agent_control import (
     append_agent_artifact_links,
     format_agent_companion_fallback,
 )
-from lumina_lite.companion.agent_backend_lumina import LuminaCliBackend
 from lumina_lite.companion.agent_models import AgentExecutionRequest
 from lumina_lite.companion.agent_results import (
     AgentTaskResult,
@@ -19,12 +21,11 @@ from lumina_lite.companion.agent_results import (
 )
 from lumina_lite.companion.agent_task_manager import AgentTaskManager, AgentTaskWork
 from lumina_lite.companion.agent_task_store import AgentTaskStore, same_workspace
-from lumina_lite.companion.lumina_cli_task_manager import (
-    LuminaCliTaskManager,
-)
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.conversation_publisher import ConversationPublisher
 from lumina_lite.companion.events import EventBus, EventType
+from lumina_lite.companion.lumina_cli_protocol import task_brief_from_wire
+from lumina_lite.companion.lumina_cli_task_manager import LuminaCliTaskManager
 from lumina_lite.companion.role import (
     ConversationTurnEnvelope,
     DialogueAct,
@@ -42,7 +43,6 @@ from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
 from lumina_lite.companion.speech_pipeline import tts_style_for_affect
 from lumina_lite.companion.speech_runtime import SpeechRuntime
 from lumina_lite.companion.task_brief import TaskBrief
-from lumina_lite.companion.lumina_cli_protocol import task_brief_from_wire
 from lumina_lite.companion.turn_support import (
     TaskResultDisplaySummary,
     build_task_result_display_summary,
@@ -101,6 +101,7 @@ class BackgroundAgentCoordinator:
         self._context_factory = context_factory
         self._schedule_conversation_curation = schedule_conversation_curation
         self._conversation = conversation
+        self._tasks: AgentTaskManager | LuminaCliTaskManager
         agent_runtime = services().agent_runtime
         if agent_runtime.owns_task_truth:
             backend = agent_runtime.backend
@@ -108,12 +109,13 @@ class BackgroundAgentCoordinator:
                 raise TypeError(
                     "Agent backend claims task ownership without a Lumina CLI client."
                 )
-            self._tasks = LuminaCliTaskManager(
+            tasks = LuminaCliTaskManager(
                 events=events,
                 backend=backend,
             )
+            self._tasks = tasks
             backend.resume_waiting_tasks()
-            self._adopt_lumina_cli_tasks(backend)
+            self._adopt_lumina_cli_tasks(backend, tasks)
         else:
             self._tasks = AgentTaskManager(
                 events=events,
@@ -394,7 +396,11 @@ class BackgroundAgentCoordinator:
         )
         return request, work
 
-    def _adopt_lumina_cli_tasks(self, backend: LuminaCliBackend) -> None:
+    def _adopt_lumina_cli_tasks(
+        self,
+        backend: LuminaCliBackend,
+        tasks: LuminaCliTaskManager,
+    ) -> None:
         client_id = backend.client.client_id
         for record in backend.tasks(limit=2_000):
             task_id = str(record.get("id") or "")
@@ -410,11 +416,7 @@ class BackgroundAgentCoordinator:
             acknowledged = record.get("acknowledgedBy")
             if isinstance(acknowledged, list) and client_id in acknowledged:
                 continue
-            metadata = (
-                spec.get("metadata")
-                if isinstance(spec.get("metadata"), dict)
-                else {}
-            )
+            metadata = _object_dict(spec.get("metadata"))
             task_brief = TaskBrief.from_dict(
                 task_brief_from_wire(spec.get("taskBrief"))
             )
@@ -437,13 +439,14 @@ class BackgroundAgentCoordinator:
             work = AgentTaskWork(
                 task_id=task_id,
                 goal=task_brief.goal,
-                runner=lambda request=request: self._execute_existing(
+                runner=partial(
+                    self._execute_existing,
                     request,
                     backend,
                 ),
-                on_finished=lambda result, request=request: self._finish(
+                on_finished=partial(
+                    self._finish,
                     request,
-                    result,
                 ),
                 retry_of=str(metadata.get("retryOf") or ""),
                 origin_turn_id=request.origin_turn_id,
@@ -452,7 +455,7 @@ class BackgroundAgentCoordinator:
                 cli_id=backend.engine,
                 permission_mode=backend.permission_mode,
             )
-            self._tasks.adopt(work)
+            tasks.adopt(work)
 
     def _publish_task_acknowledgement(
         self, acknowledgement: str, *, task_id: str = ""
@@ -708,3 +711,7 @@ class BackgroundAgentCoordinator:
         if motion:
             self._avatar.set_state(motion, loop=False)
         return message, envelope
+
+
+def _object_dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}

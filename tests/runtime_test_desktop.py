@@ -4389,6 +4389,178 @@ def test_edge_tts_voice_tuning_maps_companion_styles() -> None:
 
 
 # Qt Quick replacements for the retired Qt Widgets UI regression tests above.
+def test_real_runtime_turn_is_persisted_and_rendered_by_qml(
+    tmp_path: Path,
+) -> None:
+    script = r'''
+import json
+import os
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QThreadPool
+from PySide6.QtWidgets import QApplication
+
+from lumina_lite.avatar.avatar_director import AvatarDirector
+from lumina_lite.companion.events import EventBus
+from lumina_lite.companion.runtime import CompanionRuntime
+from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
+from lumina_lite.config.models import (
+    AgentSection,
+    AiSection,
+    AppConfig,
+    AppSection,
+    CompanionSection,
+    DesktopSection,
+    MemorySection,
+    ProvidersSection,
+)
+from lumina_lite.config.service import ConfigService
+from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
+from lumina_lite.desktop.qml_window import QmlControlWindow
+from lumina_lite.memory.markdown_store import MarkdownMemoryStore
+from lumina_lite.memory.memory_service import MemoryService
+from lumina_lite.providers.registry import ProviderRegistry
+from lumina_lite.shutdown import ShutdownDeadline
+
+
+def wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    app.processEvents()
+    return bool(predicate())
+
+
+def visual_descendants(item):
+    descendants = []
+    for child in item.childItems():
+        descendants.append(child)
+        descendants.extend(visual_descendants(child))
+    return descendants
+
+
+root = Path(os.environ["LUMINA_REAL_CHAT_CHAIN_ROOT"]).resolve()
+config = AppConfig(
+    app=AppSection(data_dir=root, setup_completed=True),
+    desktop=DesktopSection(
+        start_avatar_window=False,
+        start_control_window=True,
+    ),
+    companion=CompanionSection(user_name="Tester"),
+    memory=MemorySection(path=root / "memory"),
+    ai=AiSection(chat_profile_id="builtin:echo"),
+    providers=ProvidersSection(stt="none", tts="none"),
+    agent=AgentSection(mode="chat", workspace_root=root),
+)
+events = EventBus()
+memory = MemoryService(
+    store=MarkdownMemoryStore(config.memory.path),
+    event_bus=events,
+    recent_turn_limit=20,
+)
+runtime = CompanionRuntime(
+    config_service=ConfigService.in_memory(config),
+    event_bus=events,
+    service_graph=RuntimeServiceGraph.create(
+        config=config,
+        events=events,
+        memory=memory,
+        providers=ProviderRegistry(config),
+    ),
+    avatar_director=AvatarDirector(events),
+)
+app = QApplication.instance() or QApplication([])
+playback = AvatarPlaybackController(display_name="夜希")
+surface = QmlControlWindow(runtime=runtime, playback=playback)
+events.subscribe(surface.post_event)
+surface.show()
+
+try:
+    message = "请走完整的真实聊天链路"
+    expected_reply = f"Tester，我已经收到：{message}"
+    assert surface.bridge.conversation.sendMessage(message)
+    assert wait_until(
+        lambda: (
+            not surface.bridge.conversation.turnRunning
+            and len(surface.bridge.conversation.messages) == 2
+        )
+    ), surface.bridge.conversation.messages
+
+    bridge_messages = surface.bridge.conversation.messages
+    assert [item["role"] for item in bridge_messages] == ["user", "assistant"]
+    assert bridge_messages[0]["content"] == message
+    assert bridge_messages[1]["content"] == expected_reply
+
+    history_files = list((config.memory.path / "history").glob("*.jsonl"))
+    assert len(history_files) == 1
+    persisted_records = [
+        json.loads(line)
+        for line in history_files[0].read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(persisted_records) == 1
+    persisted_turn = persisted_records[0]
+    assert persisted_turn["status"] == "completed"
+    assert persisted_turn["user_message"] == message
+    assert persisted_turn["assistant_message"] == expected_reply
+    recent_turn = runtime.recent_history(1)[0]
+    assert recent_turn["status"] == "completed"
+    assert recent_turn["user_message"] == message
+    assert recent_turn["assistant_message"] == expected_reply
+
+    message_list = surface.engine.rootObjects()[0].findChild(
+        QObject,
+        "messageList",
+    )
+    assert message_list is not None
+    assert wait_until(lambda: message_list.property("count") == 2)
+
+    def rendered_bodies():
+        return [
+            str(item.property("text"))
+            for item in visual_descendants(message_list)
+            if item.objectName() == "chatMessageBody"
+        ]
+
+    assert wait_until(
+        lambda: any(expected_reply in body for body in rendered_bodies())
+    ), rendered_bodies()
+finally:
+    playback.stop()
+    surface.request_shutdown()
+    runtime.request_shutdown()
+    deadline = ShutdownDeadline.after_milliseconds(5_000)
+    assert surface.wait_for_shutdown(deadline).ok
+    assert runtime.wait_for_shutdown(deadline).ok
+    assert QThreadPool.globalInstance().waitForDone(3_000)
+
+print("real-runtime-qml-chat-chain-ok")
+'''
+    env = {
+        **os.environ,
+        "QT_QPA_PLATFORM": "offscreen",
+        "QML_DISABLE_DISK_CACHE": "1",
+        "LUMINA_REAL_CHAT_CHAIN_ROOT": str(tmp_path),
+    }
+    result = subprocess.run(
+        [sys.executable, "-"],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        input=script,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "real-runtime-qml-chat-chain-ok" in result.stdout
+
+
 def test_desktop_conversation_and_memory_layout_remain_usable_on_small_windows() -> None:
     script = r'''
 from dataclasses import replace

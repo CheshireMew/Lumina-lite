@@ -27,7 +27,7 @@ def test_all_locales_have_the_same_keys_and_format_placeholders() -> None:
             assert actual_fields == expected_fields, (language, key)
 
 
-def test_github_workflows_use_current_node_runtime_actions_with_read_only_contents() -> None:
+def test_github_workflows_use_current_actions_with_read_only_contents() -> None:
     workflows = tuple((ROOT / ".github" / "workflows").glob("*.yml"))
     assert workflows
     for path in workflows:
@@ -40,11 +40,9 @@ def test_github_workflows_use_current_node_runtime_actions_with_read_only_conten
         encoding="utf-8"
     )
     assert "actions/setup-python@v6" in ci_workflow
-    assert "actions/setup-node@v6" in ci_workflow
-    assert 'node-version: "24"' in ci_workflow
-    assert "npm ci --ignore-scripts" in ci_workflow
-    assert "oven-sh/setup-bun@v2" in ci_workflow
-    assert 'bun-version: "1.3.6"' in ci_workflow
+    assert "actions/setup-node" not in ci_workflow
+    assert "npm ci" not in ci_workflow
+    assert "setup-bun" not in ci_workflow
     assert "actions/upload-artifact@v7" in ci_workflow
 
 
@@ -83,6 +81,12 @@ def test_windows_package_keeps_gui_and_fixed_lumina_cli_boundaries() -> None:
     verifier = (ROOT / "scripts" / "verify_lumina_cli_runtime.ps1").read_text(
         encoding="utf-8-sig"
     )
+    acquisition = (
+        ROOT / "scripts" / "acquire_lumina_cli_bundle.ps1"
+    ).read_text(encoding="utf-8-sig")
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
     main_source = (ROOT / "lumina_lite" / "main.py").read_text(encoding="utf-8")
 
     assert "console=True" in spec
@@ -92,14 +96,23 @@ def test_windows_package_keeps_gui_and_fixed_lumina_cli_boundaries() -> None:
     assert "--agent-cli" not in agent_protocol
     assert "--agent-cli" not in main_source
     assert "LUMINA_CLI_BUNDLE_ROOT" in build
-    assert "_internal/lumina-cli/lumina.exe" in build
-    assert "_internal/lumina-cli/lumina-agent.exe" in build
-    assert "_internal/lumina-cli/lumina-sandbox.ps1" in build
-    assert "Lumina CLI bundle version mismatch" in build
-    assert "Packaged Lumina CLI version mismatch" in build
+    assert 'Join-Path $package "_internal/lumina-cli"' in build
+    assert "Lumina CLI bundle version mismatch" in verifier
     assert '$expectedVersion = "0.2.0"' in verifier
-    assert "LUMINA_CLI_DEV_ROOT" in verifier
+    assert "LUMINA_CLI_BUNDLE_ROOT" in verifier
+    assert "packages\\cli" not in verifier
+    assert "package.json" not in verifier
     assert "lumina-agent.exe" in verifier
+    assert "lumina-sandbox.ps1" in verifier
+    assert "& $luminaCliVerifier -BundleRoot $luminaCliBundleRoot" in build
+    assert "& $luminaCliVerifier -BundleRoot $packagedLuminaCliRoot" in build
+    assert "Invoke-WebRequest" in acquisition
+    assert "Get-FileHash -Algorithm SHA256" in acquisition
+    assert "verify_lumina_cli_runtime.ps1" in acquisition
+    assert "github.event_name == 'workflow_dispatch'" in workflow
+    assert "lumina_cli_bundle_url" in workflow
+    assert "lumina_cli_bundle_sha256" in workflow
+    assert "acquire_lumina_cli_bundle.ps1" in workflow
     assert 'Join-Path $package "LuminaLite.exe"' in build
     assert '$env:LUMINA_LITE_SMOKE_MS = "500"' in build
     assert "$env:LUMINA_LITE_CONFIG_PATH = $smokeConfig" in build
@@ -161,7 +174,7 @@ def test_local_commands_require_the_project_virtual_environment() -> None:
     assert "scripts/test_lite.ps1" in package
     assert "@earendil-works/pi-coding-agent" not in package
     assert "setup_pi_agent.ps1" not in setup
-    assert "LUMINA_CLI_DEV_ROOT" in cli_verify
+    assert "LUMINA_CLI_BUNDLE_ROOT" in cli_verify
     assert '$expectedVersion = "0.2.0"' in cli_verify
     for script in iteration_scripts:
         assert ".venv-lite" in script

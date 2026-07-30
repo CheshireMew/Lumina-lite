@@ -2515,12 +2515,37 @@ def test_default_lite_checks_include_desktop_smoke() -> None:
         "-m",
         "lumina_lite.smoke",
     ]
-    assert checks["compile"].action.arguments["command"][0] == sys.executable
+    assert checks["compile"].action.arguments["command"] == [
+        sys.executable,
+        "-m",
+        "compileall",
+        "-q",
+        "lumina_lite",
+        "scripts",
+        "tests",
+    ]
+    assert checks["ruff"].action.arguments["command"] == [
+        sys.executable,
+        "-m",
+        "ruff",
+        "check",
+        "lumina_lite",
+        "scripts",
+        "tests",
+    ]
+    assert checks["mypy"].action.arguments["command"] == [
+        sys.executable,
+        "-m",
+        "mypy",
+        "lumina_lite",
+    ]
     assert checks["runtime_tests"].action.arguments["command"][0] == sys.executable
     assert "env" not in desktop_smoke.action.arguments
     assert list(checks) == [
         "worktree_status",
         "compile",
+        "ruff",
+        "mypy",
         "runtime_tests",
         "desktop_smoke",
         "no_old_multimodal_runtime",

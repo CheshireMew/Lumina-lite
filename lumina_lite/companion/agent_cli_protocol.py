@@ -14,8 +14,8 @@ from lumina_lite.companion.failure_classification import (
     looks_like_configuration_failure,
     looks_like_dependency_failure,
 )
-from lumina_lite.config.models import CliProviderConfig
 from lumina_lite.config.lumina_cli_runtime import lumina_cli_command
+from lumina_lite.config.models import CliProviderConfig
 
 LUMINA_CLI_ENGINE = "lumina_cli"
 CLAUDE_CODE_ENGINE = "claude_code"

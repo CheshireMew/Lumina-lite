@@ -9,13 +9,13 @@ from lumina_lite.companion.action_executor import ActionResult
 from lumina_lite.companion.agent_backend_lumina import LuminaCliBackend
 from lumina_lite.companion.agent_results import AgentTaskResult
 from lumina_lite.companion.agent_task_manager import (
+    MAX_PENDING_AGENT_TASKS,
     AgentTaskQueueFullError,
     AgentTaskWork,
-    MAX_PENDING_AGENT_TASKS,
 )
-from lumina_lite.companion.lumina_cli_protocol import task_brief_from_wire
 from lumina_lite.companion.agent_task_store import same_workspace
 from lumina_lite.companion.events import EventBus, EventType
+from lumina_lite.companion.lumina_cli_protocol import task_brief_from_wire
 from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
 
 
@@ -119,11 +119,11 @@ class LuminaCliTaskManager:
 
     def is_cancel_requested(self, task_id: str) -> bool:
         record = self._backend.task(task_id)
+        result = _object_dict(record.get("result")) if record else {}
         return bool(
             record
             and str(record.get("status") or "") in {"canceling", "failed"}
-            and str((record.get("result") or {}).get("error") or "")
-            == "cancelled"
+            and str(result.get("error") or "") == "cancelled"
         )
 
     def permission_answered(
@@ -227,11 +227,15 @@ class LuminaCliTaskManager:
                     "  permission_question_id: "
                     f"{item['permission_question_id']}"
                 )
+                raw_options = item.get("permission_options")
+                permission_options = (
+                    raw_options if isinstance(raw_options, list) else []
+                )
                 lines.append(
                     "  permission_options: "
                     + ", ".join(
                         str(value)
-                        for value in item.get("permission_options", [])
+                        for value in permission_options
                     )
                 )
         return "\n".join(lines)
@@ -421,29 +425,15 @@ def _reserved_snapshot(work: AgentTaskWork) -> dict[str, object]:
 
 
 def _snapshot(record: dict[str, Any]) -> dict[str, object]:
-    spec = record.get("spec") if isinstance(record.get("spec"), dict) else {}
-    metadata = (
-        spec.get("metadata")
-        if isinstance(spec.get("metadata"), dict)
-        else {}
-    )
+    spec = _object_dict(record.get("spec"))
+    metadata = _object_dict(spec.get("metadata"))
     task_brief = task_brief_from_wire(spec.get("taskBrief"))
-    execution_policy = (
-        spec.get("executionPolicy")
-        if isinstance(spec.get("executionPolicy"), dict)
-        else {}
-    )
+    execution_policy = _object_dict(spec.get("executionPolicy"))
     status = str(record.get("status") or "")
-    result = (
-        record.get("result")
-        if isinstance(record.get("result"), dict)
-        else {}
-    )
-    permission = (
-        record.get("permissionRequest")
-        if isinstance(record.get("permissionRequest"), dict)
-        else {}
-    )
+    result = _object_dict(record.get("result"))
+    permission = _object_dict(record.get("permissionRequest"))
+    workspace_roots = _object_list(spec.get("workspaceRoots"))
+    artifacts = _object_list(result.get("artifacts"))
     created = str(record.get("createdAt") or "")
     started = str(record.get("startedAt") or "")
     updated = str(record.get("updatedAt") or "")
@@ -454,7 +444,7 @@ def _snapshot(record: dict[str, Any]) -> dict[str, object]:
         "origin_turn_id": str(metadata.get("originTurnId") or ""),
         "goal": str(task_brief.get("goal") or ""),
         "task_brief": task_brief,
-        "workspace_root": str((spec.get("workspaceRoots") or [""])[0]),
+        "workspace_root": str(workspace_roots[0]) if workspace_roots else "",
         "cli_id": "lumina_cli",
         "permission_mode": str(
             execution_policy.get("permissionMode") or "plan"
@@ -489,7 +479,7 @@ def _snapshot(record: dict[str, Any]) -> dict[str, object]:
             or record.get("blockedReason")
             or ""
         ),
-        "artifacts": list(result.get("artifacts") or []),
+        "artifacts": artifacts,
         "execution_ok": (
             bool(result.get("ok")) if result else None
         ),
@@ -502,10 +492,9 @@ def _record_is_owned_agent(
     record: dict[str, Any],
     client_id: str,
 ) -> bool:
-    spec = record.get("spec")
+    spec = _object_dict(record.get("spec"))
     return bool(
-        isinstance(spec, dict)
-        and spec.get("kind") == "agent"
+        spec.get("kind") == "agent"
         and spec.get("source") == "lite"
         and spec.get("clientId") == client_id
     )
@@ -555,10 +544,17 @@ def _record_workspace_matches(
     record: dict[str, Any],
     workspace_root: str,
 ) -> bool:
-    spec = record.get("spec")
-    roots = spec.get("workspaceRoots") if isinstance(spec, dict) else None
+    spec = _object_dict(record.get("spec"))
+    roots = _object_list(spec.get("workspaceRoots"))
     return bool(
-        isinstance(roots, list)
-        and roots
+        roots
         and same_workspace(str(roots[0]), workspace_root)
     )
+
+
+def _object_dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _object_list(value: object) -> list[object]:
+    return value if isinstance(value, list) else []

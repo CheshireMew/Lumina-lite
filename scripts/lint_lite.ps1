@@ -14,12 +14,10 @@ if (Test-Path -LiteralPath $windowsPython) {
 
 Push-Location $root
 try {
-    & $python -m compileall -q lumina_lite scripts tests
-    if ($LASTEXITCODE -ne 0) { throw "compileall failed" }
-    & $python -m ruff check lumina_lite scripts tests
-    if ($LASTEXITCODE -ne 0) { throw "Ruff failed" }
-    & $python -m mypy lumina_lite
-    if ($LASTEXITCODE -ne 0) { throw "mypy failed" }
+    & $python -m lumina_lite.tooling.quality_gate
+    if ($LASTEXITCODE -ne 0) {
+        throw "Lumina Lite quality gate failed with exit code $LASTEXITCODE"
+    }
 } finally {
     Pop-Location
 }

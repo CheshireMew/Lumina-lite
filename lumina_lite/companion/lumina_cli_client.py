@@ -11,16 +11,18 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from uuid import uuid4
 
-from lumina_lite.config.lumina_cli_runtime import lumina_cli_command
 from lumina_lite.companion.lumina_cli_protocol import (
     LUMINA_CLI_PROTOCOL_VERSION,
     LUMINA_CLI_RUNTIME_ID,
     LUMINA_CLI_RUNTIME_VERSION,
 )
+from lumina_lite.config.lumina_cli_runtime import lumina_cli_command
 from lumina_lite.subprocess_environment import (
     platform_process_command,
     start_external_process,
 )
+
+Transport = BinaryIO | socket.socket
 
 LUMINA_CLI_PIPE = (
     r"\\.\pipe\lumina-cli-v2"
@@ -57,7 +59,7 @@ class LuminaCliClient:
         self._connect_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
-        self._transport: BinaryIO | socket.Socket | None = None
+        self._transport: Transport | None = None
         self._reader_thread: threading.Thread | None = None
         self._pending: dict[int, _PendingRequest] = {}
         self._initialized: dict[str, Any] = {}
@@ -83,18 +85,19 @@ class LuminaCliClient:
                 self._transport = transport
                 self._start_reader_locked(transport)
             try:
-                initialized = self._request_connected(
-                    "initialize",
-                    {
-                        "protocolVersion": LUMINA_CLI_PROTOCOL_VERSION,
-                        "runtimeId": LUMINA_CLI_RUNTIME_ID,
-                        "runtimeVersion": LUMINA_CLI_RUNTIME_VERSION,
-                        "clientId": self.client_id,
-                        "clientName": "Lumina Lite",
-                        "clientKind": "lite",
-                    },
+                initialized = self._validate_runtime_identity(
+                    self._request_connected(
+                        "initialize",
+                        {
+                            "protocolVersion": LUMINA_CLI_PROTOCOL_VERSION,
+                            "runtimeId": LUMINA_CLI_RUNTIME_ID,
+                            "runtimeVersion": LUMINA_CLI_RUNTIME_VERSION,
+                            "clientId": self.client_id,
+                            "clientName": "Lumina Lite",
+                            "clientKind": "lite",
+                        },
+                    )
                 )
-                self._validate_runtime_identity(initialized)
                 self._request_connected("task.subscribe")
             except Exception:
                 self._connection_lost("initialization_failed")
@@ -167,9 +170,10 @@ class LuminaCliClient:
         ).encode("utf-8") + b"\n"
         try:
             with self._write_lock:
-                transport.sendall(payload) if isinstance(
-                    transport, socket.SocketType
-                ) else transport.write(payload)
+                if isinstance(transport, socket.socket):
+                    transport.sendall(payload)
+                else:
+                    transport.write(payload)
         except OSError as exc:
             with self._lock:
                 self._pending.pop(request_id, None)
@@ -189,7 +193,7 @@ class LuminaCliClient:
 
     def _start_reader_locked(
         self,
-        transport: BinaryIO | socket.Socket,
+        transport: Transport,
     ) -> None:
         reader = threading.Thread(
             target=self._reader_loop,
@@ -202,7 +206,7 @@ class LuminaCliClient:
 
     def _reader_loop(
         self,
-        transport: BinaryIO | socket.Socket,
+        transport: Transport,
     ) -> None:
         try:
             while True:
@@ -211,7 +215,7 @@ class LuminaCliClient:
                         return
                 if (
                     os.name == "nt"
-                    and not isinstance(transport, socket.SocketType)
+                    and not isinstance(transport, socket.socket)
                     and not _windows_pipe_has_data(transport)
                 ):
                     time.sleep(0.01)
@@ -220,9 +224,12 @@ class LuminaCliClient:
                 if isinstance(message.get("method"), str):
                     self._dispatch_notification(message)
                     continue
+                raw_request_id = message.get("id")
+                if not isinstance(raw_request_id, (int, str)):
+                    continue
                 try:
-                    request_id = int(message.get("id"))
-                except (TypeError, ValueError):
+                    request_id = int(raw_request_id)
+                except ValueError:
                     continue
                 with self._lock:
                     pending = self._pending.pop(request_id, None)
@@ -243,16 +250,19 @@ class LuminaCliClient:
             )
 
     @staticmethod
-    def _validate_runtime_identity(value: object) -> None:
-        result = value if isinstance(value, dict) else {}
+    def _validate_runtime_identity(value: object) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise LuminaCliRpcError("lumina_cli_protocol_identity_mismatch")
+        result = value
         if result.get("protocolVersion") != LUMINA_CLI_PROTOCOL_VERSION:
             raise LuminaCliRpcError("lumina_cli_protocol_identity_mismatch")
         if result.get("runtimeId") != LUMINA_CLI_RUNTIME_ID:
             raise LuminaCliRpcError("lumina_cli_runtime_identity_mismatch")
         if result.get("runtimeVersion") != LUMINA_CLI_RUNTIME_VERSION:
             raise LuminaCliRpcError("lumina_cli_runtime_version_mismatch")
+        return result
 
-    def _connect_or_start_daemon(self) -> BinaryIO | socket.Socket:
+    def _connect_or_start_daemon(self) -> Transport:
         try:
             return _open_pipe(self._pipe_path)
         except OSError:
@@ -295,11 +305,11 @@ class LuminaCliClient:
 
     def _read_message(
         self,
-        transport: BinaryIO | socket.Socket,
+        transport: Transport,
     ) -> dict[str, Any]:
         line = (
             _socket_readline(transport)
-            if isinstance(transport, socket.SocketType)
+            if isinstance(transport, socket.socket)
             else transport.readline()
         )
         if not line:
@@ -325,7 +335,7 @@ class LuminaCliClient:
         self,
         detail: str,
         *,
-        expected_transport: BinaryIO | socket.Socket | None = None,
+        expected_transport: Transport | None = None,
     ) -> None:
         with self._lock:
             transport = self._transport
@@ -351,10 +361,13 @@ class LuminaCliClient:
         del detail
 
 
-def _open_pipe(path: str) -> BinaryIO | socket.Socket:
+def _open_pipe(path: str) -> Transport:
     if os.name == "nt":
         return open(Path(path), "r+b", buffering=0)
-    transport = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    unix_family = getattr(socket, "AF_UNIX", None)
+    if unix_family is None:
+        raise OSError("lumina_cli_unix_socket_unavailable")
+    transport = socket.socket(unix_family, socket.SOCK_STREAM)
     try:
         transport.connect(path)
     except OSError:
@@ -363,9 +376,9 @@ def _open_pipe(path: str) -> BinaryIO | socket.Socket:
     return transport
 
 
-def _close_transport(transport: BinaryIO | socket.Socket) -> None:
+def _close_transport(transport: Transport) -> None:
     try:
-        if isinstance(transport, socket.SocketType):
+        if isinstance(transport, socket.socket):
             transport.shutdown(socket.SHUT_RDWR)
             transport.close()
         else:
@@ -389,8 +402,8 @@ def _windows_pipe_has_data(transport: BinaryIO) -> bool:
 
     try:
         handle = msvcrt.get_osfhandle(transport.fileno())
-    except (OSError, ValueError):
-        raise OSError("lumina_cli_connection_closed")
+    except (OSError, ValueError) as exc:
+        raise OSError("lumina_cli_connection_closed") from exc
     available = ctypes.c_ulong()
     ok = ctypes.windll.kernel32.PeekNamedPipe(
         ctypes.c_void_p(handle),
@@ -405,7 +418,7 @@ def _windows_pipe_has_data(transport: BinaryIO) -> bool:
     return bool(available.value)
 
 
-def _socket_readline(transport: socket.Socket) -> bytes:
+def _socket_readline(transport: socket.socket) -> bytes:
     line = bytearray()
     while True:
         chunk = transport.recv(1)

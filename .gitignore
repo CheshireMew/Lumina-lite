@@ -12,6 +12,7 @@ htmlcov/
 /.venv-lite/
 /.pip-cache/
 /.pyinstaller-cache/
+/.lumina-cli-runtime/
 
 # Lite build outputs
 /build_lite/
@@ -33,6 +34,7 @@ htmlcov/
 /data/
 /Data/
 /Lumina_Data/
+/memory/
 /work/
 /models/
 *.onnx

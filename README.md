@@ -303,9 +303,20 @@ powershell -ExecutionPolicy Bypass -File scripts\test_lite.ps1
 
 ## 打包
 
+打包只接受已经生成的 Lumina CLI `0.2.0` Windows 运行包。运行包目录必须直接包含
+`lumina.exe`、`lumina-agent.exe` 和 `lumina-sandbox.ps1`，不再从开发源码目录或
+系统 `PATH` 猜测运行时：
+
 ```powershell
+$env:LUMINA_CLI_BUNDLE_ROOT="D:\path\to\lumina-cli-bundle"
+powershell -ExecutionPolicy Bypass -File scripts\verify_lumina_cli_runtime.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build_lite.ps1
 ```
+
+CI 的打包任务仅通过手动运行工作流启动，并要求同时提供运行包的 HTTPS 下载地址
+和 SHA-256。下载、校验、解压和运行时验证统一由
+`scripts/acquire_lumina_cli_bundle.ps1` 完成；普通 push 和 pull request 只运行
+跨平台质量与产品测试。
 
 兼容构建入口也已切到 Lite：
 
