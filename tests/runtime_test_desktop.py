@@ -5368,10 +5368,15 @@ from pathlib import Path
 import time
 from PySide6.QtCore import QThreadPool
 from PySide6.QtWidgets import QApplication
+from lumina_lite.companion.agent_account import AgentAccountStatus
 from lumina_lite.config.models import AppConfig, AppSection, CompanionSection
+from lumina_lite.desktop import settings_controller
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.qml_bridge import QmlBridge
 from lumina_lite.shutdown import ShutdownDeadline
+
+settings_controller.list_input_devices=lambda: []
+settings_controller.tts_voice_catalog=lambda _provider_id: []
 
 class FakeRuntime:
     def __init__(self):
@@ -5390,6 +5395,8 @@ class FakeRuntime:
     def memory_snapshot(self): return {}
     def conversation_curation_recovery(self): return {"required":False,"count":0,"reason_codes":[]}
     def memory_items_page(self,**kwargs): return {"items":[],"page":kwargs.get("page",1),"page_size":kwargs.get("page_size",50),"total":0,"has_previous":False,"has_next":False}
+    def agent_task_history(self,*,page=1,page_size=50): return {"items":[],"page":page,"page_size":page_size,"total":0,"has_previous":False,"has_next":False}
+    def agent_account_status(self): return AgentAccountStatus(cli_id="lumina_cli",phase="not_required")
     def cancel_audio(self): pass
 
 app=QApplication.instance() or QApplication([])
