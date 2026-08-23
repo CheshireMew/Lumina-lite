@@ -1,6 +1,6 @@
 # Third-party notices
 
-Lumina Lite includes third-party software. Each component remains under its own license; nothing in the Lumina Lite GPL grant replaces those terms. The release build generates `THIRD_PARTY_INVENTORY.json` from the exact installed dependency graph and copies the corresponding license and notice files into `third-party-licenses/`. A release fails if that evidence cannot be produced.
+Lumina Lite includes third-party software. Each component remains under its own license; nothing in the Lumina Lite AGPL grant replaces those terms. The release build generates `THIRD_PARTY_INVENTORY.json` from the exact installed dependency graph and copies the corresponding license and notice files into `third-party-licenses/`. A release fails if that evidence cannot be produced.
 
 The direct runtime dependencies declared in `requirements-lite.txt` are:
 
@@ -16,3 +16,4 @@ The direct runtime dependencies declared in `requirements-lite.txt` are:
 | sherpa-onnx / sherpa-onnx-core | 1.13.3 | Apache-2.0 |
 
 The packaged CPython runtime is recorded separately with its Python license. The embedded Lumina CLI runtime must carry its own `LICENSE` and `THIRD_PARTY_NOTICES.md`; the Lite build verifies both files and records their hashes. Source and license links in generated metadata come from the installed distributions and are evidence about the built artifact, not a substitute for the copied license texts.
+
