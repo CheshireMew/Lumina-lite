@@ -609,7 +609,7 @@ def test_curator_rejects_non_finite_growth_without_advancing_cursor(
     config = _config(tmp_path)
     memory = _memory(config)
     context = CompanionContext("user", "小林", "yexi", "session")
-    turn_id = memory.record_turn(
+    turn_id = memory.turns.record_completed(
         context=context,
         user_message="以后请更直接一点。",
         assistant_message="明白。",
@@ -665,7 +665,7 @@ def test_twenty_completed_turns_flow_from_repository_into_single_curator_batch(
 ) -> None:
     config = _config(tmp_path)
     memory = _memory(config)
-    repository = TurnRepository(memory)
+    repository = TurnRepository(memory.turns)
     for index in range(20):
         context = CompanionContext(
             "user",
@@ -702,7 +702,7 @@ def test_curator_requires_three_implicit_user_turns_and_next_role_request_reads_
     config = _config(tmp_path)
     memory = _memory(config)
     context = CompanionContext("user", "小林", "yexi", "session")
-    explicit_turn = memory.record_turn(
+    explicit_turn = memory.turns.record_completed(
         context=context,
         user_message="你刚才说得太绕了，以后直接一点。",
         assistant_message="知道了。",
@@ -747,7 +747,7 @@ def test_curator_requires_three_implicit_user_turns_and_next_role_request_reads_
     ]
 
     implicit_turns = [
-        memory.record_turn(
+        memory.turns.record_completed(
             context=context,
             user_message=f"第 {index} 次：这种直接说结论的方式很好。",
             assistant_message="明白。",
@@ -774,7 +774,7 @@ def test_curator_requires_three_implicit_user_turns_and_next_role_request_reads_
 
     assert curator.process_available(context, force=True) == 0
     assert role_state.read().character_axes.warmth == 0.0
-    third_turn = memory.record_turn(
+    third_turn = memory.turns.record_completed(
         context=context,
         user_message="第 3 次：这种直接说结论的方式很好。",
         assistant_message="明白。",
@@ -835,7 +835,7 @@ def test_curator_batch_failure_rolls_back_disk_and_live_caches(
     events.subscribe(lambda event: published.append(event.type))
     memory = _memory(config, events)
     context = CompanionContext("user", "小林", "yexi", "session")
-    turn_id = memory.record_turn(
+    turn_id = memory.turns.record_completed(
         context=context,
         user_message="以后请先给结论。",
         assistant_message="明白。",
@@ -1192,7 +1192,7 @@ def test_memory_intent_and_history_terminal_failures_rollback_without_phantoms(
             ).throw(OSError("memory write unavailable")),
         )
     monkeypatch.setattr(
-        memory._history,
+        memory.turns._history,
         "complete_turn",
         lambda *_args, **_kwargs: (
             _ for _ in ()
@@ -1239,7 +1239,7 @@ def test_memory_audit_failure_never_changes_markdown_operation_result(
         for index in range(2)
     ]
     monkeypatch.setattr(
-        memory._audit,
+        memory.items._audit,
         "append",
         lambda _record: (_ for _ in ()).throw(OSError("audit unavailable")),
     )
@@ -1333,7 +1333,7 @@ def test_clear_history_rolls_back_every_day_when_one_write_fails(
 ) -> None:
     from datetime import datetime, timezone
 
-    import lumina_lite.memory.markdown_history_store as history_module
+    import lumina_lite.memory.conversation_history_store as history_module
 
     config = _config(tmp_path)
     memory = _memory(config, EventBus())
@@ -1344,7 +1344,7 @@ def test_clear_history_rolls_back_every_day_when_one_write_fails(
         ),
         start=1,
     ):
-        memory._history.append_turn(
+        memory.turns._history.append_turn(
             context=CompanionContext(
                 user_id="tester",
                 user_name="Tester",
@@ -1569,6 +1569,7 @@ def test_restart_marks_active_task_interrupted_and_retry_uses_new_id(
     created_at = datetime.now(timezone.utc) - timedelta(seconds=90)
     task_store.save(
         {
+            "schema_version": 2,
             "task_id": old_task_id,
             "origin_turn_id": "turn_origin",
             "goal": "恢复中断任务",
@@ -1584,7 +1585,7 @@ def test_restart_marks_active_task_interrupted_and_retry_uses_new_id(
             "cli_id": "codex_cli",
             "permission_mode": "accept_edits",
             "status": "waiting_permission",
-            "stage": "等待授权",
+            "phase_code": "waiting_permission",
             "permission_question_id": "stale-question",
             "permission_options": ["yes", "no"],
             "timestamps": {
@@ -1658,6 +1659,7 @@ def test_old_workspace_tasks_are_hidden_and_cannot_retry_in_new_workspace(
     old_task_id = "task_workspace_a_interrupted"
     AgentTaskStore(tmp_path / "tasks").save(
         {
+            "schema_version": 2,
             "task_id": old_task_id,
             "goal": "只属于工作区 A 的任务",
             "task_brief": {
@@ -1672,7 +1674,7 @@ def test_old_workspace_tasks_are_hidden_and_cannot_retry_in_new_workspace(
             "cli_id": "codex_cli",
             "permission_mode": "accept_edits",
             "status": "running",
-            "stage": "正在执行",
+            "phase_code": "running",
             "timestamps": {
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "started_at": datetime.now(timezone.utc).isoformat(),
@@ -1799,7 +1801,7 @@ def test_memory_storage_owns_history_audit_and_curator_transaction_files() -> No
     assert "def append_history_turn" not in markdown
     assert "def list_history_turns" not in markdown
     assert "def append_memory_audit" not in markdown
-    assert "MarkdownHistoryStore" in markdown
+    assert "ConversationHistoryStore" in markdown
     assert "MemoryAuditStore" in markdown
     assert "_CuratorFileTransaction" not in curator
     assert '"items/*/*.md"' not in curator

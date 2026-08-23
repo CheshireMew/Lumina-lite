@@ -14,8 +14,6 @@ from typing import Any
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextPack
 from lumina_lite.companion.role.context_builder import (
-    DEFAULT_CONTEXT_WINDOW_TOKENS,
-    DEFAULT_MAX_OUTPUT_TOKENS,
     estimate_context_pack_tokens,
     estimate_tokens,
     fit_text,
@@ -31,16 +29,17 @@ from lumina_lite.companion.role.state_store import (
     CuratorTendencyOperation,
     RoleStateStore,
 )
+from lumina_lite.config.value_boundaries import MIN_CONTEXT_WINDOW_TOKENS
 from lumina_lite.json_boundary import strict_json_loads
 from lumina_lite.memory.constants import EPISODE_TYPES, MEMORY_CATEGORIES
 from lumina_lite.memory.conversation_curation_state import (
     ConversationCurationStateStore,
     CorruptConversationCurationStateError,
 )
-from lumina_lite.memory.evidence import MemoryEvidence, normalize_memory_evidence
-from lumina_lite.memory.markdown_history_store import (
+from lumina_lite.memory.conversation_history_store import (
     HistoryCursorNotFoundError,
 )
+from lumina_lite.memory.evidence import MemoryEvidence, normalize_memory_evidence
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.memory.scope import workspace_scope_key
 from lumina_lite.observability import observability_scope
@@ -257,16 +256,8 @@ class ConversationCurator:
                 turns=turns,
                 memories=existing_items,
                 role_state=existing_role_state.to_dict(),
-                context_window_tokens=getattr(
-                    self._provider,
-                    "context_window_tokens",
-                    DEFAULT_CONTEXT_WINDOW_TOKENS,
-                ),
-                max_output_tokens=getattr(
-                    self._provider,
-                    "max_output_tokens",
-                    DEFAULT_MAX_OUTPUT_TOKENS,
-                ),
+                context_window_tokens=self._provider.context_window_tokens,
+                max_output_tokens=self._provider.max_output_tokens,
             )
             turn_ids = tuple(
                 str(turn.get("id") or "")
@@ -507,7 +498,7 @@ def _curator_input_budget(
     context_window_tokens: int,
     max_output_tokens: int,
 ) -> int:
-    window = max(2_048, int(context_window_tokens))
+    window = max(MIN_CONTEXT_WINDOW_TOKENS, int(context_window_tokens))
     output_reserve = max(256, min(int(max_output_tokens), window // 2))
     return max(1_024, window - output_reserve)
 

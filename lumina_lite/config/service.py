@@ -13,7 +13,11 @@ from lumina_lite.config.ai_connections import (
     provider_definitions,
     valid_http_url,
 )
-from lumina_lite.config.cli_catalog import get_cli_definition
+from lumina_lite.config.defaults import (
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MODEL_PROFILE,
+)
 from lumina_lite.config.loader import load_config
 from lumina_lite.config.models import (
     AgentSection,
@@ -29,6 +33,12 @@ from lumina_lite.config.models import (
     ProvidersSection,
 )
 from lumina_lite.config.paths import AppPaths, workspace_boundary_conflict
+from lumina_lite.config.schema import (
+    agent_relation_violations,
+    audio_relation_violations,
+    profile_token_budgets_valid,
+    validate_section_schema,
+)
 from lumina_lite.config.value_boundaries import (
     MAX_AI_PROFILE_FIELDS,
     MAX_AI_PROFILES,
@@ -36,15 +46,12 @@ from lumina_lite.config.value_boundaries import (
     ConfigValueBoundaryError,
     numeric_boundary_for,
     require_collection_within_boundary,
-    validate_section_value_boundaries,
 )
-from lumina_lite.config.voice_settings import valid_tts_pitch, valid_tts_rate
 from lumina_lite.config.writer import (
     archive_config,
     restore_archived_config,
     save_config,
 )
-from lumina_lite.providers.stt.limits import SUPPORTED_VAD_FRAME_DURATIONS_MS
 
 
 class ConfigService:
@@ -278,30 +285,14 @@ def _replace_known(section: Any, raw_patch: object) -> Any:
 
 
 def _validate_section(section: Any) -> None:
-    validate_section_value_boundaries(section)
+    validate_section_schema(section)
     if isinstance(section, AppSection):
-        _require_text(section.name, "app name")
         if not section.name.strip():
             raise ValueError("app name must not be empty")
-        _require_text(section.language, "app language")
-        if section.language not in {"zh-CN", "en-US"}:
-            raise ValueError("unsupported app language")
         _require_path(section.data_dir, "app data_dir")
-        _require_bool(section.setup_completed, "app setup_completed")
     elif isinstance(section, DesktopSection):
-        _require_bool(section.start_avatar_window, "desktop start_avatar_window")
-        _require_bool(section.start_control_window, "desktop start_control_window")
-        _require_bool(section.avatar_always_on_top, "desktop avatar_always_on_top")
-        _require_text(section.background_image, "desktop background_image")
+        pass
     elif isinstance(section, CompanionSection):
-        for field_name in (
-            "avatar_id",
-            "display_name",
-            "user_id",
-            "user_name",
-            "system_prompt",
-        ):
-            _require_text(getattr(section, field_name), f"companion {field_name}")
         if not section.avatar_id.strip():
             raise ValueError("avatar_id must not be empty")
         if not section.user_id.strip():
@@ -310,74 +301,29 @@ def _validate_section(section: Any) -> None:
             raise ValueError("user_name must not be empty")
     elif isinstance(section, MemorySection):
         _require_path(section.path, "memory path")
-        if not _integer(section.recent_turn_limit) or section.recent_turn_limit < 1:
-            raise ValueError("recent_turn_limit must be positive")
     elif isinstance(section, AudioSection):
-        _require_text(section.input_device_id, "audio input_device_id")
-        if not all(
-            _integer(value)
-            for value in (
-                section.frame_duration_ms,
-                section.vad_aggressiveness,
-                section.min_speech_frames,
-            )
-        ):
-            raise ValueError("audio frame settings must be integers")
-        if not all(
-            _finite_number(value)
-            for value in (
-                section.speech_start_threshold,
-                section.speech_end_threshold,
-            )
-        ):
-            raise ValueError("speech thresholds must be finite numbers")
-        if section.frame_duration_ms not in SUPPORTED_VAD_FRAME_DURATIONS_MS:
-            raise ValueError("frame_duration_ms must be 10, 20, or 30")
-        if section.min_speech_frames < 5:
-            raise ValueError("min_speech_frames must be at least 5")
-        if not 0 <= section.vad_aggressiveness <= 3:
-            raise ValueError("vad_aggressiveness must be between 0 and 3")
-        minimum_end_threshold = (1 / 15) + 0.001
-        if not minimum_end_threshold <= section.speech_end_threshold <= section.speech_start_threshold <= 1:
+        violations = audio_relation_violations(
+            frame_duration_ms=section.frame_duration_ms,
+            min_speech_frames=section.min_speech_frames,
+            speech_start_threshold=section.speech_start_threshold,
+            speech_end_threshold=section.speech_end_threshold,
+        )
+        if "audio.speech_end_threshold" in violations:
             raise ValueError(
                 "speech thresholds must satisfy 0.068 <= end <= start <= 1"
             )
-        if section.speech_start_threshold < 0.1:
-            raise ValueError("speech_start_threshold must be at least 0.1")
     elif isinstance(section, AgentSection):
-        for field_name in ("mode", "cli_id", "auth_mode", "permission_mode"):
-            _require_text(getattr(section, field_name), f"agent {field_name}")
         _require_path(section.workspace_root, "agent workspace_root")
-        if (
-            not _finite_number(section.command_timeout_seconds)
-            or section.command_timeout_seconds <= 0
-        ):
-            raise ValueError("command_timeout_seconds must be positive")
-        if section.mode not in {"chat", "agent"}:
-            raise ValueError("agent mode must be chat or agent")
-        if section.cli_id not in {"lumina_cli", "claude_code", "codex_cli", "grok_build"}:
-            raise ValueError("unsupported agent cli")
-        if section.auth_mode not in {"account", "api"}:
-            raise ValueError("unsupported agent auth mode")
-        definition = get_cli_definition(section.cli_id)
-        if definition is None or section.auth_mode not in definition.auth_modes:
+        violations = agent_relation_violations(
+            cli_id=section.cli_id,
+            auth_mode=section.auth_mode,
+            permission_mode=section.permission_mode,
+        )
+        if "agent.auth_mode" in violations:
             raise ValueError("selected CLI does not support this model source")
-        supported_permission_modes = {item.mode for item in definition.permission_modes}
-        if section.permission_mode not in supported_permission_modes:
+        if "agent.permission_mode" in violations:
             raise ValueError("unsupported agent permission mode")
     elif isinstance(section, AiSection):
-        _require_text(section.chat_profile_id, "ai chat_profile_id")
-        _require_text(section.execution_profile_id, "ai execution_profile_id")
-        _require_text(
-            section.chat_verified_fingerprint,
-            "ai chat_verified_fingerprint",
-        )
-        if (
-            not isinstance(section.chat_verification_revision, int)
-            or isinstance(section.chat_verification_revision, bool)
-            or section.chat_verification_revision < 0
-        ):
-            raise ValueError("ai chat_verification_revision must be a non-negative integer")
         fingerprint = section.chat_verified_fingerprint
         if fingerprint and (
             not fingerprint.startswith("sha256:")
@@ -427,10 +373,10 @@ def _validate_section(section: Any) -> None:
         ):
             raise ValueError("ai connection endpoints must be complete HTTP or HTTPS URLs")
         if any(
-            not _integer(profile.context_window_tokens)
-            or not _integer(profile.max_output_tokens)
-            or profile.context_window_tokens < 2_048
-            or not 256 <= profile.max_output_tokens <= profile.context_window_tokens // 2
+            not profile_token_budgets_valid(
+                profile.context_window_tokens,
+                profile.max_output_tokens,
+            )
             for profile in section.profiles
         ):
             raise ValueError("ai connection token budgets are invalid")
@@ -440,33 +386,13 @@ def _validate_section(section: Any) -> None:
             if definition.provider_id != "custom"
         }
         valid_ids = set(profile_ids) | builtin_ids
-        if section.chat_profile_id not in valid_ids:
+        if section.chat_profile_id and section.chat_profile_id not in valid_ids:
             raise ValueError("chat provider profile does not exist")
         if section.execution_profile_id and section.execution_profile_id not in valid_ids:
             raise ValueError("execution provider profile does not exist")
     elif isinstance(section, ProvidersSection):
-        for field_name in (
-            "tts",
-            "tts_voice",
-            "tts_rate",
-            "tts_pitch",
-            "stt",
-            "stt_device",
-            "stt_model_dir",
-        ):
-            _require_text(getattr(section, field_name), f"providers {field_name}")
         if not section.stt_model_dir.strip():
             raise ValueError("stt_model_dir must not be empty")
-        if section.stt not in {"none", "sensevoice"}:
-            raise ValueError("unsupported STT provider")
-        if section.tts not in {"none", "edge", "sapi"}:
-            raise ValueError("unsupported TTS provider")
-        if section.stt_device not in {"auto", "cpu", "cuda"}:
-            raise ValueError("stt_device must be auto, cpu, or cuda")
-        if not valid_tts_rate(section.tts_rate):
-            raise ValueError("tts_rate must be a signed percentage between -100% and +100%")
-        if not valid_tts_pitch(section.tts_pitch):
-            raise ValueError("tts_pitch must be signed Hz between -100Hz and +100Hz")
     elif isinstance(section, ConfigRecoveryStatus):
         _require_bool(section.recovered, "config recovery recovered")
         for field_name in ("reason", "source_path", "archive_path"):
@@ -495,16 +421,20 @@ def _profile_from_mapping(
     return ModelProviderProfile(
         profile_id=_profile_text(values, "profile_id"),
         name=_profile_text(values, "name"),
-        provider_id=_profile_text(values, "provider_id", default="custom"),
+        provider_id=_profile_text(
+            values,
+            "provider_id",
+            default=str(DEFAULT_MODEL_PROFILE["provider_id"]),
+        ),
         api_key=_profile_text(values, "api_key"),
         chat_endpoint=_profile_text(values, "chat_endpoint"),
         chat_model=_profile_text(values, "chat_model"),
         context_window_tokens=_coerce_integer(
-            values.get("context_window_tokens", 16_384),
+            values.get("context_window_tokens", DEFAULT_CONTEXT_WINDOW_TOKENS),
             field=f"{field}.context_window_tokens",
         ),
         max_output_tokens=_coerce_integer(
-            values.get("max_output_tokens", 2_048),
+            values.get("max_output_tokens", DEFAULT_MAX_OUTPUT_TOKENS),
             field=f"{field}.max_output_tokens",
         ),
         openai_base_url=_profile_text(values, "openai_base_url"),
@@ -512,7 +442,7 @@ def _profile_from_mapping(
         execution_api=_profile_text(
             values,
             "execution_api",
-            default="openai-completions",
+            default=str(DEFAULT_MODEL_PROFILE["execution_api"]),
         ),
         execution_model=_profile_text(values, "execution_model"),
         heavy_model=_profile_text(values, "heavy_model"),
@@ -647,16 +577,3 @@ def _require_text(value: object, field_name: str) -> None:
 def _require_bool(value: object, field_name: str) -> None:
     if not isinstance(value, bool):
         raise ValueError(f"{field_name} must be boolean")
-
-
-def _finite_number(value: object) -> bool:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except (OverflowError, TypeError, ValueError):
-        return False
-
-
-def _integer(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)

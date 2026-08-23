@@ -5,7 +5,6 @@ import logging
 import os
 from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
 from uuid import uuid4
 
 from PySide6.QtCore import QUrl
@@ -18,7 +17,7 @@ from lumina_lite.avatar.registry import (
     resolve_startup_avatar,
 )
 from lumina_lite.avatar.sprite_player import SpritePlayer, motion_frame_paths
-from lumina_lite.config.models import AppConfig
+from lumina_lite.companion.runtime_contracts import AvatarRuntimePort
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
 
@@ -40,30 +39,13 @@ class AvatarViewStateTooLargeError(ValueError):
     pass
 
 
-class AvatarRuntime(Protocol):
-    @property
-    def config(self) -> AppConfig:
-        ...
-
-    def play_avatar_motion(
-        self,
-        motion: str,
-        *,
-        loop: bool | None = None,
-    ) -> int:
-        ...
-
-    def return_avatar_idle(self) -> None:
-        ...
-
-
 class AvatarPresentationController:
     """Owns QML-facing avatar metadata, preview motions, and view persistence."""
 
     def __init__(
         self,
         *,
-        runtime: AvatarRuntime,
+        runtime: AvatarRuntimePort,
         playback: AvatarPlaybackController,
         emit_frame_changed: Callable[[], None],
         emit_metadata_changed: Callable[[], None],

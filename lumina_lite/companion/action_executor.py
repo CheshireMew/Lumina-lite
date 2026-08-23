@@ -928,29 +928,39 @@ def _bounded_directory_listing(
 class _BoundedOutput:
     def __init__(self, limit: int) -> None:
         self._limit = limit
-        self._chunks: list[str] = []
-        self._kept = 0
-        self._omitted = 0
+        self._head_limit = max(1, limit // 2)
+        self._tail_limit = limit - self._head_limit
+        self._head = ""
+        self._tail = ""
+        self._total = 0
         self._lock = threading.Lock()
 
     def append(self, value: str) -> None:
         if not value:
             return
         with self._lock:
-            remaining = max(0, self._limit - self._kept)
-            kept = value[:remaining]
-            if kept:
-                self._chunks.append(kept)
-                self._kept += len(kept)
-            self._omitted += len(value) - len(kept)
+            self._total += len(value)
+            remaining_head = max(0, self._head_limit - len(self._head))
+            if remaining_head:
+                self._head += value[:remaining_head]
+                value = value[remaining_head:]
+            if value and self._tail_limit:
+                self._tail = (self._tail + value)[-self._tail_limit :]
 
     def text(self) -> str:
         with self._lock:
-            text = "".join(self._chunks).strip()
-            omitted = self._omitted
-        if omitted:
-            return text + f"\n...[truncated {omitted} chars]"
-        return text
+            head = self._head
+            tail = self._tail
+            total = self._total
+        kept = len(head) + len(tail)
+        if total > kept:
+            omitted = total - kept
+            return (
+                head.rstrip()
+                + f"\n...[truncated {omitted} chars; final output follows]\n"
+                + tail.lstrip()
+            )
+        return (head + tail).strip()
 
 
 def _read_process_output(process: subprocess.Popen[str], buffer: _BoundedOutput) -> None:

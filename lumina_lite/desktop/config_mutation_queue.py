@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import uuid4
+
+logger = logging.getLogger("lumina_lite.desktop.config_mutation_queue")
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,7 +25,7 @@ class ConfigMutationOutcome:
 class _ConfigMutation:
     key: str
     work: Callable[[], object]
-    complete: Callable[[ConfigMutationOutcome], None]
+    completions: list[Callable[[ConfigMutationOutcome], None]]
     waiting_for_idle: bool = False
 
 
@@ -71,17 +74,35 @@ class ConfigMutationQueue:
         complete: Callable[[ConfigMutationOutcome], None],
         *,
         replace_pending: bool = False,
-    ) -> None:
+    ) -> bool:
         if self._shutdown_requested:
-            return
-        mutation = _ConfigMutation(key=key, work=work, complete=complete)
+            complete(
+                ConfigMutationOutcome(
+                    error="Configuration is shutting down and cannot accept new changes.",
+                    exception_type="ConfigMutationQueueShuttingDown",
+                    reason_code="configuration_shutting_down",
+                )
+            )
+            return False
+        mutation = _ConfigMutation(
+            key=key,
+            work=work,
+            completions=[complete],
+        )
         was_busy = self.busy
         if replace_pending:
-            self._pending = [item for item in self._pending if item.key != key]
+            retained: list[_ConfigMutation] = []
+            for item in self._pending:
+                if item.key == key:
+                    mutation.completions[:0] = item.completions
+                else:
+                    retained.append(item)
+            self._pending = retained
         self._pending.append(mutation)
         if not was_busy:
             self._set_busy(True)
         self._start_next()
+        return True
 
     def resume(self) -> None:
         self._start_next()
@@ -90,18 +111,13 @@ class ConfigMutationQueue:
         if self._shutdown_requested:
             return
         self._shutdown_requested = True
-        self._pending.clear()
-        self._set_deferred(False)
-        if self._active is None:
+        self._start_next()
+        if not self.busy:
+            self._set_deferred(False)
             self._set_busy(False)
 
     def _start_next(self) -> None:
         if self._active is not None:
-            return
-        if self._shutdown_requested:
-            self._pending.clear()
-            self._set_deferred(False)
-            self._set_busy(False)
             return
         if not self._pending:
             self._set_deferred(False)
@@ -150,8 +166,19 @@ class ConfigMutationQueue:
             self._start_next()
             return
         try:
+            callback_error: Exception | None = None
             if mutation is not None:
-                mutation.complete(outcome)
+                for complete in tuple(mutation.completions):
+                    try:
+                        complete(outcome)
+                    except Exception as exc:
+                        logger.exception(
+                            "CONFIGURATION MUTATION COMPLETION CALLBACK FAILED | key=%s",
+                            mutation.key,
+                        )
+                        callback_error = callback_error or exc
+            if callback_error is not None:
+                raise callback_error
         finally:
             try:
                 self._start_next()

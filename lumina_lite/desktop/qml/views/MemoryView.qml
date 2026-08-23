@@ -99,6 +99,10 @@ OverlayShell {
                         Button {
                             id: memoryTabButton
                             width: parent.width; height: 46; hoverEnabled: true
+                            text: modelData.label
+                            Accessible.name: text
+                            Accessible.role: Accessible.PageTab
+                            Accessible.selected: index === root.tab
                             contentItem: Row {
                                 leftPadding: 10; spacing: 10
                                 Text { text:modelData.glyph; color:index===root.tab?Theme.accent:Theme.textMuted; font.family:Theme.iconFont; font.pixelSize:15; anchors.verticalCenter:parent.verticalCenter }
@@ -258,6 +262,10 @@ OverlayShell {
                                         height: 72
                                         clip: true
                                         hoverEnabled: true
+                                        text: modelData.preview || bridge.system.tr("memory.empty")
+                                        Accessible.name: text
+                                        Accessible.description: [modelData.category_label, modelData.status_label, modelData.scope_kind || "global"].join(", ")
+                                        Accessible.selected: root.selectedItem.id === modelData.id
                                         contentItem: Column {
                                             leftPadding: 12; rightPadding: 8; spacing:4; anchors.verticalCenter:parent.verticalCenter
                                             Row {

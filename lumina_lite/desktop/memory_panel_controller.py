@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import Any
 from uuid import uuid4
 
+from lumina_lite.companion.runtime_contracts import MemoryRuntimePort
 from lumina_lite.desktop.i18n import Translator
 from lumina_lite.desktop.memory_presentation import (
     format_memory_item_detail,
@@ -14,67 +15,13 @@ from lumina_lite.desktop.memory_presentation import (
 MEMORY_PAGE_SIZE = 50
 
 
-class MemoryPanelRuntime(Protocol):
-    def memory_snapshot(self) -> dict[str, str]:
-        ...
-
-    def conversation_curation_recovery(self) -> dict[str, object]:
-        ...
-
-    def reset_conversation_curation_state(self) -> str:
-        ...
-
-    def memory_items_page(
-        self,
-        *,
-        status: str = "",
-        category: str = "",
-        page: int = 1,
-        page_size: int = MEMORY_PAGE_SIZE,
-    ) -> dict[str, object]:
-        ...
-
-    def create_memory_item(
-        self,
-        *,
-        category: str,
-        content: str,
-        scope_kind: str = "global",
-    ) -> str:
-        ...
-
-    def confirm_memory_item(self, memory_id: str) -> bool:
-        ...
-
-    def archive_memory_item(self, memory_id: str) -> bool:
-        ...
-
-    def update_memory_item_content(
-        self,
-        memory_id: str,
-        content: str,
-        *,
-        scope_kind: str | None = None,
-    ) -> bool:
-        ...
-
-    def confirm_pending_memory_items(self) -> list[dict[str, object]]:
-        ...
-
-    def archive_pending_memory_items(self) -> list[dict[str, object]]:
-        ...
-
-    def rebuild_memory_index(self) -> int:
-        ...
-
-
 class MemoryPanelController:
     """Owns the asynchronous memory-panel state and actions."""
 
     def __init__(
         self,
         *,
-        runtime: MemoryPanelRuntime,
+        runtime: MemoryRuntimePort,
         translator: Callable[[], Translator],
         start_task: Callable[[str, Any, Any], None],
         show_toast: Callable[[str, str, str], None],

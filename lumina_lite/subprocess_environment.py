@@ -452,10 +452,14 @@ def _is_bundle_path(value: str, bundle_root: Path) -> bool:
 def _set_windows_dll_directory(value: str | None) -> None:
     import ctypes
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if not callable(win_dll):
+        raise OSError("windows_dll_api_unavailable")
+    kernel32 = win_dll("kernel32", use_last_error=True)
     set_directory = kernel32.SetDllDirectoryW
     set_directory.argtypes = [ctypes.c_wchar_p]
     set_directory.restype = ctypes.c_int
     if not set_directory(value):
-        error = ctypes.get_last_error()
+        get_last_error = getattr(ctypes, "get_last_error", None)
+        error = get_last_error() if callable(get_last_error) else 0
         raise OSError(error, "SetDllDirectoryW failed")

@@ -12,6 +12,8 @@ from zipfile import ZipFile
 
 import pytest
 
+import lumina_lite.config_audit as config_audit
+import lumina_lite.diagnostic_bundle as diagnostic_bundle
 import lumina_lite.diagnostics as diagnostics
 from lumina_lite.companion.events import EventBus, EventType, RuntimeEvent
 from lumina_lite.diagnostics import (
@@ -35,6 +37,7 @@ EXPECTED_EVENT_TYPES = {
     "agent_task_plan_created",
     "agent_task_started",
     "agent_task_status_changed",
+    "agent_task_projection_ready",
     "assistant_message_delta",
     "assistant_message_finished",
     "assistant_message_interrupted",
@@ -145,7 +148,7 @@ def test_developer_json_redacts_credentials_embedded_in_free_text() -> None:
 def test_git_revision_reads_worktree_and_packed_refs_with_bounded_files(
     tmp_path: Path,
 ) -> None:
-    from lumina_lite.diagnostics import _git_revision
+    from lumina_lite.runtime_diagnostics import _git_revision
 
     repository = tmp_path / "repository"
     repository.mkdir()
@@ -329,11 +332,11 @@ def test_config_audit_bounds_large_values_and_reports_the_durable_path(
     assert prompt_change["before"]["truncated"] is True
     assert prompt_change["before"]["characters"] == 20_000
     assert len(prompt_change["before"]["preview"]) <= (
-        diagnostics.CONFIG_AUDIT_VALUE_MAX_CHARACTERS
+        config_audit.CONFIG_AUDIT_VALUE_MAX_CHARACTERS
     )
     assert b"old-secret" not in encoded
     assert b"new-secret" not in encoded
-    assert len(encoded) <= diagnostics.CONFIG_AUDIT_RECORD_MAX_BYTES
+    assert len(encoded) <= config_audit.CONFIG_AUDIT_RECORD_MAX_BYTES
     assert result["audit_written"] is True
     assert result["audit_path"] == str(audit_path)
 
@@ -343,7 +346,7 @@ def test_config_audit_rotates_without_deleting_the_previous_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        diagnostics,
+        config_audit,
         "CONFIG_AUDIT_FILE_MAX_BYTES",
         2_048,
     )
@@ -367,7 +370,7 @@ def test_config_audit_rotates_without_deleting_the_previous_file(
     assert len(active_lines) == 1
     assert json.loads(active_lines[0])["changes"][0]["field"] == "app.language"
     assert audit_path.stat().st_size <= (
-        diagnostics.CONFIG_AUDIT_FILE_MAX_BYTES
+        config_audit.CONFIG_AUDIT_FILE_MAX_BYTES
     )
 
 
@@ -377,10 +380,10 @@ def test_config_audit_explicitly_marks_omitted_change_details() -> None:
 
     changes = config_change_audit(before, after)
 
-    assert len(changes) == diagnostics.CONFIG_AUDIT_MAX_CHANGES + 1
+    assert len(changes) == config_audit.CONFIG_AUDIT_MAX_CHANGES + 1
     assert changes[-1] == {
         "field": "<omitted>",
-        "omitted_change_count": 300 - diagnostics.CONFIG_AUDIT_MAX_CHANGES,
+        "omitted_change_count": 300 - config_audit.CONFIG_AUDIT_MAX_CHANGES,
     }
 
 
@@ -442,10 +445,14 @@ def test_diagnostic_bundle_bounds_files_and_reports_every_truncation(
 ) -> None:
     from lumina_lite.config.models import AppConfig, AppSection, MemorySection
 
-    monkeypatch.setattr(diagnostics, "DIAGNOSTIC_FILE_MAX_BYTES", 128)
-    monkeypatch.setattr(diagnostics, "DIAGNOSTIC_FILE_MAX_COUNT", 2)
-    monkeypatch.setattr(diagnostics, "DIAGNOSTIC_TOTAL_MAX_BYTES", 16_384)
-    monkeypatch.setattr(diagnostics, "DIAGNOSTIC_OMISSIONS_RESERVE_BYTES", 8_192)
+    monkeypatch.setattr(diagnostic_bundle, "DIAGNOSTIC_FILE_MAX_BYTES", 128)
+    monkeypatch.setattr(diagnostic_bundle, "DIAGNOSTIC_FILE_MAX_COUNT", 2)
+    monkeypatch.setattr(diagnostic_bundle, "DIAGNOSTIC_TOTAL_MAX_BYTES", 16_384)
+    monkeypatch.setattr(
+        diagnostic_bundle,
+        "DIAGNOSTIC_OMISSIONS_RESERVE_BYTES",
+        8_192,
+    )
     data_dir = tmp_path / "data"
     memory_root = data_dir / "memory"
     logs = data_dir / "logs"

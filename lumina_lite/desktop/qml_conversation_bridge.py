@@ -8,9 +8,9 @@ from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from PySide6.QtWidgets import QFileDialog
 
 from lumina_lite.companion.events import EventType, RuntimeEvent
-from lumina_lite.companion.runtime import (
+from lumina_lite.companion.runtime_contracts import ConversationUiRuntimePort
+from lumina_lite.companion.user_message import (
     USER_MESSAGE_CHARACTER_LIMIT,
-    CompanionRuntime,
     bound_user_message_for_composer,
     normalize_user_message,
     user_message_character_count,
@@ -36,7 +36,7 @@ class QmlConversationBridge(QObject):
     def __init__(
         self,
         *,
-        runtime: CompanionRuntime,
+        runtime: ConversationUiRuntimePort,
         system: QmlSystemBridge,
         task_runner: DesktopTaskRunner,
         character_name: Callable[[], str],
@@ -98,6 +98,23 @@ class QmlConversationBridge(QObject):
     @Property(bool, notify=uiChanged)
     def turnRunning(self) -> bool:
         return self._turn_running
+
+    @Property(bool, notify=uiChanged)
+    def chatAvailable(self) -> bool:
+        return bool(self._chat_availability().get("available"))
+
+    @Property(str, notify=uiChanged)
+    def chatUnavailableText(self) -> str:
+        return self._chat_unavailable_text()
+
+    def _chat_unavailable_text(self) -> str:
+        status = self._chat_availability()
+        reason_code = str(status.get("reason_code") or "")
+        if reason_code == "connection_not_verified":
+            return self._system.i18n.t("main.chat_unavailable.not_verified")
+        if reason_code == "test_provider_disabled":
+            return self._system.i18n.t("main.chat_unavailable.test_provider")
+        return self._system.i18n.t("main.chat_unavailable.not_configured")
 
     @Property(int, constant=True)
     def messageCharacterLimit(self) -> int:
@@ -444,6 +461,15 @@ class QmlConversationBridge(QObject):
         message = normalize_user_message(message)
         if self._shutdown_requested or not message or self._turn_running:
             return False
+        if not self.chatAvailable:
+            unavailable = self._chat_unavailable_text()
+            self._system.show_toast(
+                "info",
+                self._system.i18n.t("main.ai_connections"),
+                unavailable,
+            )
+            self._set_status(unavailable, "error")
+            return False
         if user_message_character_count(message) > USER_MESSAGE_CHARACTER_LIMIT:
             limit_message = self._system.i18n.t(
                 "main.message_too_long",
@@ -488,6 +514,9 @@ class QmlConversationBridge(QObject):
         thread.completed.connect(thread.deleteLater)
         thread.start()
         return True
+
+    def _chat_availability(self) -> dict[str, object]:
+        return dict(self._runtime.chat_availability_snapshot())
 
     def _handle_assistant_started(self, payload: dict[str, object]) -> None:
         if (

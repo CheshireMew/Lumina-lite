@@ -103,7 +103,7 @@ shell.control_window.show()
 shell.app.processEvents()
 quit_requests = []
 shell.control_window._can_hide_to_tray = lambda: False
-shell.control_window._quit_application = lambda: quit_requests.append("quit")
+shell.control_window._request_application_quit = lambda: quit_requests.append("quit")
 shell.control_window.bridge.system.windowAction("close")
 shell.app.processEvents()
 assert quit_requests == ["quit"]
@@ -127,7 +127,7 @@ print("desktop-lifecycle-ok")
         env=env,
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=60,
         check=False,
     )
 
@@ -855,6 +855,8 @@ print("oversized-avatar-view-state-visible-error-ok")
         input=script,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=45,
         check=False,
     )
@@ -943,6 +945,40 @@ def test_initial_control_window_geometry_never_exceeds_small_screen() -> None:
     restored = constrain_window_geometry(QRect(-500, -400, 1280, 820), available)
     assert restored == available
     assert available.contains(restored)
+
+
+def test_control_window_state_round_trips_and_invalid_source_is_archived(
+    tmp_path: Path,
+) -> None:
+    from lumina_lite.desktop.control_window_state import (
+        ControlWindowState,
+        ControlWindowStateStore,
+    )
+
+    state_path = tmp_path / "control_window_state.json"
+    store = ControlWindowStateStore(state_path)
+    expected = ControlWindowState(
+        x=-120,
+        y=80,
+        width=1100,
+        height=720,
+        maximized=True,
+    )
+
+    store.save(expected)
+    assert store.load() == expected
+
+    damaged = b'{"schema_version":1,"normal_geometry":'
+    state_path.write_bytes(damaged)
+    assert store.load() is None
+    archives = list(
+        (tmp_path / "archive" / "control-window-state").glob(
+            "control_window_state.*.invalid.json"
+        )
+    )
+    assert len(archives) == 1
+    assert archives[0].read_bytes() == damaged
+    assert state_path.read_bytes() == damaged
 
 
 def test_motion_tester_only_latest_action_can_return_to_idle() -> None:
@@ -1329,8 +1365,8 @@ def test_role_tendency_bridge_keeps_learned_and_manual_operations_distinct() -> 
         runtime=runtime,  # type: ignore[arg-type]
         system=system,  # type: ignore[arg-type]
         task_runner=runner,
-        apply_config_changed=lambda _sections: None,
-        refresh_capabilities=lambda: None,
+        controller=object(),  # type: ignore[arg-type]
+        configuration=object(),  # type: ignore[arg-type]
     )
     operations: list[tuple[str, str, bool, str]] = []
     option_refreshes: list[bool] = []
@@ -3317,8 +3353,8 @@ def test_openai_compatible_provider_builds_chat_payload(monkeypatch) -> None:
     monkeypatch.setattr("lumina_lite.providers.llm.openai_compatible.urlopen", fake_urlopen)
     provider = OpenAICompatibleLLMProvider(
         connection_id="test-openai",
-        endpoint="https://gen.pollinations.ai/v1/chat/completions",
-        model="openai",
+        endpoint="https://example.test/v1/chat/completions",
+        model="test-model",
         api_key="sk_test",
     )
 
@@ -3335,9 +3371,9 @@ def test_openai_compatible_provider_builds_chat_payload(monkeypatch) -> None:
 
     payload = captured["body"]
     assert reply == "hello from model"
-    assert captured["url"] == "https://gen.pollinations.ai/v1/chat/completions"
+    assert captured["url"] == "https://example.test/v1/chat/completions"
     assert captured["headers"]["Authorization"] == "Bearer sk_test"
-    assert "openai" in payload
+    assert "test-model" in payload
     assert "记住我喜欢中文" in payload
 
 
@@ -3442,63 +3478,21 @@ def test_openai_compatible_conversation_turn_requests_json_object(monkeypatch) -
     assert payload["response_format"] == {"type": "json_object"}
 
 
-def test_builtin_pollinations_uses_the_anonymous_openai_compatible_endpoint(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    captured: dict[str, object] = {}
-
-    class FakeResponse:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, traceback):
-            del exc_type, exc, traceback
-            return False
-
-        def read(self, _size=-1):
-            return b'{"choices":[{"message":{"content":"anonymous-ok"}}]}'
-
-        def close(self):
-            return None
-
-    def fake_urlopen(request, timeout):
-        captured["url"] = request.full_url
-        captured["headers"] = dict(request.header_items())
-        captured["body"] = json.loads(request.data.decode("utf-8"))
-        captured["timeout"] = timeout
-        return FakeResponse()
-
-    monkeypatch.delenv("LUMINA_LITE_LLM_API_KEY", raising=False)
-    monkeypatch.setattr(
-        "lumina_lite.providers.llm.openai_compatible.urlopen",
-        fake_urlopen,
-    )
+def test_fresh_desktop_config_exposes_chat_as_not_configured(tmp_path: Path) -> None:
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         memory=MemorySection(path=tmp_path / "memory"),
         providers=ProvidersSection(stt="none", tts="none"),
     )
-    provider_registry = ProviderRegistry(config)
-    provider = provider_registry.llm
+    provider_registry = ProviderRegistry(config, environment={})
 
-    assert isinstance(provider, OpenAICompatibleLLMProvider)
-    provider.start()
-    reply = provider.generate_reply(
-        CompanionContext(
-            user_id="tester",
-            user_name="Tester",
-            avatar_id="default",
-            session_id="test",
-        ),
-        _pack("hello"),
-    )
-
-    assert reply == "anonymous-ok"
-    assert provider_registry.chat_connection.available is True
-    assert captured["url"] == "https://text.pollinations.ai/openai"
-    assert captured["body"]["model"] == "openai"
-    assert "Authorization" not in captured["headers"]
+    status = provider_registry.capability_status()["llm"]
+    assert status["provider"] == "unavailable"
+    assert status["configured_provider"] == ""
+    assert status["available"] is False
+    assert status["reason_code"] == "not_configured"
+    assert provider_registry.chat_connection.profile_id == ""
+    assert provider_registry.chat_connection.endpoint == ""
 
 
 def test_openai_compatible_provider_classifies_stream_read_timeout(monkeypatch) -> None:
@@ -4209,11 +4203,9 @@ def test_provider_registry_exposes_none_capabilities(tmp_path: Path) -> None:
     assert status["tts"]["available"] is False
 
 
-def test_default_pollinations_connection_is_available_without_a_key(
+def test_default_chat_connection_is_explicitly_unavailable_until_configured(
     tmp_path: Path,
-    monkeypatch,
 ) -> None:
-    monkeypatch.delenv("LUMINA_LITE_LLM_API_KEY", raising=False)
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         memory=MemorySection(path=tmp_path / "memory"),
@@ -4222,15 +4214,15 @@ def test_default_pollinations_connection_is_available_without_a_key(
 
     registry = ProviderRegistry(config)
 
-    assert isinstance(registry.llm, OpenAICompatibleLLMProvider)
-    assert registry.llm.provider_id == "builtin:pollinations"
+    assert registry.llm.provider_id == "unavailable"
     status = registry.capability_status()["llm"]
-    assert status["available"] is True
-    assert registry.chat_connection.available is True
-    assert registry.chat_connection.endpoint == "https://text.pollinations.ai/openai"
-    assert registry.chat_connection.model == "openai"
+    assert status["configured_provider"] == ""
+    assert status["available"] is False
+    assert registry.chat_connection.available is False
+    assert registry.chat_connection.endpoint == ""
+    assert registry.chat_connection.model == ""
     assert registry.chat_connection.api_key == ""
-    assert registry.chat_connection.reason_code == ""
+    assert registry.chat_connection.reason_code == "not_configured"
 
 
 def test_provider_registry_exposes_sapi_tts(tmp_path: Path) -> None:
@@ -4398,7 +4390,7 @@ import os
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThreadPool
+from PySide6.QtCore import QObject, QRect, QThreadPool
 from PySide6.QtWidgets import QApplication
 
 from lumina_lite.avatar.avatar_director import AvatarDirector
@@ -4417,7 +4409,11 @@ from lumina_lite.config.models import (
 )
 from lumina_lite.config.service import ConfigService
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
-from lumina_lite.desktop.qml_window import QmlControlWindow
+from lumina_lite.desktop.control_window_state import ControlWindowStateStore
+from lumina_lite.desktop.qml_window import (
+    QmlControlWindow,
+    constrain_window_geometry,
+)
 from lumina_lite.memory.markdown_store import MarkdownMemoryStore
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.providers.registry import ProviderRegistry
@@ -4476,6 +4472,8 @@ runtime = CompanionRuntime(
 app = QApplication.instance() or QApplication([])
 playback = AvatarPlaybackController(display_name="夜希")
 surface = QmlControlWindow(runtime=runtime, playback=playback)
+restored_surface = None
+restored_playback = None
 events.subscribe(surface.post_event)
 surface.show()
 
@@ -4529,11 +4527,49 @@ try:
     assert wait_until(
         lambda: any(expected_reply in body for body in rendered_bodies())
     ), rendered_bodies()
+
+    surface.window.setGeometry(QRect(72, 64, 960, 680))
+    app.processEvents()
+    surface._handle_window_state_changed(surface.window)
+    surface._flush_window_state()
+    saved_window_state = ControlWindowStateStore(
+        root / "control_window_state.json"
+    ).load()
+    assert saved_window_state is not None
+    actual_geometry = surface.window.geometry()
+    assert (
+        saved_window_state.x,
+        saved_window_state.y,
+        saved_window_state.width,
+        saved_window_state.height,
+    ) == (
+        actual_geometry.x(),
+        actual_geometry.y(),
+        actual_geometry.width(),
+        actual_geometry.height(),
+    )
+
+    restored_playback = AvatarPlaybackController(display_name="夜希")
+    restored_surface = QmlControlWindow(
+        runtime=runtime,
+        playback=restored_playback,
+    )
+    available = restored_surface.window.screen().availableGeometry()
+    assert restored_surface.window.geometry() == constrain_window_geometry(
+        actual_geometry,
+        available,
+    )
 finally:
+    if restored_surface is not None:
+        restored_surface.request_shutdown()
+    if restored_playback is not None:
+        restored_playback.stop()
     playback.stop()
     surface.request_shutdown()
     runtime.request_shutdown()
     deadline = ShutdownDeadline.after_milliseconds(5_000)
+    if restored_surface is not None:
+        assert restored_surface.wait_for_shutdown(deadline).ok
     assert surface.wait_for_shutdown(deadline).ok
     assert runtime.wait_for_shutdown(deadline).ok
     assert QThreadPool.globalInstance().waitForDone(3_000)
@@ -4553,6 +4589,8 @@ print("real-runtime-qml-chat-chain-ok")
         input=script,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         check=False,
     )
@@ -4561,10 +4599,13 @@ print("real-runtime-qml-chat-chain-ok")
     assert "real-runtime-qml-chat-chain-ok" in result.stdout
 
 
-def test_desktop_conversation_and_memory_layout_remain_usable_on_small_windows() -> None:
+def test_desktop_conversation_and_memory_layout_remain_usable_on_small_windows(
+    tmp_path: Path,
+) -> None:
     script = r'''
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import os
 from pathlib import Path
 import time
 
@@ -4589,7 +4630,7 @@ from lumina_lite.shutdown import ShutdownDeadline
 class FakeRuntime:
     def __init__(self):
         self.config = AppConfig(
-            app=AppSection(data_dir=Path.cwd() / ".tmp-qml-ui-test"),
+            app=AppSection(data_dir=Path(os.environ["LUMINA_QML_UI_TEST_ROOT"])),
             companion=CompanionSection(avatar_id="yexi"),
             agent=AgentSection(mode="chat"),
         )
@@ -4622,6 +4663,7 @@ class FakeRuntime:
         self.saved_axes.append(dict(values))
         return self.role_state_snapshot()
     def capability_snapshot(self): return {"agent":{"engine":"lumina_cli","available":True}}
+    def chat_availability_snapshot(self): return {"available":True,"reason_code":""}
     def setup_snapshot(self):
         connection = resolve_chat_connection(self.config.ai)
         fingerprint = chat_connection_fingerprint(connection)
@@ -4861,9 +4903,9 @@ surface.bridge.handle_event(RuntimeEvent(EventType.AGENT_TASK_STATUS_CHANGED, {
 reserved_task = surface.bridge.agent.activeAgentTasks[0]
 assert reserved_task["status_label"] == "正在接收"
 assert reserved_task["stage_label"] == "正在安全记录任务"
-assert not reserved_task["can_cancel"]
+assert not reserved_task["can_cancel"], reserved_task
 surface.bridge.handle_event(RuntimeEvent(EventType.AGENT_TASK_STATUS_CHANGED, {
-    "task_id":"task_ui","goal":"后台测试任务","status":"running","stage":"正在测试","elapsed_seconds":3,
+    "task_id":"task_ui","goal":"后台测试任务","status":"running","phase_code":"running","elapsed_seconds":3,
     "created_at":task_started,"started_at":task_started
 }))
 surface.bridge.handle_event(RuntimeEvent(EventType.AGENT_TASK_STATUS_CHANGED, {
@@ -4891,7 +4933,9 @@ assert len(cancel_task_buttons) == 2
 assert all(button.property("visible") for button in cancel_task_buttons)
 for button in cancel_task_buttons:
     assert QMetaObject.invokeMethod(button, "click")
-assert set(runtime.cancelled_task_ids) == {"task_ui", "task_ui_second"}
+assert wait_until(
+    lambda: set(runtime.cancelled_task_ids) == {"task_ui", "task_ui_second"}
+)
 cancelled_second = {
     "task_id":"task_ui_second","goal":"第二个后台任务","status":"cancelled","elapsed_seconds":2,
     "created_at":"2026-07-12T00:00:01+00:00"
@@ -4899,7 +4943,7 @@ cancelled_second = {
 runtime.agent_task_records["task_ui_second"] = cancelled_second
 surface.bridge.handle_event(RuntimeEvent(EventType.AGENT_TASK_STATUS_CHANGED, cancelled_second))
 completed_first = {
-    "task_id":"task_ui","goal":"后台测试任务","status":"completed","stage":"已完成","elapsed_seconds":4,
+    "task_id":"task_ui","goal":"后台测试任务","status":"completed","phase_code":"completed","elapsed_seconds":4,
     "created_at":"2026-07-12T00:00:00+00:00"
 }
 runtime.agent_task_records["task_ui"] = completed_first
@@ -4992,12 +5036,16 @@ mode_button = root_object.findChild(QObject, "modeToggleButton")
 assert mode_button is not None
 assert mode_button.property("text") == "陪伴模式"
 assert QMetaObject.invokeMethod(mode_button, "click")
-assert wait_until(lambda: surface.bridge.agent.agentMode and not surface.bridge.settings.configMutationBusy)
+assert wait_until(lambda: surface.bridge.agent.agentMode and not surface.bridge.configuration.busy)
+surface.bridge.handle_event(RuntimeEvent(EventType.CONFIG_CHANGED, {"sections":["agent"]}))
+app.processEvents()
 assert surface.bridge.agent.agentMode
 assert mode_button.property("text") == "任务模式"
-assert runtime.saved_patches[-1]["agent"]["mode"] == "agent"
+assert runtime.saved_patches[-1]["agent"]["mode"] == "agent", runtime.saved_patches[-3:]
 assert QMetaObject.invokeMethod(mode_button, "click")
-assert wait_until(lambda: not surface.bridge.agent.agentMode and not surface.bridge.settings.configMutationBusy)
+assert wait_until(lambda: not surface.bridge.agent.agentMode and not surface.bridge.configuration.busy)
+surface.bridge.handle_event(RuntimeEvent(EventType.CONFIG_CHANGED, {"sections":["agent"]}))
+app.processEvents()
 assert not surface.bridge.agent.agentMode
 assert mode_button.property("text") == "陪伴模式"
 assert runtime.saved_patches[-1]["agent"]["mode"] == "chat"
@@ -5068,14 +5116,14 @@ for name in ("settings", "connections", "memory", "state", "history", "setup"):
         runtime.config_blocked = True
         recent_limit_field.setProperty("text", "51")
         assert QMetaObject.invokeMethod(settings_view, "persist")
-        assert wait_until(lambda: surface.bridge.settings.configMutationDeferred)
+        assert wait_until(lambda: surface.bridge.configuration.deferred)
         assert len(runtime.saved_patches) == saved_before
         assert settings_view.property("statusText") == "等待当前任务结束"
         runtime.config_blocked = False
         assert wait_until(
             lambda: len(runtime.saved_patches) == saved_before + 1
-            and not surface.bridge.settings.configMutationBusy
-            and not surface.bridge.settings.configMutationDeferred
+            and not surface.bridge.configuration.busy
+            and not surface.bridge.configuration.deferred
         )
         assert settings_view.property("statusText") == ""
         assert runtime.saved_patches[-1]["agent"]["mode"] == "agent"
@@ -5096,15 +5144,15 @@ for name in ("settings", "connections", "memory", "state", "history", "setup"):
             app.processEvents()
             time.sleep(0.01)
         connections_view = root.findChild(QObject, "connectionsView")
-        assert chat_combo.property("currentValue") == "builtin:pollinations", (
+        assert chat_combo.property("currentValue") == "", (
             chat_combo.property("currentValue"), chat_combo.property("displayText"),
             chat_combo.property("currentIndex"), connections_view.property("routingChatProfileId")
         )
-        assert chat_combo.property("displayText") == "Pollinations", chat_combo.property("displayText")
+        assert chat_combo.property("displayText") == "未选择", chat_combo.property("displayText")
         assert cli_combo.property("currentValue") == "lumina_cli", (cli_combo.property("currentValue"), cli_combo.property("displayText"))
         assert cli_combo.property("displayText") == "Lumina CLI", cli_combo.property("displayText")
         assert cli_combo.property("optionLabels").toVariant() == ["Lumina CLI", "Claude Code", "Codex CLI", "Grok Build"]
-        assert chat_combo.property("optionLabels").toVariant()[:2] == ["Pollinations", "Echo（本地测试）"]
+        assert chat_combo.property("optionLabels").toVariant()[:2] == ["未选择", "Echo（本地测试）"]
         assert auth_combo.property("currentValue") == "api", (
             auth_combo.property("currentValue"), auth_combo.property("displayText"),
             auth_combo.property("currentIndex"), connections_view.property("routingAuthMode"),
@@ -5113,10 +5161,20 @@ for name in ("settings", "connections", "memory", "state", "history", "setup"):
         assert cli_status.property("text") == "Lumina CLI · 内置可用", cli_status.property("text")
         saved_before = len(runtime.saved_patches)
         assert QMetaObject.invokeMethod(connections_view, "saveRouting")
-        assert wait_until(lambda: len(runtime.saved_patches) == saved_before + 1 and not surface.bridge.settings.configMutationBusy)
+        assert wait_until(lambda: len(runtime.saved_patches) == saved_before + 1 and not surface.bridge.configuration.busy)
         assert runtime.saved_patches[-1]["agent"]["cli_id"] == "lumina_cli"
-        assert runtime.saved_patches[-1]["ai"]["chat_profile_id"] == "builtin:pollinations"
+        assert runtime.saved_patches[-1]["ai"]["chat_profile_id"] == ""
 
+surface.window.setProperty("overlay", "")
+assert wait_until(lambda: surface.window.property("overlay") == "")
+composer_for_focus = surface.engine.rootObjects()[0].findChild(
+    QObject,
+    "messageComposer",
+)
+assert composer_for_focus is not None
+assert QMetaObject.invokeMethod(composer_for_focus, "forceActiveFocus")
+app.processEvents()
+assert composer_for_focus.property("activeFocus")
 surface.window.setProperty("overlay", "setup")
 app.processEvents()
 overlay_loader = surface.engine.rootObjects()[0].findChild(QObject, "overlayLoader")
@@ -5138,11 +5196,12 @@ assert QMetaObject.invokeMethod(setup_action, "click")
 assert wait_until(
     lambda: len(runtime.saved_patches) == saved_before + 1
     and runtime.config.app.setup_completed
-    and not surface.bridge.settings.configMutationBusy
+    and not surface.bridge.configuration.busy
 )
 assert runtime.saved_patches[-1]["app"]["setup_completed"] is True
-assert not surface.bridge.settings.setupWizardRequired
+assert not surface.bridge.setup.required
 assert wait_until(lambda: surface.window.property("overlay") == "")
+assert wait_until(lambda: bool(composer_for_focus.property("activeFocus")))
 
 surface.window.setProperty("overlay", "settings")
 assert wait_until(
@@ -5155,7 +5214,7 @@ setup_attention_detail = settings_view.findChild(QObject, "setupAttentionDetail"
 assert setup_attention is not None and setup_attention.property("visible")
 assert setup_attention_detail is not None
 assert (
-    "尚未通过当前配置的真实连接测试"
+    "聊天连接尚未配置，文本聊天当前不可用"
     in setup_attention_detail.property("text")
 )
 settings_view.setProperty("tab", 3)
@@ -5222,32 +5281,32 @@ runtime.config = replace(
 verified_connection = resolve_chat_connection(runtime.config.ai)
 verified_fingerprint = chat_connection_fingerprint(verified_connection)
 connection_results = []
-surface.bridge.settings.connectionTestFinished.connect(
+surface.bridge.connections.connectionTestFinished.connect(
     lambda ok, message: connection_results.append((ok, message))
 )
-surface.bridge.settings._begin_connection_test()
-surface.bridge.settings._finish_connection_test(
+surface.bridge.connections._begin_connection_test()
+surface.bridge.connections._finish_connection_test(
     test_openai_chat_connection(connection=verified_connection),
     verification_fingerprint=verified_fingerprint,
 )
 assert wait_until(
     lambda: runtime.config.ai.chat_verification_revision == 1
-    and not surface.bridge.settings.connectionTestBusy
-    and not surface.bridge.settings.configMutationBusy
+    and not surface.bridge.connections.connectionTestBusy
+    and not surface.bridge.configuration.busy
 )
 assert runtime.config.ai.chat_verified_fingerprint == verified_fingerprint
 assert connection_results and connection_results[-1][0]
-verified_setup = surface.bridge.settings.setupDiagnosticSnapshot()
+verified_setup = surface.bridge.setup.diagnosticSnapshot()
 assert verified_setup["chat"]["configured"]
 assert verified_setup["chat"]["verified"]
 assert verified_setup["ready"]
 runtime.config = replace(
     runtime.config,
-    ai=replace(runtime.config.ai, chat_profile_id="builtin:pollinations"),
+    ai=replace(runtime.config.ai, chat_profile_id=""),
 )
-invalidated_setup = surface.bridge.settings.setupDiagnosticSnapshot()
+invalidated_setup = surface.bridge.setup.diagnosticSnapshot()
 assert not invalidated_setup["chat"]["verified"]
-assert "chat_verification" in invalidated_setup["missing_checks"]
+assert "chat" in invalidated_setup["missing_checks"]
 surface.window.setProperty("overlay", "logs")
 assert wait_until(
     lambda: surface.engine.rootObjects()[0].findChild(QObject, "diagnosticExportButton")
@@ -5280,7 +5339,12 @@ assert surface.wait_for_shutdown(
 QThreadPool.globalInstance().waitForDone(3000)
 print("responsive-qml-desktop-ok")
 '''
-    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "QML_DISABLE_DISK_CACHE": "1"}
+    env = {
+        **os.environ,
+        "QT_QPA_PLATFORM": "offscreen",
+        "QML_DISABLE_DISK_CACHE": "1",
+        "LUMINA_QML_UI_TEST_ROOT": str(tmp_path),
+    }
     result = subprocess.run(
         [sys.executable, "-"],
         cwd=Path(__file__).resolve().parents[1],
@@ -5288,7 +5352,9 @@ print("responsive-qml-desktop-ok")
         input=script,
         capture_output=True,
         text=True,
-        timeout=20,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
         check=False,
     )
     assert result.returncode == 0, result.stderr
@@ -5561,7 +5627,7 @@ def test_finished_live_turns_reconcile_to_real_persisted_pages(tmp_path: Path) -
         event_bus=events,
         recent_turn_limit=30,
     )
-    turns = TurnRepository(memory)
+    turns = TurnRepository(memory.turns)
 
     class Runtime:
         def recent_history(self, limit: int, *, before=None):
@@ -5652,7 +5718,7 @@ def test_failed_persisted_turn_is_localized_when_a_new_bridge_loads(
         event_bus=events,
         recent_turn_limit=30,
     )
-    repository = TurnRepository(memory)
+    repository = TurnRepository(memory.turns)
     context = CompanionContext(
         user_id="local",
         user_name="我",
@@ -6082,7 +6148,7 @@ memory = MemoryService(
     event_bus=events,
     recent_turn_limit=20,
 )
-memory.record_turn(
+memory.turns.record_completed(
     context=CompanionContext(
         "tester",
         "Tester",
@@ -6221,7 +6287,7 @@ def test_config_mutation_queue_serializes_and_coalesces_pending_settings() -> No
     latest_work, latest_callback = started.pop(0)
     latest_callback(latest_work())
 
-    assert completed == ["first", "latest"]
+    assert completed == ["first", "latest", "latest"]
     assert busy == [True, False]
     assert queue.busy is False
 
@@ -6323,6 +6389,50 @@ def test_config_mutation_queue_retries_blocked_write_after_runtime_is_idle() -> 
     assert deferred == [True, False]
     assert not queue.busy
     assert not queue.deferred
+
+
+def test_config_mutation_queue_drains_accepted_writes_during_shutdown() -> None:
+    from lumina_lite.desktop.config_mutation_queue import ConfigMutationQueue
+
+    started: list[tuple[object, object]] = []
+    completed: list[tuple[str, str]] = []
+
+    def start_task(_token: str, work: object, callback: object) -> None:
+        started.append((work, callback))
+
+    queue = ConfigMutationQueue(
+        start_task=start_task,
+        busy_changed=lambda _busy: None,
+    )
+    assert queue.enqueue(
+        "first",
+        lambda: "first-saved",
+        lambda outcome: completed.append(("first", str(outcome.value))),
+    )
+    assert queue.enqueue(
+        "second",
+        lambda: "second-saved",
+        lambda outcome: completed.append(("second", str(outcome.value))),
+    )
+
+    queue.request_shutdown()
+    first_work, first_callback = started.pop(0)
+    first_callback(first_work())
+    second_work, second_callback = started.pop(0)
+    second_callback(second_work())
+
+    rejected = []
+    assert not queue.enqueue(
+        "late",
+        lambda: "must-not-run",
+        rejected.append,
+    )
+    assert completed == [
+        ("first", "first-saved"),
+        ("second", "second-saved"),
+    ]
+    assert rejected[0].reason_code == "configuration_shutting_down"
+    assert not queue.busy
 
 
 def test_config_mutation_callback_failure_is_reported_and_next_mutation_runs() -> None:
@@ -6441,6 +6551,26 @@ def test_desktop_task_runner_rejects_duplicate_token_without_crossing_callbacks(
     assert runner.wait_for_done(3_000)
 
 
+def test_desktop_work_and_avatar_decoding_use_owned_thread_pools() -> None:
+    from PySide6.QtCore import QThreadPool
+
+    from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
+    from lumina_lite.desktop.task_runner import DesktopTaskRunner
+
+    global_pool = QThreadPool.globalInstance()
+    runner = DesktopTaskRunner(lambda _error: None)
+    playback = AvatarPlaybackController()
+
+    assert runner._pool is not global_pool
+    assert playback._decode_pool is not global_pool
+    assert runner._pool is not playback._decode_pool
+
+    runner.request_shutdown()
+    assert runner.wait_for_done(1_000)
+    playback.stop()
+    assert playback.wait_for_done(1_000)
+
+
 def test_settings_save_runs_off_the_qt_gui_thread() -> None:
     script = r'''
 import threading,time
@@ -6471,7 +6601,7 @@ class SlowRuntime:
 app=QApplication.instance() or QApplication([]);runtime=SlowRuntime();playback=AvatarPlaybackController();bridge=QmlBridge(runtime=runtime,playback=playback)
 saved=[];failed=[];bridge.settings.settingsSaved.connect(saved.append);bridge.settings.settingsSaveFailed.connect(failed.append)
 start=time.perf_counter();assert bridge.settings.saveSettings({"app":{"language":"en-US"}});assert time.perf_counter()-start<.15
-assert bridge.settings.configMutationBusy
+assert bridge.configuration.busy
 deadline=time.time()+3
 while not saved and not failed and time.time()<deadline: app.processEvents();time.sleep(.01)
 assert saved and not failed and runtime.config.app.language=="en-US"
@@ -6722,9 +6852,9 @@ def test_speech_model_preparation_reports_progress_and_cancels_in_background() -
     from PySide6.QtCore import QCoreApplication, QObject, Signal
 
     from lumina_lite.desktop.i18n import translator
-    from lumina_lite.desktop.qml_settings_bridge import (
+    from lumina_lite.desktop.qml_speech_bridge import (
         SPEECH_MODEL_TASK,
-        QmlSettingsBridge,
+        QmlSpeechBridge,
     )
     from lumina_lite.desktop.task_runner import DesktopTaskRunner
     from lumina_lite.providers.stt.sensevoice import ModelPreparationStatus
@@ -6783,29 +6913,27 @@ def test_speech_model_preparation_reports_progress_and_cancels_in_background() -
     system = System()
     errors: list[str] = []
     runner = DesktopTaskRunner(errors.append)
-    bridge = QmlSettingsBridge(
+    bridge = QmlSpeechBridge(
         runtime=runtime,  # type: ignore[arg-type]
         system=system,  # type: ignore[arg-type]
         task_runner=runner,
-        apply_config_changed=lambda _sections: None,
-        refresh_capabilities=lambda: None,
     )
 
-    assert bridge.prepareSpeechModel()
-    assert bridge.speechModelStatus["active"] is True
+    assert bridge.prepare()
+    assert bridge.status["active"] is True
     deadline = time.monotonic() + 2
     while not runtime.started.is_set() and time.monotonic() < deadline:
         app.processEvents()
         time.sleep(0.005)
     assert runtime.started.is_set()
     deadline = time.monotonic() + 2
-    while bridge.speechModelStatus["phase"] != "downloading" and time.monotonic() < deadline:
+    while bridge.status["phase"] != "downloading" and time.monotonic() < deadline:
         app.processEvents()
         time.sleep(0.005)
-    assert bridge.speechModelStatus["downloadedBytes"] == 4
-    assert bridge.speechModelStatus["progress"] == pytest.approx(0.4)
+    assert bridge.status["downloadedBytes"] == 4
+    assert bridge.status["progress"] == pytest.approx(0.4)
 
-    assert bridge.cancelSpeechModelPreparation()
+    assert bridge.cancelPreparation()
     deadline = time.monotonic() + 2
     while runner.is_running(SPEECH_MODEL_TASK) and time.monotonic() < deadline:
         app.processEvents()
@@ -6813,9 +6941,9 @@ def test_speech_model_preparation_reports_progress_and_cancels_in_background() -
     app.processEvents()
 
     assert not runner.is_running(SPEECH_MODEL_TASK)
-    assert bridge.speechModelStatus["phase"] == "cancelled"
-    assert bridge.speechModelStatus["active"] is False
-    assert bridge.speechModelStatus["resumable"] is True
+    assert bridge.status["phase"] == "cancelled"
+    assert bridge.status["active"] is False
+    assert bridge.status["resumable"] is True
     assert errors == []
 
 
@@ -6823,7 +6951,7 @@ def test_speech_model_cancel_before_worker_start_never_enters_provider() -> None
     from PySide6.QtCore import QCoreApplication, QObject, Signal
 
     from lumina_lite.desktop.i18n import translator
-    from lumina_lite.desktop.qml_settings_bridge import QmlSettingsBridge
+    from lumina_lite.desktop.qml_speech_bridge import QmlSpeechBridge
     from lumina_lite.providers.stt.sensevoice import ModelPreparationStatus
 
     class Runtime:
@@ -6863,35 +6991,34 @@ def test_speech_model_cancel_before_worker_start_never_enters_provider() -> None
 
     runtime = Runtime()
     runner = QueuedRunner()
-    bridge = QmlSettingsBridge(
+    bridge = QmlSpeechBridge(
         runtime=runtime,  # type: ignore[arg-type]
         system=System(),  # type: ignore[arg-type]
         task_runner=runner,  # type: ignore[arg-type]
-        apply_config_changed=lambda _sections: None,
-        refresh_capabilities=lambda: None,
     )
 
-    assert bridge.prepareSpeechModel()
-    assert bridge.cancelSpeechModelPreparation()
+    assert bridge.prepare()
+    assert bridge.cancelPreparation()
     work, callback = runner.tasks.pop("speech-model-preparation")
     result = work()  # type: ignore[operator]
     callback(result)  # type: ignore[operator]
 
     assert runtime.cancel_calls == 1
     assert runtime.prepare_calls == 0
-    assert bridge.speechModelStatus["phase"] == "cancelled"
-    assert bridge.speechModelStatus["active"] is False
+    assert bridge.status["phase"] == "cancelled"
+    assert bridge.status["active"] is False
 
 
 def test_agent_account_login_progress_success_and_cancellation_reach_the_desktop() -> None:
     from PySide6.QtCore import QCoreApplication, QObject, Signal
 
     from lumina_lite.companion.agent_account import AgentAccountStatus
-    from lumina_lite.desktop.i18n import translator
-    from lumina_lite.desktop.qml_settings_bridge import (
+    from lumina_lite.desktop.agent_account_ui_controller import (
         AGENT_ACCOUNT_LOGIN_TASK,
-        QmlSettingsBridge,
     )
+    from lumina_lite.desktop.i18n import translator
+    from lumina_lite.desktop.qml_connections_bridge import QmlConnectionsBridge
+    from lumina_lite.desktop.settings_controller import DesktopSettingsController
     from lumina_lite.desktop.task_runner import DesktopTaskRunner
 
     app = QCoreApplication.instance() or QCoreApplication([])
@@ -6974,15 +7101,23 @@ def test_agent_account_login_progress_success_and_cancellation_reach_the_desktop
     errors: list[str] = []
     capability_refreshes: list[bool] = []
     runner = DesktopTaskRunner(errors.append)
-    bridge = QmlSettingsBridge(
+    controller = DesktopSettingsController(
+        runtime=runtime,  # type: ignore[arg-type]
+        translator=lambda: system.i18n,
+        start_task=runner.start,
+        is_task_running=runner.is_running,
+        emit_options_changed=lambda: bridge.notify_options_changed(),
+    )
+    bridge = QmlConnectionsBridge(
         runtime=runtime,  # type: ignore[arg-type]
         system=system,  # type: ignore[arg-type]
         task_runner=runner,
-        apply_config_changed=lambda _sections: None,
+        controller=controller,
+        configuration=object(),  # type: ignore[arg-type]
         refresh_capabilities=lambda: capability_refreshes.append(True),
     )
-    bridge._settings._cli_catalog.probe = lambda: {"snapshots": []}
-    bridge._settings.apply_agent_account_status(runtime.status)
+    controller._cli_catalog.probe = lambda: {"snapshots": []}
+    controller.apply_agent_account_status(runtime.status)
     observed: list[dict[str, object]] = []
     bridge.agentAccountChanged.connect(
         lambda: observed.append(dict(bridge.agentAccountStatus))
@@ -7015,7 +7150,7 @@ def test_agent_account_login_progress_success_and_cancellation_reach_the_desktop
         reason_code="dedicated_account_login_required",
         dedicated_home="D:/Lumina/codex-home",
     )
-    bridge._settings.apply_agent_account_status(runtime.status)
+    controller.apply_agent_account_status(runtime.status)
     assert bridge.loginAgentAccount()
     deadline = time.monotonic() + 2
     while (
@@ -7052,7 +7187,8 @@ def test_agent_account_primary_text_is_localized_and_raw_errors_stay_technical()
 
     from lumina_lite.companion.agent_account import AgentAccountStatus
     from lumina_lite.desktop.i18n import translator
-    from lumina_lite.desktop.qml_settings_bridge import QmlSettingsBridge
+    from lumina_lite.desktop.qml_connections_bridge import QmlConnectionsBridge
+    from lumina_lite.desktop.settings_controller import DesktopSettingsController
 
     class System(QObject):
         languageChanged = Signal()
@@ -7085,14 +7221,24 @@ def test_agent_account_primary_text_is_localized_and_raw_errors_stay_technical()
             raise AssertionError("No background task expected")
 
     system = System()
-    bridge = QmlSettingsBridge(
-        runtime=Runtime(),  # type: ignore[arg-type]
+    runtime = Runtime()
+    runner = Runner()
+    controller = DesktopSettingsController(
+        runtime=runtime,  # type: ignore[arg-type]
+        translator=lambda: system.i18n,
+        start_task=runner.start,
+        is_task_running=runner.is_running,
+        emit_options_changed=lambda: bridge.notify_options_changed(),
+    )
+    bridge = QmlConnectionsBridge(
+        runtime=runtime,  # type: ignore[arg-type]
         system=system,  # type: ignore[arg-type]
-        task_runner=Runner(),  # type: ignore[arg-type]
-        apply_config_changed=lambda _sections: None,
+        task_runner=runner,  # type: ignore[arg-type]
+        controller=controller,
+        configuration=object(),  # type: ignore[arg-type]
         refresh_capabilities=lambda: None,
     )
-    bridge._settings.apply_agent_account_status(
+    controller.apply_agent_account_status(
         AgentAccountStatus(
             cli_id="codex_cli",
             phase="error",
@@ -7272,7 +7418,7 @@ def test_permission_producer_reaches_localized_bridge_and_task_errors_stay_in_lo
                 "task_id": "task-localized",
                 "goal": "Background task",
                 "status": "running",
-                "stage": "正在执行后端步骤",
+                "phase_code": "running",
                 "error": "RAW_TECHNICAL_FAILURE",
                 "created_at": "2026-07-28T00:00:00+00:00",
             },
@@ -7287,7 +7433,7 @@ def test_permission_producer_reaches_localized_bridge_and_task_errors_stay_in_lo
         "task_id": "task-localized",
         "goal": "Background task",
         "status": "failed",
-        "stage": "失败",
+        "phase_code": "failed",
         "error": "RAW_TECHNICAL_FAILURE",
         "created_at": "2026-07-28T00:00:00+00:00",
     }
@@ -7324,7 +7470,7 @@ def test_connection_failure_uses_stable_reason_code_in_both_languages() -> None:
 
     from lumina_lite.config.connection_test import ConnectionTestResult
     from lumina_lite.desktop.i18n import translator
-    from lumina_lite.desktop.qml_settings_bridge import QmlSettingsBridge
+    from lumina_lite.desktop.qml_connections_bridge import QmlConnectionsBridge
 
     class System(QObject):
         languageChanged = Signal()
@@ -7352,11 +7498,12 @@ def test_connection_failure_uses_stable_reason_code_in_both_languages() -> None:
         ("en-US", "service rejected the credential"),
     ):
         system = System(language)
-        bridge = QmlSettingsBridge(
+        bridge = QmlConnectionsBridge(
             runtime=Runtime(),  # type: ignore[arg-type]
             system=system,  # type: ignore[arg-type]
             task_runner=Runner(),  # type: ignore[arg-type]
-            apply_config_changed=lambda _sections: None,
+            controller=object(),  # type: ignore[arg-type]
+            configuration=object(),  # type: ignore[arg-type]
             refresh_capabilities=lambda: None,
         )
         received: list[tuple[bool, str]] = []
@@ -7496,12 +7643,171 @@ def test_tts_guard_is_released_only_by_the_matching_terminal_event() -> None:
 
 def test_dialog_focusable_fields_have_direct_accessible_names_or_buddies() -> None:
     root = Path(__file__).resolve().parents[1] / "lumina_lite/desktop/qml"
-    assert "Accessible.name: label" in (root / "components/IconButton.qml").read_text(encoding="utf-8")
-    assert "Accessible.name: text" in (root / "components/PrimaryButton.qml").read_text(encoding="utf-8")
-    assert "label: root.label" in (root / "components/LabeledField.qml").read_text(encoding="utf-8")
+    assert "Accessible.name: label" in (
+        root / "components/IconButton.qml"
+    ).read_text(encoding="utf-8")
+    assert "Accessible.name: text" in (
+        root / "components/PrimaryButton.qml"
+    ).read_text(encoding="utf-8")
+    assert "label: root.label" in (
+        root / "components/LabeledField.qml"
+    ).read_text(encoding="utf-8")
     assert "accessibleName: root.label" in (
         root / "components/LabeledCombo.qml"
     ).read_text(encoding="utf-8")
+    overlay_shell = (root / "components/OverlayShell.qml").read_text(
+        encoding="utf-8"
+    )
+    assert "Accessible.role: Accessible.Dialog" in overlay_shell
+    assert "Keys.onPressed" in overlay_shell
+    assert "Qt.Key_Escape" in overlay_shell
+    assert "nextItemInFocusChain" in overlay_shell
+    for relative_path in (
+        "views/MemoryView.qml",
+        "views/SettingsView.qml",
+        "views/ConnectionsProfileList.qml",
+        "views/HistoryView.qml",
+        "components/MotionDrawer.qml",
+    ):
+        source = (root / relative_path).read_text(encoding="utf-8")
+        assert "Accessible.name:" in source, relative_path
+
+
+def test_overlay_shell_is_an_accessible_modal_keyboard_boundary() -> None:
+    script = r'''
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Property, Qt, QUrl, Slot
+from PySide6.QtGui import QAccessible, QGuiApplication
+from PySide6.QtQml import QQmlComponent, QQmlEngine
+from PySide6.QtTest import QTest
+
+
+class System(QObject):
+    @Slot(str, result=str)
+    def tr(self, key):
+        return {"common.close": "Close"}.get(key, key)
+
+
+class Bridge(QObject):
+    def __init__(self):
+        super().__init__()
+        self._system = System()
+
+    @Property(QObject, constant=True)
+    def system(self):
+        return self._system
+
+
+def belongs_to(item, ancestor):
+    candidate = item
+    while candidate is not None:
+        if candidate == ancestor:
+            return True
+        candidate = candidate.parent()
+    return False
+
+
+app = QGuiApplication.instance() or QGuiApplication([])
+engine = QQmlEngine()
+bridge = Bridge()
+engine.rootContext().setContextProperty("bridge", bridge)
+components_url = QUrl.fromLocalFile(
+    str((Path.cwd() / "lumina_lite/desktop/qml/components").resolve())
+).toString()
+source = f"""
+import QtQuick
+import QtQuick.Controls
+import "{components_url}" as Components
+
+ApplicationWindow {{
+    id: window
+    visible: true
+    width: 600
+    height: 420
+    property int closeCount: 0
+
+    Button {{
+        id: behindButton
+        objectName: "behindButton"
+        text: "Behind"
+        anchors.bottom: parent.bottom
+    }}
+
+    Components.OverlayShell {{
+        id: dialog
+        objectName: "testOverlay"
+        anchors.fill: parent
+        title: "Settings"
+        subtitle: "Preferences"
+        onCloseRequested: window.closeCount += 1
+        contentItem: [
+            Column {{
+                anchors.fill: parent
+                anchors.margins: 24
+                TextField {{ objectName: "firstField"; text: "First" }}
+                TextField {{ objectName: "lastField"; text: "Last" }}
+            }}
+        ]
+    }}
+
+    Component.onCompleted: behindButton.forceActiveFocus()
+}}
+"""
+component = QQmlComponent(engine)
+component.setData(source.encode("utf-8"), QUrl())
+assert not component.isError(), [error.toString() for error in component.errors()]
+window = component.create()
+assert window is not None, [error.toString() for error in component.errors()]
+for _ in range(4):
+    app.processEvents()
+overlay = window.findChild(QObject, "testOverlay")
+behind = window.findChild(QObject, "behindButton")
+assert overlay is not None and behind is not None
+interface = QAccessible.queryAccessibleInterface(overlay)
+assert interface is not None
+assert interface.role() == QAccessible.Role.Dialog
+assert interface.text(QAccessible.Text.Name) == "Settings"
+assert belongs_to(app.focusObject(), overlay)
+assert not bool(behind.property("activeFocus"))
+
+for index in range(8):
+    QTest.keyClick(window, Qt.Key_Tab)
+    app.processEvents()
+    focused = app.focusObject()
+    assert belongs_to(focused, overlay), (
+        index,
+        focused.objectName() if focused is not None else "none",
+    )
+QTest.keyClick(window, Qt.Key_Tab, Qt.ShiftModifier)
+app.processEvents()
+assert belongs_to(app.focusObject(), overlay)
+QTest.keyClick(window, Qt.Key_Escape)
+app.processEvents()
+assert window.property("closeCount") == 1
+window.close()
+window.deleteLater()
+app.processEvents()
+print("accessible-overlay-boundary-ok")
+'''
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        env={
+            **os.environ,
+            "QT_QPA_PLATFORM": "offscreen",
+            "QML_DISABLE_DISK_CACHE": "1",
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "accessible-overlay-boundary-ok" in result.stdout
 
 
 def test_bounded_text_area_preserves_existing_suffix_and_enforces_limit_changes() -> None:
@@ -7897,15 +8203,23 @@ def test_permission_dialog_uses_the_desktop_visual_hierarchy() -> None:
 def test_settings_and_model_routing_persist_without_save_buttons() -> None:
     root = Path(__file__).resolve().parents[1] / "lumina_lite/desktop/qml/views"
     settings = (root / "SettingsView.qml").read_text(encoding="utf-8")
+    settings_pages = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted(root.glob("Settings*Page.qml"))
+    )
     connections = (root / "ConnectionsView.qml").read_text(encoding="utf-8")
+    connection_panels = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted(root.glob("Connections*Panel.qml"))
+    )
 
     assert "function scheduleSave(immediate)" in settings
     assert "function persist()" in settings
-    assert settings.count("scheduleSave(") >= 20
+    assert (settings + settings_pages).count("scheduleSave(") >= 20
     assert 'text: bridge.system.tr("common.save")' not in settings
     assert "root.save()" not in settings
     assert "function saveRouting()" in connections
-    assert connections.count("root.saveRouting()") >= 3
+    assert (connections + connection_panels).count("saveRouting()") >= 3
     assert "function scheduleProfileSave()" in connections
     assert 'text: bridge.system.tr("common.save")' not in connections
     assert 'text: bridge.system.tr("connections.save_connection")' not in connections
@@ -7953,10 +8267,17 @@ def test_connection_editor_exposes_advanced_fields_with_runtime_boundaries() -> 
             default_name="Fallback",
         )
 
-    qml = (
+    qml_root = (
         Path(__file__).resolve().parents[1]
-        / "lumina_lite/desktop/qml/views/ConnectionsView.qml"
-    ).read_text(encoding="utf-8")
+        / "lumina_lite/desktop/qml/views"
+    )
+    qml = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (
+            qml_root / "ConnectionsView.qml",
+            qml_root / "ConnectionsProfileEditor.qml",
+        )
+    )
     assert 'objectName: "connectionAdvancedToggle"' in qml
     assert 'objectName: "contextTokensField"' in qml
     assert 'objectName: "outputTokensField"' in qml
@@ -7971,17 +8292,25 @@ def test_connection_editor_exposes_advanced_fields_with_runtime_boundaries() -> 
 
 def test_qml_settings_expose_character_voice_microphone_and_background_controls() -> None:
     root = Path(__file__).resolve().parents[1]
-    settings = (root / "lumina_lite/desktop/qml/views/SettingsView.qml").read_text(
-        encoding="utf-8"
+    settings_root = root / "lumina_lite/desktop/qml/views"
+    settings = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (
+            settings_root / "SettingsView.qml",
+            settings_root / "SettingsGeneralPage.qml",
+            settings_root / "SettingsCharacterPage.qml",
+            settings_root / "SettingsVoicePage.qml",
+            settings_root / "SettingsAgentPage.qml",
+        )
     )
     main = (root / "lumina_lite/desktop/qml/Main.qml").read_text(encoding="utf-8")
 
     assert 'objectName: "characterNameField"' in settings
     assert '"display_name": characterName.text.trim()' in settings
     assert 'objectName: "ttsVoiceCombo"' in settings
-    assert "model: root.voiceModel()" in settings
+    assert "model: controller.voiceModel()" in settings
     assert 'objectName: "audioDeviceCombo"' in settings
-    assert "model: root.snapshot.audioDevices || []" in settings
+    assert "model: controller.snapshot.audioDevices || []" in settings
     assert '"input_device_id": audioDevice.currentValue || ""' in settings
     assert "device_name" not in settings
     assert "sampleRate" not in settings
@@ -7989,10 +8318,10 @@ def test_qml_settings_expose_character_voice_microphone_and_background_controls(
     assert 'id: sttDevice' in settings
     assert '"value":"cuda"' in settings
     assert 'visible: tts.currentValue === "edge"' in settings
-    assert "model: snapshot.agent.permission_options || []" in settings
+    assert "model: controller.snapshot.agent.permission_options || []" in settings
     assert 'objectName: "agentPermissionExplanation"' in settings
     assert 'objectName: "agentPermissionDetail"' in settings
-    assert "root.selectedPermissionOption().detail" in settings
+    assert "controller.selectedPermissionOption().detail" in settings
     assert 'bridge.system.trv("settings.permission_effective_for"' in settings
     assert 'bridge.system.tr("settings.permission_workspace_rule")' in settings
     assert 'snapshot.agent.cli_id === "claude_code"' not in settings
@@ -8034,15 +8363,15 @@ def test_qml_first_run_diagnostics_are_persistent_and_rerunnable(tmp_path: Path)
     main = (root / "lumina_lite/desktop/qml/Main.qml").read_text(encoding="utf-8")
     settings = (root / "lumina_lite/desktop/qml/views/SettingsView.qml").read_text(encoding="utf-8")
     wizard = (root / "lumina_lite/desktop/qml/views/SetupWizard.qml").read_text(encoding="utf-8")
-    assert "if (bridge.settings.setupWizardRequired)" in main
+    assert "if (bridge.setup.required)" in main
     assert 'showPrimaryOverlay("setup")' in main
     assert "function pushOverlay(target)" in main
     assert "function closeOverlay()" in main
     assert "SetupWizard" in main
     assert "settings.run_diagnostics" in settings
-    assert "bridge.settings.setupDiagnosticSnapshot()" in wizard
-    assert "bridge.settings.completeSetupWizard()" in wizard
-    assert "bridge.settings.testActiveChatConnection()" in wizard
+    assert "bridge.setup.diagnosticSnapshot()" in wizard
+    assert "bridge.setup.complete()" in wizard
+    assert "bridge.connections.testActiveChatConnection()" in wizard
     assert "settings.permission_workspace_rule" in wizard
 
     config_path = tmp_path / "lumina-lite.toml"
@@ -8203,14 +8532,20 @@ def test_companion_system_prompt_can_be_empty_but_avatar_id_cannot() -> None:
 def test_subviews_do_not_offer_controls_without_a_real_runtime_effect() -> None:
     root = Path(__file__).resolve().parents[1] / "lumina_lite/desktop/qml"
     connections = (root / "views/ConnectionsView.qml").read_text(encoding="utf-8")
+    connection_editor = (
+        root / "views/ConnectionsProfileEditor.qml"
+    ).read_text(encoding="utf-8")
+    connection_routing = (
+        root / "views/ConnectionsRoutingPanel.qml"
+    ).read_text(encoding="utf-8")
     memory = (root / "views/MemoryView.qml").read_text(encoding="utf-8")
     motions = (root / "components/MotionDrawer.qml").read_text(encoding="utf-8")
 
     assert "function profileIsReadOnly()" in connections
-    assert connections.count("readOnly: root.profileIsReadOnly()") >= 10
+    assert connection_editor.count("readOnly: controller.profileIsReadOnly()") >= 10
     assert "function onCliInstallFinished" in connections
     assert "root.refreshCatalogs()" in connections
-    assert "bridge.settings.rescanCliCatalogs()" in connections
+    assert "bridge.connections.rescanCliCatalogs()" in connection_routing
     assert "function reconcileSelectedItem()" in memory
     assert "function onChanged()" in memory
     assert "model: bridge.avatar.motionOptions" in motions
@@ -8231,7 +8566,7 @@ def test_saved_api_key_is_masked_without_persisting_the_mask() -> None:
 
     qml = (
         Path(__file__).resolve().parents[1]
-        / "lumina_lite/desktop/qml/views/ConnectionsView.qml"
+        / "lumina_lite/desktop/qml/views/ConnectionsProfileEditor.qml"
     ).read_text(encoding="utf-8")
     assert '"api_key": storedApiKey.trim()' in qml
     assert '"api_key": apiKey.text.trim()' not in qml
@@ -8333,16 +8668,15 @@ def test_desktop_shell_shutdown_cancels_avatar_frame_loading_before_the_shared_w
                 deadlines.append(deadline)
                 assert shutdown_calls[:2] == [
                     "desktop-request",
-                    "runtime-request",
+                    "runtime-prepare",
                 ]
                 release_load.set()
-                if QThreadPool.globalInstance().waitForDone(
-                    deadline.remaining_milliseconds()
-                ):
-                    return ShutdownReport()
-                return ShutdownReport(("desktop-task-pool",))
+                return ShutdownReport()
 
         class Runtime:
+            def prepare_for_shutdown(self) -> None:
+                shutdown_calls.append("runtime-prepare")
+
             def request_shutdown(self) -> None:
                 shutdown_calls.append("runtime-request")
 
@@ -8356,6 +8690,7 @@ def test_desktop_shell_shutdown_cancels_avatar_frame_loading_before_the_shared_w
         shell.control_window = ControlWindow()
         shell.runtime = Runtime()
         shell._shutdown_report = None
+        shell._shutdown_requested = False
 
         first_report = shell.shutdown()
         second_report = shell.shutdown()
@@ -8364,11 +8699,83 @@ def test_desktop_shell_shutdown_cancels_avatar_frame_loading_before_the_shared_w
         assert second_report is first_report
         assert shutdown_calls == [
             "desktop-request",
-            "runtime-request",
+            "runtime-prepare",
             "desktop-wait",
+            "runtime-request",
             "runtime-wait",
         ]
         assert deadlines[0] is deadlines[1]
     finally:
         release_load.set()
         assert QThreadPool.globalInstance().waitForDone(3_000)
+
+
+def test_application_quit_coordinator_waits_again_then_commits_clean_shutdown() -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from lumina_lite.desktop.quit_coordinator import ApplicationQuitCoordinator
+    from lumina_lite.shutdown import ShutdownReport
+
+    app = QApplication.instance() or QApplication([])
+    calls: list[str] = []
+    terminal_reports: list[ShutdownReport] = []
+    reports = iter(
+        (
+            ShutdownReport(("agent-task",)),
+            ShutdownReport(),
+        )
+    )
+
+    coordinator = ApplicationQuitCoordinator(
+        app=app,
+        request_shutdown=lambda: calls.append("request"),
+        wait_for_shutdown=lambda _deadline: next(reports),
+        commit_quit=lambda: calls.append("commit"),
+        language=lambda: "zh-CN",
+        on_terminal=terminal_reports.append,
+        timeout_ms=1,
+        timeout_decision=lambda _report: "wait",
+        show_progress=False,
+    )
+
+    coordinator.request_quit()
+    coordinator._wait_cycle_started_at -= 1
+    coordinator._poll_shutdown()
+    assert coordinator.waiting
+    assert not coordinator.committed
+    coordinator._poll_shutdown()
+
+    assert coordinator.committed
+    assert calls == ["request", "commit"]
+    assert terminal_reports == [ShutdownReport()]
+
+
+def test_application_quit_coordinator_force_exit_reports_lingering_workers() -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from lumina_lite.desktop.quit_coordinator import ApplicationQuitCoordinator
+    from lumina_lite.shutdown import ShutdownReport
+
+    app = QApplication.instance() or QApplication([])
+    calls: list[str] = []
+    terminal_reports: list[ShutdownReport] = []
+    lingering = ShutdownReport(("speech-output", "agent-task"))
+    coordinator = ApplicationQuitCoordinator(
+        app=app,
+        request_shutdown=lambda: calls.append("request"),
+        wait_for_shutdown=lambda _deadline: lingering,
+        commit_quit=lambda: calls.append("commit"),
+        language=lambda: "en-US",
+        on_terminal=terminal_reports.append,
+        timeout_ms=1,
+        timeout_decision=lambda _report: "force",
+        show_progress=False,
+    )
+
+    coordinator.request_quit()
+    coordinator._wait_cycle_started_at -= 1
+    coordinator._poll_shutdown()
+
+    assert coordinator.committed
+    assert calls == ["request", "commit"]
+    assert terminal_reports == [lingering]

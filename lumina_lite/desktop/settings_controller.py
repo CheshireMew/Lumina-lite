@@ -4,9 +4,10 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 from lumina_lite.companion.agent_account import AgentAccountStatus
+from lumina_lite.companion.runtime_contracts import SettingsRuntimePort
 from lumina_lite.config.models import AppConfig
 from lumina_lite.desktop.cli_catalog_service import CliCatalogService
 from lumina_lite.desktop.connection_service import ConnectionService
@@ -40,36 +41,13 @@ class SettingsSaveResult:
     sections: frozenset[str]
 
 
-class SettingsRuntime(Protocol):
-    @property
-    def config(self) -> AppConfig:
-        ...
-
-    def setup_snapshot(self) -> dict[str, object]:
-        ...
-
-    def role_state_snapshot(self) -> dict[str, object]:
-        ...
-
-    def apply_config_patch(
-        self, patch: dict[str, object], *, persist: bool = True
-    ) -> object:
-        ...
-
-    def clear_config_recovery_status(self) -> None:
-        ...
-
-    def agent_account_status(self) -> AgentAccountStatus:
-        ...
-
-
 class DesktopSettingsController:
     """Owns settings data, connection profiles, and option catalogs."""
 
     def __init__(
         self,
         *,
-        runtime: SettingsRuntime,
+        runtime: SettingsRuntimePort,
         translator: Callable[[], Translator],
         start_task: Callable[[str, Any, Any], None],
         is_task_running: Callable[[str], bool],

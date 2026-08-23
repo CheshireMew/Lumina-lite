@@ -36,6 +36,7 @@ from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.providers.registry import ProviderRegistry
 from tests.runtime_test_support import (
     TurnEnvelopeLLMProvider,
+    override_test_cli_process,
     request_and_wait_for_runtime_shutdown,
 )
 
@@ -83,16 +84,6 @@ def _agent_runtime(
     )
 
 
-def _override_test_cli_process(runtime: AgentRuntimeService, command: list[str]) -> None:
-    runtime._backend._command = lambda: list(command)  # type: ignore[method-assign]
-    if hasattr(runtime._backend, "_inspect_isolation"):
-        runtime._backend._inspect_isolation = lambda _executable: {  # type: ignore[method-assign]
-            "available": True,
-            "reason_code": "",
-            "detail": "",
-        }
-
-
 def test_action_executor_cancelled_command_token_cannot_spawn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -128,7 +119,11 @@ def test_external_cancel_between_prepare_and_run_has_no_side_effects(
         cli_id="claude_code",
         allow_shell=False,
     )
-    _override_test_cli_process(runtime, [sys.executable, str(script)])
+    override_test_cli_process(
+        runtime,
+        [sys.executable, str(script)],
+        create_workspace=False,
+    )
     token = runtime.prepare_execution()
     runtime.cancel()
 
@@ -177,7 +172,11 @@ def test_external_cancel_after_popen_terminates_and_next_run_starts(
         allow_shell=False,
     )
     (tmp_path / "workspace").mkdir()
-    _override_test_cli_process(runtime, [sys.executable, str(script)])
+    override_test_cli_process(
+        runtime,
+        [sys.executable, str(script)],
+        create_workspace=False,
+    )
     real_popen = subprocess.Popen
     spawned = threading.Event()
 

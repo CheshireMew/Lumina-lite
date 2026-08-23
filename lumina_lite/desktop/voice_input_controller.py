@@ -6,19 +6,19 @@ from typing import Protocol
 
 from PySide6.QtCore import QTimer
 
+from lumina_lite.companion.runtime_contracts import (
+    AvatarRuntimePort,
+    SpeechRuntimePort,
+)
 from lumina_lite.desktop.i18n import Translator
-from lumina_lite.desktop.workers import VoiceInputThread, VoiceWorkerRuntime
+from lumina_lite.desktop.workers import VoiceInputThread
 from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
 
 VOICE_TRANSCRIPT_QUEUE_MAX_ITEMS = 3
 
 
-class VoiceRuntime(VoiceWorkerRuntime, Protocol):
-    def cancel_stt(self) -> None:
-        ...
-
-    def return_avatar_idle(self) -> None:
-        ...
+class VoiceRuntime(SpeechRuntimePort, AvatarRuntimePort, Protocol):
+    pass
 
 
 class VoiceInputController:

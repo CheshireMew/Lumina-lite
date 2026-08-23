@@ -1,8 +1,59 @@
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
 from tests.runtime_test_support import *  # noqa: F403
+
+
+def _initialize_iteration_repository(root: Path) -> dict[str, object]:
+    from lumina_lite.tooling.repository_state import capture_repository_state
+
+    (root / ".gitignore").write_text("*.json\n*.md\nreports/\nartifacts/\n", encoding="utf-8")
+    (root / "repository-state.txt").write_text("initial\n", encoding="utf-8")
+    commands = (
+        ["git", "init", "--quiet"],
+        ["git", "add", ".gitignore", "repository-state.txt"],
+        [
+            "git",
+            "-c",
+            "user.name=Lumina Tests",
+            "-c",
+            "user.email=tests@lumina.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "initial test state",
+        ],
+    )
+    for command in commands:
+        completed = subprocess.run(
+            command,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=10,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+    return capture_repository_state(root)
+
+
+def _bind_iteration_report(
+    report: dict[str, object],
+    repository_state: dict[str, object],
+) -> dict[str, object]:
+    from lumina_lite.tooling.repository_state import ITERATION_SCHEMA_VERSION
+
+    return {
+        **report,
+        "schema_version": ITERATION_SCHEMA_VERSION,
+        "repository_state": repository_state,
+    }
 
 
 def test_iteration_artifact_loader_requires_a_bounded_json_object(
@@ -109,6 +160,7 @@ def test_project_iteration_service_runs_checks_outside_companion_runtime(tmp_pat
     assert "npm run iterate" in task["verification_commands"]
     assert "Suggested Steps" in task_markdown.read_text(encoding="utf-8")
 
+    _initialize_iteration_repository(tmp_path)
     artifacts = write_project_iteration_artifacts(result, output_dir=tmp_path / "artifacts", base_dir=tmp_path)
 
     assert artifacts["artifact_chain"]["ok"] is True
@@ -218,6 +270,7 @@ def test_project_iteration_report_stops_after_failure(tmp_path: Path) -> None:
     assert "### should_be_skipped" in markdown
     assert "Skipped because an earlier iteration check failed." in markdown
 
+    _initialize_iteration_repository(tmp_path)
     artifacts = write_project_iteration_artifacts(result, output_dir=tmp_path / "artifacts", base_dir=tmp_path)
     status = artifacts["iteration_status"]
 
@@ -486,6 +539,7 @@ def test_iteration_artifacts_round_trip_from_written_next_task(tmp_path: Path) -
     assert "Read the artifact." in active_markdown.read_text(encoding="utf-8")
 
 def test_iteration_artifact_chain_verifier_detects_tampering(tmp_path: Path) -> None:
+    repository_state = _initialize_iteration_repository(tmp_path)
     report = {
         "created_at": "2026-07-06T00:00:00+00:00",
         "goal": "Run checks",
@@ -509,6 +563,7 @@ def test_iteration_artifact_chain_verifier_detects_tampering(tmp_path: Path) -> 
             "next_actions": ["Stabilize the current worktree before starting a new implementation scope."],
         },
     }
+    report = _bind_iteration_report(report, repository_state)
     latest_path = tmp_path / "latest.json"
     latest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     next_task_json, _ = write_next_task(report, output_dir=tmp_path, source_report=latest_path)
@@ -537,6 +592,7 @@ def test_iteration_artifact_chain_verifier_detects_tampering(tmp_path: Path) -> 
     assert "stabilization_active_task_digest_mismatch" in chain_markdown.read_text(encoding="utf-8")
 
 def test_iteration_status_reads_current_handoff_without_rerunning_checks(tmp_path: Path) -> None:
+    repository_state = _initialize_iteration_repository(tmp_path)
     report = {
         "created_at": "2026-07-06T00:00:00+00:00",
         "goal": "Run checks",
@@ -560,6 +616,7 @@ def test_iteration_status_reads_current_handoff_without_rerunning_checks(tmp_pat
             "next_actions": ["Stabilize the current worktree before starting a new implementation scope."],
         },
     }
+    report = _bind_iteration_report(report, repository_state)
     latest_path = tmp_path / "latest.json"
     latest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     next_task_json, _ = write_next_task(report, output_dir=tmp_path, source_report=latest_path)
@@ -627,6 +684,7 @@ def test_iteration_status_reads_current_handoff_without_rerunning_checks(tmp_pat
     assert missing_chain_status["recommended_next_step"]["command"] == ["npm", "run", "iterate"]
 
 def test_iteration_status_marks_clean_next_scope_ready(tmp_path: Path) -> None:
+    repository_state = _initialize_iteration_repository(tmp_path)
     report = {
         "created_at": "2026-07-06T00:00:00+00:00",
         "goal": "Run checks",
@@ -646,6 +704,7 @@ def test_iteration_status_marks_clean_next_scope_ready(tmp_path: Path) -> None:
             "next_actions": ["Proceed to the next scoped Lumina Lite iteration."],
         },
     }
+    report = _bind_iteration_report(report, repository_state)
     latest_path = tmp_path / "latest.json"
     latest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     next_task_json, _ = write_next_task(report, output_dir=tmp_path, source_report=latest_path)
@@ -691,6 +750,7 @@ def test_iteration_status_marks_clean_next_scope_ready(tmp_path: Path) -> None:
 
 def test_iteration_status_advances_past_verified_deleted_legacy_item(tmp_path: Path) -> None:
     deleted_legacy_path = "lumina_lite/providers/" + "vis" + "ion/none.py"
+    repository_state = _initialize_iteration_repository(tmp_path)
     report = {
         "created_at": "2026-07-06T00:00:00+00:00",
         "goal": "Run checks",
@@ -709,6 +769,7 @@ def test_iteration_status_advances_past_verified_deleted_legacy_item(tmp_path: P
             "next_actions": ["Stabilize the current worktree before starting a new implementation scope."],
         },
     }
+    report = _bind_iteration_report(report, repository_state)
     latest_path = tmp_path / "latest.json"
     latest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     next_task_json, _ = write_next_task(report, output_dir=tmp_path, source_report=latest_path)
@@ -734,6 +795,7 @@ def test_iteration_status_advances_past_verified_deleted_legacy_item(tmp_path: P
 
 def test_iteration_status_advances_past_verified_companion_and_config_items(tmp_path: Path) -> None:
     deleted_legacy_path = "lumina_lite/providers/" + "vis" + "ion/none.py"
+    repository_state = _initialize_iteration_repository(tmp_path)
     report = {
         "created_at": "2026-07-06T00:00:00+00:00",
         "goal": "Run checks",
@@ -770,6 +832,7 @@ def test_iteration_status_advances_past_verified_companion_and_config_items(tmp_
             "next_actions": ["Stabilize the current worktree before starting a new implementation scope."],
         },
     }
+    report = _bind_iteration_report(report, repository_state)
     latest_path = tmp_path / "latest.json"
     latest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     next_task_json, _ = write_next_task(report, output_dir=tmp_path, source_report=latest_path)
@@ -788,6 +851,7 @@ def test_iteration_status_advances_past_verified_companion_and_config_items(tmp_
     assert status["next_stabilization_item"]["paths"] == ["lumina_lite/desktop/control_window.py"]
 
 def test_iteration_status_advances_past_verified_desktop_ui_and_memory_items(tmp_path: Path) -> None:
+    repository_state = _initialize_iteration_repository(tmp_path)
     report = {
         "created_at": "2026-07-06T00:00:00+00:00",
         "goal": "Run checks",
@@ -825,6 +889,7 @@ def test_iteration_status_advances_past_verified_desktop_ui_and_memory_items(tmp
             "next_actions": ["Stabilize the current worktree before starting a new implementation scope."],
         },
     }
+    report = _bind_iteration_report(report, repository_state)
     latest_path = tmp_path / "latest.json"
     latest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     next_task_json, _ = write_next_task(report, output_dir=tmp_path, source_report=latest_path)
@@ -843,6 +908,7 @@ def test_iteration_status_advances_past_verified_desktop_ui_and_memory_items(tmp
     assert status["next_stabilization_item"]["paths"] == ["lumina_lite/providers/registry.py"]
 
 def test_iteration_status_advances_past_verified_provider_and_tests_items(tmp_path: Path) -> None:
+    repository_state = _initialize_iteration_repository(tmp_path)
     report = {
         "created_at": "2026-07-06T00:00:00+00:00",
         "goal": "Run checks",
@@ -872,6 +938,7 @@ def test_iteration_status_advances_past_verified_provider_and_tests_items(tmp_pa
             "next_actions": ["Stabilize the current worktree before starting a new implementation scope."],
         },
     }
+    report = _bind_iteration_report(report, repository_state)
     latest_path = tmp_path / "latest.json"
     latest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     next_task_json, _ = write_next_task(report, output_dir=tmp_path, source_report=latest_path)
@@ -890,6 +957,7 @@ def test_iteration_status_advances_past_verified_provider_and_tests_items(tmp_pa
     assert status["next_stabilization_item"]["paths"] == ["scripts/run_lite_iteration_checks.py"]
 
 def test_iteration_status_advances_past_verified_tests_item(tmp_path: Path) -> None:
+    repository_state = _initialize_iteration_repository(tmp_path)
     report = {
         "created_at": "2026-07-06T00:00:00+00:00",
         "goal": "Run checks",
@@ -912,6 +980,7 @@ def test_iteration_status_advances_past_verified_tests_item(tmp_path: Path) -> N
             "next_actions": ["Stabilize the current worktree before starting a new implementation scope."],
         },
     }
+    report = _bind_iteration_report(report, repository_state)
     latest_path = tmp_path / "latest.json"
     latest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     next_task_json, _ = write_next_task(report, output_dir=tmp_path, source_report=latest_path)
@@ -930,6 +999,7 @@ def test_iteration_status_advances_past_verified_tests_item(tmp_path: Path) -> N
     assert status["next_stabilization_item"]["paths"] == ["scripts/run_lite_iteration_checks.py"]
 
 def test_iteration_status_advances_past_verified_scripts_and_project_meta_items(tmp_path: Path) -> None:
+    repository_state = _initialize_iteration_repository(tmp_path)
     report = {
         "created_at": "2026-07-06T00:00:00+00:00",
         "goal": "Run checks",
@@ -965,6 +1035,7 @@ def test_iteration_status_advances_past_verified_scripts_and_project_meta_items(
             "next_actions": ["Stabilize the current worktree before starting a new implementation scope."],
         },
     }
+    report = _bind_iteration_report(report, repository_state)
     latest_path = tmp_path / "latest.json"
     latest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     next_task_json, _ = write_next_task(report, output_dir=tmp_path, source_report=latest_path)
@@ -983,6 +1054,7 @@ def test_iteration_status_advances_past_verified_scripts_and_project_meta_items(
     assert status["next_stabilization_item"]["paths"] == ["README.md"]
 
 def test_iteration_status_verifies_docs_with_documentation_boundary_check(tmp_path: Path) -> None:
+    repository_state = _initialize_iteration_repository(tmp_path)
     report = {
         "created_at": "2026-07-06T00:00:00+00:00",
         "goal": "Run checks",
@@ -1002,6 +1074,7 @@ def test_iteration_status_verifies_docs_with_documentation_boundary_check(tmp_pa
             "next_actions": ["Stabilize the current worktree before starting a new implementation scope."],
         },
     }
+    report = _bind_iteration_report(report, repository_state)
     latest_path = tmp_path / "latest.json"
     latest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     next_task_json, _ = write_next_task(report, output_dir=tmp_path, source_report=latest_path)
@@ -1040,6 +1113,7 @@ def test_iteration_status_verifies_docs_with_documentation_boundary_check(tmp_pa
     assert "documentation_boundaries passed" in markdown
 
 def test_iteration_status_verifies_packaging_with_package_build_check(tmp_path: Path) -> None:
+    repository_state = _initialize_iteration_repository(tmp_path)
     report = {
         "created_at": "2026-07-06T00:00:00+00:00",
         "goal": "Run checks",
@@ -1062,6 +1136,7 @@ def test_iteration_status_verifies_packaging_with_package_build_check(tmp_path: 
             "next_actions": ["Stabilize the current worktree before starting a new implementation scope."],
         },
     }
+    report = _bind_iteration_report(report, repository_state)
     latest_path = tmp_path / "latest.json"
     latest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     next_task_json, _ = write_next_task(report, output_dir=tmp_path, source_report=latest_path)
@@ -1089,37 +1164,39 @@ def test_iteration_status_verifies_packaging_with_package_build_check(tmp_path: 
     assert status["next_stabilization_item"] == {}
 
 def test_iteration_controller_detects_stale_next_task(tmp_path: Path) -> None:
+    repository_state = _initialize_iteration_repository(tmp_path)
     latest = tmp_path / "latest.json"
     next_task_path = tmp_path / "next_task.json"
-    latest.write_text("{}", encoding="utf-8")
-    next_task = {"source_report": str(latest), "source_report_digest": json_digest({})}
+    report = _bind_iteration_report(
+        {"created_at": "2026-07-31T00:00:00+00:00", "ok": True, "checks": []},
+        repository_state,
+    )
+    latest.write_text(json.dumps(report), encoding="utf-8")
+    next_task = build_next_task(report, source_report=latest)
     next_task_path.write_text(json.dumps(next_task), encoding="utf-8")
-    os.utime(latest, (1000, 1000))
-    os.utime(next_task_path, (2000, 2000))
 
     fresh = inspect_next_task_freshness(next_task_path, next_task, base_dir=tmp_path)
 
     assert fresh["fresh"] is True
     assert fresh["issues"] == []
 
-    os.utime(latest, (3000, 3000))
+    (tmp_path / "repository-state.txt").write_text("changed after report\n", encoding="utf-8")
     stale = inspect_next_task_freshness(next_task_path, next_task, base_dir=tmp_path)
 
     assert stale["fresh"] is False
-    assert "next_task_older_than_latest_report" in stale["issues"]
-    assert "next_task_older_than_source_report" in stale["issues"]
+    assert "repository_state_changed" in stale["issues"]
 
 def test_iteration_controller_detects_next_task_from_different_latest_report(tmp_path: Path) -> None:
+    repository_state = _initialize_iteration_repository(tmp_path)
     latest = tmp_path / "latest.json"
     old_report = tmp_path / "old_latest.json"
     next_task_path = tmp_path / "next_task.json"
-    latest.write_text("{}", encoding="utf-8")
-    old_report.write_text("{}", encoding="utf-8")
-    next_task = {"source_report": str(old_report), "source_report_digest": json_digest({})}
+    current = _bind_iteration_report({"ok": True, "checks": []}, repository_state)
+    old = _bind_iteration_report({"ok": False, "checks": []}, repository_state)
+    latest.write_text(json.dumps(current), encoding="utf-8")
+    old_report.write_text(json.dumps(old), encoding="utf-8")
+    next_task = build_next_task(old, source_report=old_report)
     next_task_path.write_text(json.dumps(next_task), encoding="utf-8")
-    os.utime(latest, (1000, 1000))
-    os.utime(old_report, (1000, 1000))
-    os.utime(next_task_path, (2000, 2000))
 
     freshness = inspect_next_task_freshness(next_task_path, next_task, latest_report=latest, base_dir=tmp_path)
 
@@ -1127,21 +1204,44 @@ def test_iteration_controller_detects_next_task_from_different_latest_report(tmp
     assert "source_report_differs_from_latest" in freshness["issues"]
 
 def test_iteration_controller_detects_source_report_digest_mismatch(tmp_path: Path) -> None:
+    repository_state = _initialize_iteration_repository(tmp_path)
     latest = tmp_path / "latest.json"
     next_task_path = tmp_path / "next_task.json"
-    latest.write_text(json.dumps({"ok": True}), encoding="utf-8")
-    next_task = {
-        "source_report": str(latest),
-        "source_report_digest": json_digest({"ok": False}),
-    }
+    report = _bind_iteration_report({"ok": True, "checks": []}, repository_state)
+    latest.write_text(json.dumps(report), encoding="utf-8")
+    next_task = build_next_task(report, source_report=latest)
+    next_task["source_report_digest"] = json_digest({"ok": False})
     next_task_path.write_text(json.dumps(next_task), encoding="utf-8")
-    os.utime(latest, (1000, 1000))
-    os.utime(next_task_path, (2000, 2000))
 
     freshness = inspect_next_task_freshness(next_task_path, next_task, latest_report=latest, base_dir=tmp_path)
 
     assert freshness["fresh"] is False
     assert "source_report_digest_mismatch" in freshness["issues"]
+
+
+def test_iteration_controller_rejects_legacy_artifacts_without_repository_state(
+    tmp_path: Path,
+) -> None:
+    _initialize_iteration_repository(tmp_path)
+    latest = tmp_path / "latest.json"
+    next_task_path = tmp_path / "next_task.json"
+    latest.write_text("{}", encoding="utf-8")
+    next_task = {
+        "source_report": str(latest),
+        "source_report_digest": json_digest({}),
+    }
+    next_task_path.write_text(json.dumps(next_task), encoding="utf-8")
+
+    freshness = inspect_next_task_freshness(
+        next_task_path,
+        next_task,
+        latest_report=latest,
+        base_dir=tmp_path,
+    )
+
+    assert freshness["fresh"] is False
+    assert "next_task_schema_version_mismatch" in freshness["issues"]
+    assert "next_task_repository_state_missing" in freshness["issues"]
 
 def test_iteration_controller_groups_dirty_paths_and_writes_stabilization_report(tmp_path: Path) -> None:
     deleted_legacy_path = "lumina_lite/providers/" + "vis" + "ion/none.py"
@@ -1215,7 +1315,7 @@ def test_memory_service_does_not_extract_keywords_without_conversation_curator(t
     )
 
     context = CompanionContext("tester", "Tester", "yexi", "session")
-    memory.record_turn(
+    memory.turns.record_completed(
         context=context,
         user_message=message,
         assistant_message="我会把这个产品方向放在前面。",

@@ -16,6 +16,7 @@ from uuid import uuid4
 from lumina_lite.atomic_io import atomic_write_text
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
+from lumina_lite.memory.corruption import StorageCorruption
 from lumina_lite.memory.search_terms import extract_search_terms
 from lumina_lite.memory.storage_boundaries import (
     MAX_HISTORY_FILE_BYTES,
@@ -53,24 +54,8 @@ class HistoryStorageLimitError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class HistoryCorruption:
-    path: str
-    reason_code: str
-    line: int
-    observed_bytes: int = 0
-    limit_bytes: int = 0
-
-    def to_dict(self) -> dict[str, object]:
-        result: dict[str, object] = {
-            "path": self.path,
-            "reason_code": self.reason_code,
-            "line": self.line,
-        }
-        if self.observed_bytes:
-            result["observed_bytes"] = self.observed_bytes
-        if self.limit_bytes:
-            result["limit_bytes"] = self.limit_bytes
-        return result
+class HistoryCorruption(StorageCorruption):
+    pass
 
 
 @dataclass(frozen=True)
@@ -100,7 +85,7 @@ class _LocatedTurn:
     item: dict[str, Any]
 
 
-class MarkdownHistoryStore:
+class ConversationHistoryStore:
     """Segmented JSONL conversation history with bounded per-file reads."""
 
     def __init__(self, memory_root: Path) -> None:

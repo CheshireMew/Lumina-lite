@@ -4,15 +4,20 @@ from PySide6.QtCore import Property, QObject
 
 from lumina_lite.avatar.registry import AvatarResolution
 from lumina_lite.companion.events import EventType, RuntimeEvent
-from lumina_lite.companion.runtime import CompanionRuntime
+from lumina_lite.companion.runtime_contracts import DesktopRuntimePort
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.event_bridge import QtEventBridge
 from lumina_lite.desktop.qml_agent_bridge import QmlAgentBridge
 from lumina_lite.desktop.qml_avatar_bridge import QmlAvatarBridge
+from lumina_lite.desktop.qml_configuration_bridge import QmlConfigurationBridge
+from lumina_lite.desktop.qml_connections_bridge import QmlConnectionsBridge
 from lumina_lite.desktop.qml_conversation_bridge import QmlConversationBridge
 from lumina_lite.desktop.qml_memory_bridge import QmlMemoryBridge
 from lumina_lite.desktop.qml_settings_bridge import QmlSettingsBridge
+from lumina_lite.desktop.qml_setup_bridge import QmlSetupBridge
+from lumina_lite.desktop.qml_speech_bridge import QmlSpeechBridge
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
+from lumina_lite.desktop.settings_controller import DesktopSettingsController
 from lumina_lite.desktop.task_runner import DesktopTaskRunner
 from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
 
@@ -23,13 +28,12 @@ class QmlBridge(QObject):
     def __init__(
         self,
         *,
-        runtime: CompanionRuntime,
+        runtime: DesktopRuntimePort,
         playback: AvatarPlaybackController,
         avatar_resolution: AvatarResolution | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
-        self._runtime = runtime
         self._shutdown_requested = False
         self._task_runner = DesktopTaskRunner(
             lambda error: self._system.show_toast(
@@ -43,12 +47,47 @@ class QmlBridge(QObject):
             task_runner=self._task_runner,
             parent=self,
         )
+        self._settings_controller = DesktopSettingsController(
+            runtime=runtime,
+            translator=lambda: self._system.i18n,
+            start_task=self._task_runner.start,
+            is_task_running=self._task_runner.is_running,
+            emit_options_changed=self._emit_options_changed,
+        )
+        self._configuration = QmlConfigurationBridge(
+            runtime=runtime,
+            system=self._system,
+            task_runner=self._task_runner,
+            parent=self,
+        )
         self._settings = QmlSettingsBridge(
             runtime=runtime,
             system=self._system,
             task_runner=self._task_runner,
-            apply_config_changed=self._apply_config_changed,
+            controller=self._settings_controller,
+            configuration=self._configuration,
+            parent=self,
+        )
+        self._connections = QmlConnectionsBridge(
+            runtime=runtime,
+            system=self._system,
+            task_runner=self._task_runner,
+            controller=self._settings_controller,
+            configuration=self._configuration,
             refresh_capabilities=lambda: self._agent.refresh_capabilities(),
+            parent=self,
+        )
+        self._speech = QmlSpeechBridge(
+            runtime=runtime,
+            system=self._system,
+            task_runner=self._task_runner,
+            parent=self,
+        )
+        self._setup = QmlSetupBridge(
+            runtime=runtime,
+            system=self._system,
+            controller=self._settings_controller,
+            configuration=self._configuration,
             parent=self,
         )
         self._agent = QmlAgentBridge(
@@ -86,7 +125,7 @@ class QmlBridge(QObject):
         )
         self._event_bridge = QtEventBridge(self)
         self._event_bridge.event_received.connect(self.handle_event)
-        self._settings.load_catalogs()
+        self._settings_controller.load_catalogs()
 
     @Property(QObject, constant=True)
     def system(self) -> QmlSystemBridge:
@@ -107,6 +146,22 @@ class QmlBridge(QObject):
     @Property(QObject, constant=True)
     def settings(self) -> QmlSettingsBridge:
         return self._settings
+
+    @Property(QObject, constant=True)
+    def configuration(self) -> QmlConfigurationBridge:
+        return self._configuration
+
+    @Property(QObject, constant=True)
+    def connections(self) -> QmlConnectionsBridge:
+        return self._connections
+
+    @Property(QObject, constant=True)
+    def speech(self) -> QmlSpeechBridge:
+        return self._speech
+
+    @Property(QObject, constant=True)
+    def setup(self) -> QmlSetupBridge:
+        return self._setup
 
     @Property(QObject, constant=True)
     def memory(self) -> QmlMemoryBridge:
@@ -140,16 +195,22 @@ class QmlBridge(QObject):
             return
         self._shutdown_requested = True
         self._settings.request_shutdown()
+        self._connections.request_shutdown()
+        self._speech.request_shutdown()
+        self._configuration.request_shutdown()
+        self._settings_controller.request_shutdown()
         self._conversation.request_shutdown()
         self._agent.request_shutdown()
         self._memory.request_shutdown()
-        self._task_runner.request_shutdown()
 
     def wait_for_shutdown(self, deadline: ShutdownDeadline) -> ShutdownReport:
         reports = [
             self._conversation.wait_for_shutdown(deadline),
             self._agent.wait_for_shutdown(deadline),
+            self._configuration.wait_for_shutdown(deadline),
         ]
+        if reports[-1].ok:
+            self._task_runner.request_shutdown()
         if not self._task_runner.wait_for_done(
             deadline.remaining_milliseconds()
         ):
@@ -159,7 +220,15 @@ class QmlBridge(QObject):
     def _apply_config_changed(self, sections: set[str]) -> None:
         self._system.handle_config_changed(sections)
         self._settings.handle_config_changed(sections)
+        self._connections.handle_config_changed(sections)
+        self._speech.handle_config_changed(sections)
+        self._setup.handle_config_changed(sections)
         self._agent.handle_config_changed(sections)
         self._avatar.handle_config_changed(sections)
         self._conversation.handle_config_changed(sections)
         self._memory.handle_config_changed(sections)
+
+    def _emit_options_changed(self) -> None:
+        self._settings.notify_options_changed()
+        self._connections.notify_options_changed()
+        self._setup.notify_options_changed()

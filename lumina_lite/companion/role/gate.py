@@ -412,10 +412,20 @@ def _parse_task_control(
     if not isinstance(value, dict):
         raise TurnEnvelopeError("task_control_route_requires_control")
     action = _bounded_text(value.get("action"), limit=40).lower()
-    if action not in {"status", "cancel", "follow_up", "respond_permission"}:
+    if action not in {
+        "status",
+        "cancel",
+        "follow_up",
+        "respond_permission",
+        "revise",
+    }:
         raise TurnEnvelopeError("unsupported_task_control_action")
     task_id = _bounded_text(value.get("task_id"), limit=120)
     permission_answer = _bounded_text(value.get("permission_answer"), limit=200)
+    revision_instruction = _bounded_text(
+        value.get("revision_instruction"),
+        limit=8_000,
+    )
     follow_up_task = None
     if action == "follow_up":
         follow_up_task = _parse_task_brief(
@@ -426,10 +436,13 @@ def _parse_task_control(
             raise TurnEnvelopeError("follow_up_task_has_missing_inputs")
     if action == "respond_permission" and not permission_answer:
         raise TurnEnvelopeError("permission_answer_required")
+    if action == "revise" and not revision_instruction:
+        raise TurnEnvelopeError("revision_instruction_required")
     return TaskControl(
         action=action,
         task_id=task_id,
         permission_answer=permission_answer,
+        revision_instruction=revision_instruction,
         follow_up_task=follow_up_task,
     )
 

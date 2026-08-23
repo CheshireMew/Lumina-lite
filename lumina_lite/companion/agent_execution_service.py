@@ -130,7 +130,8 @@ class AgentExecutionService:
             {
                 "task_id": task_id,
                 "goal": request.goal,
-                "index": 1,
+                "index": 2,
+                "step_id": "execution",
                 "tool": result.tool,
                 "summary": result.summary,
                 "ok": result.ok,
@@ -153,25 +154,29 @@ class AgentExecutionService:
         summary: str,
         task_id: str,
     ) -> None:
+        plan = self._plan_payload(request, summary, task_id)
+        raw_steps = plan.get("steps")
+        steps = raw_steps if isinstance(raw_steps, list) else []
         self._events.publish(
             EventType.AGENT_TASK_STARTED,
             {
                 "task_id": task_id,
                 "goal": request.goal,
-                "step_count": 1,
+                "step_count": len(steps),
                 "status": "running",
             },
         )
         self._events.publish(
             EventType.AGENT_TASK_PLAN_CREATED,
-            self._plan_payload(request, summary, task_id),
+            plan,
         )
         self._events.publish(
             EventType.AGENT_STEP_STARTED,
             {
                 "task_id": task_id,
                 "goal": request.goal,
-                "index": 1,
+                "index": 2,
+                "step_id": "execution",
                 "tool": self._engine,
                 "risk": "medium",
                 "summary": summary,
@@ -232,7 +237,7 @@ class AgentExecutionService:
                     if task_result.interrupted
                     else "completed" if task_result.ok else "failed"
                 ),
-                "completed_steps": 1 if task_result.ok else 0,
+                "completed_steps": 3 if task_result.ok else 1,
                 "failed_steps": 0 if task_result.ok else 1,
                 "artifacts": [
                     artifact.to_dict() for artifact in task_result.artifacts

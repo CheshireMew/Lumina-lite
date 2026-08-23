@@ -6,7 +6,7 @@
 
 - Markdown Memory v3 是长期事实唯一真源。
 - `RoleStateStore` 的 `memory/role/state.md` 是成长人格和关系状态唯一真源。
-- `AgentTaskStore` 是任务生命周期、结果和重启恢复唯一真源。
+- Lumina CLI 任务以其后台服务的 SQLite 事件记录为唯一真源，Lite 的 `LuminaCliTaskManager` 只维护运行中的内存投影；其他外部 CLI 任务由 `AgentTaskStore` 持久化。同一个任务始终只有一个所有者，不会在两套存储中重复维护。
 - `avatar_id` 只表示形象。更换形象或显示名称不会更换人格、关系和记忆。
 - 执行 CLI 只接收 `TaskBrief`、当前消息和与执行有关的工作区指令或产物偏好。
 
@@ -53,4 +53,4 @@ RoleHarness 不在单轮回复中学习人格。唯一的 `ConversationCurator` 
 - slash 命令是 Runtime 的系统通知，不伪装成角色台词，不进入 TTS 或人格学习。
 - `ConversationCurator` 是后台批处理，不属于可见回复调用次数。
 
-实现位于 `lumina_lite/companion/role/`、`lumina_lite/memory/conversation_curator.py` 和 `lumina_lite/companion/agent_task_store.py`。
+实现位于 `lumina_lite/companion/role/`、`lumina_lite/memory/conversation_curator.py`、`lumina_lite/companion/lumina_cli_task_manager.py` 和 `lumina_lite/companion/agent_task_store.py`。

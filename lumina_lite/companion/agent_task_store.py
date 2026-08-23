@@ -18,6 +18,13 @@ from lumina_lite.atomic_io import (
     durable_append_text,
 )
 from lumina_lite.companion.agent_models import MAX_AGENT_TASK_ID_CHARS
+from lumina_lite.companion.agent_task_contract import (
+    TASK_RECORD_SCHEMA_VERSION,
+    normalize_task_plan,
+    normalize_task_sources,
+    normalize_verification_receipt,
+    task_phase_code,
+)
 from lumina_lite.companion.task_brief import (
     MAX_TASK_GOAL_CHARS,
     TaskBriefValidationError,
@@ -35,7 +42,8 @@ MAX_AGENT_TASK_RECORD_BYTES = 2 * MIB
 MAX_AGENT_TASK_INDEX_BYTES = 64 * 1024
 MAX_AGENT_TASK_AUDIT_BYTES = 16 * MIB
 MAX_TERMINAL_TASK_CACHE_RECORDS = 128
-MAX_TASK_STAGE_CHARS = 1_024
+TASK_METADATA_INDEX_VERSION = 2
+MAX_TASK_PHASE_CODE_CHARS = 64
 MAX_TASK_DETAIL_CHARS = 32_000
 MAX_TASK_RESULT_CHARS = 64_000
 MAX_TASK_PATH_CHARS = 4_096
@@ -45,6 +53,7 @@ MAX_PERMISSION_OPTION_CHARS = 512
 
 _TASK_RECORD_FIELDS = frozenset(
     {
+        "schema_version",
         "task_id",
         "retry_of",
         "origin_turn_id",
@@ -54,13 +63,16 @@ _TASK_RECORD_FIELDS = frozenset(
         "cli_id",
         "permission_mode",
         "status",
-        "stage",
+        "phase_code",
         "detail",
         "timestamps",
         "result_summary",
         "error",
         "presentation_error",
         "artifacts",
+        "plan",
+        "sources",
+        "verification",
         "execution_ok",
         "cancel_requested",
         "permission_question_id",
@@ -88,6 +100,7 @@ _METADATA_INDEX_FIELDS = frozenset(
 _RECORD_STAMP_FIELDS = frozenset({"mtime_ns", "ctime_ns", "size"})
 _TASK_SUMMARY_FIELDS = frozenset(
     {
+        "schema_version",
         "task_id",
         "retry_of",
         "goal",
@@ -95,7 +108,7 @@ _TASK_SUMMARY_FIELDS = frozenset(
         "cli_id",
         "permission_mode",
         "status",
-        "stage",
+        "phase_code",
         "detail",
         "timestamps",
         "result_summary",
@@ -261,12 +274,13 @@ class AgentTaskStore:
                     (previous_summary or {}).get("status") or ""
                 ),
                 "to_status": str(normalized.get("status") or ""),
-                "stage": str(normalized.get("stage") or ""),
+                "phase_code": str(normalized.get("phase_code") or ""),
             }
             lifecycle_changed = (
                 previous_summary is None
                 or previous_summary.get("status") != normalized.get("status")
-                or previous_summary.get("stage") != normalized.get("stage")
+                or previous_summary.get("phase_code")
+                != normalized.get("phase_code")
             )
             if not lifecycle_changed:
                 return normalized
@@ -430,15 +444,10 @@ class AgentTaskStore:
                 recovered_status = (
                     "completed" if execution_ok is True else "failed"
                 )
-                recovered_stage = (
-                    "执行已完成，结果回复曾中断"
-                    if execution_ok is True
-                    else "执行已结束，结果回复曾中断"
-                )
                 record.update(
                     {
                         "status": recovered_status,
-                        "stage": recovered_stage,
+                        "phase_code": recovered_status,
                         "presentation_error": (
                             "应用在任务收尾阶段退出；实际任务不会自动重试，"
                             "请查看会话历史和授权文件夹确认结果。"
@@ -454,7 +463,7 @@ class AgentTaskStore:
             record.update(
                 {
                     "status": "interrupted",
-                    "stage": "应用异常退出，任务已中断",
+                    "phase_code": "interrupted",
                     "error": "任务在应用退出时尚未结束；为避免重复副作用，不会自动重试。",
                     "permission_question_id": "",
                     "permission_options": [],
@@ -486,12 +495,21 @@ class AgentTaskStore:
             raise AgentTaskRecordError("record_is_not_valid_utf8_json") from exc
         if not isinstance(value, dict):
             raise AgentTaskRecordError("record_root_must_be_object")
-        record = _normalize_record(value)
+        migrated_value, migrated = _migrate_record_payload(value)
+        record = _normalize_record(migrated_value)
         if str(record["task_id"]) != path.stem:
             raise AgentTaskRecordError(
                 "record_task_id_does_not_match_filename",
                 related_task_ids=(str(record["task_id"]),),
             )
+        if migrated:
+            try:
+                atomic_write_json(path, record)
+            except OSError as exc:
+                raise AgentTaskRecordError(
+                    "task_record_migration_write_failed:"
+                    f"{type(exc).__name__}"
+                ) from exc
         return record
 
     def _load_metadata(self) -> None:
@@ -581,7 +599,7 @@ class AgentTaskStore:
                 return None
             if set(value) != _METADATA_INDEX_FIELDS:
                 return None
-            if value.get("version") != 1:
+            if value.get("version") != TASK_METADATA_INDEX_VERSION:
                 return None
             task_id = value.get("task_id")
             if not isinstance(task_id, str) or task_id != record_path.stem:
@@ -624,7 +642,7 @@ class AgentTaskStore:
         metadata: _TaskRecordMetadata,
     ) -> None:
         payload = {
-            "version": 1,
+            "version": TASK_METADATA_INDEX_VERSION,
             "task_id": metadata.task_id,
             "record_stamp": metadata.stamp.to_dict(),
             "summary": metadata.summary,
@@ -709,6 +727,23 @@ class AgentTaskStore:
         return archive
 
 
+def _migrate_record_payload(
+    value: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    version = value.get("schema_version")
+    if version == TASK_RECORD_SCHEMA_VERSION:
+        return value, False
+    if version not in {None, 1}:
+        raise AgentTaskRecordError(
+            f"unsupported_task_record_schema:{version}"
+        )
+    migrated = dict(value)
+    migrated.pop("stage", None)
+    migrated["schema_version"] = TASK_RECORD_SCHEMA_VERSION
+    migrated["phase_code"] = task_phase_code(migrated.get("status"))
+    return migrated, True
+
+
 def _normalize_record(value: dict[str, Any]) -> dict[str, object]:
     unknown = sorted(str(key) for key in value if key not in _TASK_RECORD_FIELDS)
     if unknown:
@@ -763,7 +798,23 @@ def _normalize_record(value: dict[str, Any]) -> dict[str, object]:
     )
     if retry_of:
         _validate_task_id(retry_of)
+    schema_version = value.get("schema_version")
+    if schema_version != TASK_RECORD_SCHEMA_VERSION:
+        raise AgentTaskRecordError(
+            f"invalid_task_record_schema:{schema_version}"
+        )
+    phase_code = _text_field(
+        value,
+        "phase_code",
+        required=True,
+        limit=MAX_TASK_PHASE_CODE_CHARS,
+    )
+    if phase_code != task_phase_code(status):
+        raise AgentTaskRecordError(
+            f"invalid_task_phase_code:{status}:{phase_code}"
+        )
     return {
+        "schema_version": TASK_RECORD_SCHEMA_VERSION,
         "task_id": task_id,
         "retry_of": retry_of,
         "origin_turn_id": _text_field(value, "origin_turn_id", limit=256),
@@ -783,11 +834,7 @@ def _normalize_record(value: dict[str, Any]) -> dict[str, object]:
             limit=128,
         ),
         "status": status,
-        "stage": _text_field(
-            value,
-            "stage",
-            limit=MAX_TASK_STAGE_CHARS,
-        ),
+        "phase_code": phase_code,
         "detail": _text_field(
             value,
             "detail",
@@ -810,6 +857,11 @@ def _normalize_record(value: dict[str, Any]) -> dict[str, object]:
             limit=MAX_TASK_DETAIL_CHARS,
         ),
         "artifacts": artifacts,
+        "plan": normalize_task_plan(value.get("plan")),
+        "sources": normalize_task_sources(value.get("sources")),
+        "verification": normalize_verification_receipt(
+            value.get("verification")
+        ),
         "execution_ok": _nullable_bool_field(value, "execution_ok"),
         "cancel_requested": _bool_field(value, "cancel_requested"),
         "permission_question_id": _text_field(
@@ -829,6 +881,7 @@ def _record_summary(record: dict[str, object]) -> dict[str, object]:
     return {
         name: record[name]
         for name in (
+            "schema_version",
             "task_id",
             "retry_of",
             "goal",
@@ -836,7 +889,7 @@ def _record_summary(record: dict[str, object]) -> dict[str, object]:
             "cli_id",
             "permission_mode",
             "status",
-            "stage",
+            "phase_code",
             "detail",
             "timestamps",
             "result_summary",

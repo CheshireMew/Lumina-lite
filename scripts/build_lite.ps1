@@ -7,38 +7,55 @@ $dist = Join-Path $root "dist_lite"
 $work = Join-Path $root "build_lite"
 $pyinstallerCache = Join-Path $root ".pyinstaller-cache"
 $qtAllowlistPath = Join-Path $root "lumina_lite/packaging/qt_runtime_allowlist.json"
+$requirements = Join-Path $root "requirements-lite.txt"
 $luminaCliVerifier = Join-Path $root "scripts/verify_lumina_cli_runtime.ps1"
 $luminaCliBundleRoot = $env:LUMINA_CLI_BUNDLE_ROOT
 $resolvedRoot = [IO.Path]::GetFullPath($root).TrimEnd([IO.Path]::DirectorySeparatorChar)
-
-if ([string]::IsNullOrWhiteSpace($luminaCliBundleRoot)) {
-    throw "Set LUMINA_CLI_BUNDLE_ROOT to a verified Lumina CLI runtime bundle before packaging Lite."
+$storageRunId = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-$PID"
+$storagePython = if (Test-Path -LiteralPath $venvPython -PathType Leaf) {
+    $venvPython
+} else {
+    (Get-Command python -ErrorAction Stop).Source
 }
-$luminaCliBundleRoot = [IO.Path]::GetFullPath($luminaCliBundleRoot)
-& $luminaCliVerifier -BundleRoot $luminaCliBundleRoot
-$env:LUMINA_CLI_BUNDLE_ROOT = $luminaCliBundleRoot
+$storageStarted = $false
 
-if (!(Test-Path $venvPython)) {
-    powershell -ExecutionPolicy Bypass -File (Join-Path $root "scripts/setup_lite_env.ps1")
+& $storagePython -m lumina_lite.tooling.build_storage preflight `
+    --workspace-root $root `
+    --run-id $storageRunId
+if ($LASTEXITCODE -ne 0) {
+    throw "Build storage preflight blocked packaging. Review outputs/storage/build-runs/$storageRunId.json."
 }
+$storageStarted = $true
 
-$existingOutputs = @($dist, $work, $pyinstallerCache) | Where-Object { Test-Path -LiteralPath $_ }
-if ($existingOutputs.Count -gt 0) {
-    $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
-    $archiveRoot = Join-Path $root "archive/builds/$timestamp"
-    New-Item -ItemType Directory -Force -Path $archiveRoot | Out-Null
-    foreach ($outputPath in $existingOutputs) {
-        $resolvedOutput = [IO.Path]::GetFullPath($outputPath)
-        if (!$resolvedOutput.StartsWith($resolvedRoot + [IO.Path]::DirectorySeparatorChar)) {
-            throw "Refusing to archive build output outside workspace: $resolvedOutput"
-        }
-        Move-Item -LiteralPath $resolvedOutput -Destination $archiveRoot
+try {
+    if ([string]::IsNullOrWhiteSpace($luminaCliBundleRoot)) {
+        throw "Set LUMINA_CLI_BUNDLE_ROOT to a verified Lumina CLI runtime bundle before packaging Lite."
     }
-    Write-Host "Previous build outputs archived: $archiveRoot"
-}
+    $luminaCliBundleRoot = [IO.Path]::GetFullPath($luminaCliBundleRoot)
+    & $luminaCliVerifier -BundleRoot $luminaCliBundleRoot
+    $env:LUMINA_CLI_BUNDLE_ROOT = $luminaCliBundleRoot
 
-New-Item -ItemType Directory -Force -Path $pyinstallerCache | Out-Null
-$env:PYINSTALLER_CONFIG_DIR = $pyinstallerCache
+    if (!(Test-Path $venvPython)) {
+        powershell -ExecutionPolicy Bypass -File (Join-Path $root "scripts/setup_lite_env.ps1")
+    }
+
+    $existingOutputs = @($dist, $work, $pyinstallerCache) | Where-Object { Test-Path -LiteralPath $_ }
+    if ($existingOutputs.Count -gt 0) {
+        $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
+        $archiveRoot = Join-Path $root "archive/builds/$timestamp"
+        New-Item -ItemType Directory -Force -Path $archiveRoot | Out-Null
+        foreach ($outputPath in $existingOutputs) {
+            $resolvedOutput = [IO.Path]::GetFullPath($outputPath)
+            if (!$resolvedOutput.StartsWith($resolvedRoot + [IO.Path]::DirectorySeparatorChar)) {
+                throw "Refusing to archive build output outside workspace: $resolvedOutput"
+            }
+            Move-Item -LiteralPath $resolvedOutput -Destination $archiveRoot
+        }
+        Write-Host "Previous build outputs archived: $archiveRoot"
+    }
+
+    New-Item -ItemType Directory -Force -Path $pyinstallerCache | Out-Null
+    $env:PYINSTALLER_CONFIG_DIR = $pyinstallerCache
 
 & $venvPython -m PyInstaller --noconfirm --distpath $dist --workpath $work $spec
 if ($LASTEXITCODE -ne 0) {
@@ -46,6 +63,28 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $package = Join-Path $dist "LuminaLite"
+$releaseNoticeFiles = @(
+    "LICENSE",
+    "LICENSING.md",
+    "ASSET-LICENSE.md",
+    "THIRD_PARTY_NOTICES.md"
+)
+foreach ($noticeName in $releaseNoticeFiles) {
+    $noticeSource = Join-Path $root $noticeName
+    if (!(Test-Path -LiteralPath $noticeSource -PathType Leaf)) {
+        throw "Release notice not found: $noticeSource"
+    }
+    Copy-Item -LiteralPath $noticeSource -Destination (Join-Path $package $noticeName)
+}
+$packagedLuminaCliRoot = Join-Path $package "_internal/lumina-cli"
+& $venvPython -m lumina_lite.tooling.third_party_notices `
+    --requirements $requirements `
+    --output-root $package `
+    --notice (Join-Path $root "THIRD_PARTY_NOTICES.md") `
+    --embedded-runtime-root $packagedLuminaCliRoot
+if ($LASTEXITCODE -ne 0) {
+    throw "Third-party license inventory generation failed with exit code $LASTEXITCODE"
+}
 $packageFiles = @(Get-ChildItem -LiteralPath $package -Recurse -File)
 $packageBytes = ($packageFiles | Measure-Object -Property Length -Sum).Sum
 $packageMegabytes = [math]::Round($packageBytes / 1MB, 2)
@@ -93,7 +132,6 @@ $executable = Join-Path $package "LuminaLite.exe"
 if (!(Test-Path -LiteralPath $executable -PathType Leaf)) {
     throw "Packaged executable not found: $executable"
 }
-$packagedLuminaCliRoot = Join-Path $package "_internal/lumina-cli"
 & $luminaCliVerifier -BundleRoot $packagedLuminaCliRoot
 
 $smokeRoot = Join-Path $work "packaged-smoke"
@@ -142,6 +180,25 @@ try {
     $env:LUMINA_LITE_CONFIG_PATH = $previousConfigPath
 }
 
-Write-Host "Lumina Lite package created: $package"
-Write-Host "Package size: $packageMegabytes MB ($($packageFiles.Count) files)"
-Write-Host "Packaged smoke test passed: $executable"
+    & $storagePython -m lumina_lite.tooling.build_storage finalize `
+        --workspace-root $root `
+        --run-id $storageRunId `
+        --status completed
+    if ($LASTEXITCODE -ne 0) {
+        throw "Build storage finalization failed for run $storageRunId."
+    }
+
+    Write-Host "Lumina Lite package created: $package"
+    Write-Host "Package size: $packageMegabytes MB ($($packageFiles.Count) files)"
+    Write-Host "Packaged smoke test passed: $executable"
+} catch {
+    if ($storageStarted) {
+        $failureMessage = $_.Exception.Message
+        & $storagePython -m lumina_lite.tooling.build_storage finalize `
+            --workspace-root $root `
+            --run-id $storageRunId `
+            --status failed `
+            --failure $failureMessage
+    }
+    throw
+}

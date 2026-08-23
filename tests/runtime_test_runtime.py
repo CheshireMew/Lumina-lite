@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sys
 
 import pytest
@@ -63,7 +64,7 @@ def test_role_evidence_never_promotes_assistant_history_to_fact(tmp_path: Path) 
         content="用户正在开发 Lumina Lite。",
         source="control_window",
     )
-    memory.record_turn(
+    memory.turns.record_completed(
         context=CompanionContext(
             user_id="tester",
             user_name="Tester",
@@ -1334,6 +1335,8 @@ def test_turn_token_cancelled_before_worker_submit_never_calls_llm(tmp_path: Pat
 
     class CountingLLM:
         provider_id = "counting"
+        context_window_tokens = DEFAULT_CONTEXT_WINDOW_TOKENS
+        max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS
 
         def __init__(self) -> None:
             self.calls = 0
@@ -1391,6 +1394,8 @@ def test_runtime_avatar_switch_keeps_director_and_rebuilds_role_identity(
 
     class PromptCaptureLLM:
         provider_id = "prompt_capture"
+        context_window_tokens = DEFAULT_CONTEXT_WINDOW_TOKENS
+        max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS
 
         def __init__(self) -> None:
             self.identity_names: list[str] = []
@@ -1556,8 +1561,8 @@ def test_normal_runtime_turn_writes_terminal_state_only_once(
         avatar_director=AvatarDirector(events),
     )
     counts = {"complete": 0, "fail": 0, "interrupt": 0}
-    original_complete = memory._history.complete_turn
-    original_fail = memory._history.fail_turn
+    original_complete = memory.turns._history.complete_turn
+    original_fail = memory.turns._history.fail_turn
 
     def counted_complete(*args, **kwargs):
         counts["complete"] += 1
@@ -1568,8 +1573,8 @@ def test_normal_runtime_turn_writes_terminal_state_only_once(
         counts["interrupt" if status == "interrupted" else "fail"] += 1
         return original_fail(*args, **kwargs)
 
-    monkeypatch.setattr(memory._history, "complete_turn", counted_complete)
-    monkeypatch.setattr(memory._history, "fail_turn", counted_fail)
+    monkeypatch.setattr(memory.turns._history, "complete_turn", counted_complete)
+    monkeypatch.setattr(memory.turns._history, "fail_turn", counted_fail)
     try:
         runtime.submit_user_text("只做一次终态写入。")
     finally:
@@ -1611,8 +1616,8 @@ def test_turn_begin_failure_rejects_and_returns_original_message(
         avatar_director=AvatarDirector(events),
     )
     monkeypatch.setattr(
-        memory,
-        "begin_turn",
+        memory.turns,
+        "begin",
         lambda **_kwargs: (_ for _ in ()).throw(OSError("history unavailable")),
     )
     original_message = "这条原文必须回到输入框。"
@@ -1674,14 +1679,14 @@ def test_terminal_storage_failure_still_publishes_error_and_restart_recovers(
         avatar_director=AvatarDirector(events),
     )
     monkeypatch.setattr(
-        memory._history,
+        memory.turns._history,
         "complete_turn",
         lambda *_args, **_kwargs: (
             _ for _ in ()
         ).throw(OSError("complete unavailable")),
     )
     monkeypatch.setattr(
-        memory._history,
+        memory.turns._history,
         "fail_turn",
         lambda *_args, **_kwargs: (
             _ for _ in ()
@@ -1905,6 +1910,8 @@ def test_runtime_only_blocks_config_that_replaces_active_turn_services(
 ) -> None:
     class BlockingLLM:
         provider_id = "blocking"
+        context_window_tokens = DEFAULT_CONTEXT_WINDOW_TOKENS
+        max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS
 
         def __init__(self) -> None:
             self.started = threading.Event()
@@ -2553,6 +2560,13 @@ def test_default_lite_checks_include_desktop_smoke() -> None:
     ]
     docs_check = checks["documentation_boundaries"]
     assert docs_check.action.arguments["success_exit_codes"] == [1]
+    old_runtime_pattern = checks["no_old_multimodal_runtime"].action.arguments[
+        "command"
+    ][2]
+    assert re.search(old_runtime_pattern, "revision") is None
+    assert re.search(old_runtime_pattern, "chat_verification_revision") is None
+    assert re.search(old_runtime_pattern, "vis" + "ion") is not None
+    assert re.search(old_runtime_pattern, "None" + "Vis" + "ionProvider") is not None
 
 def test_runtime_reports_llm_error_without_raising(tmp_path: Path) -> None:
     config = AppConfig(
@@ -2629,7 +2643,7 @@ def test_unfinished_turn_is_recovered_as_interrupted_from_markdown_source(
         recent_turn_limit=20,
     )
 
-    assert first.begin_turn(context=context, user_message="这条输入不能丢") == context.turn_id
+    assert first.turns.begin(context=context, user_message="这条输入不能丢") == context.turn_id
 
     restarted = MemoryService(
         store=MarkdownMemoryStore(memory_root),
@@ -2661,7 +2675,7 @@ def test_memory_service_construction_never_masquerades_as_application_restart(
         event_bus=EventBus(),
         recent_turn_limit=20,
     )
-    active.begin_turn(context=context, user_message="这个回合仍在运行")
+    active.turns.begin(context=context, user_message="这个回合仍在运行")
 
     hot_candidate = MemoryService(
         store=MarkdownMemoryStore(memory_root),
@@ -2671,7 +2685,7 @@ def test_memory_service_construction_never_masquerades_as_application_restart(
 
     assert hot_candidate.recovered_turn_ids == ()
     assert hot_candidate.list_recent_turns(1)[0]["status"] == "pending"
-    assert active.complete_turn(context.turn_id, "正常完成") is True
+    assert active.turns.complete(context.turn_id, "正常完成") is True
     assert hot_candidate.list_recent_turns(1)[0]["status"] == "completed"
 
 
@@ -2707,7 +2721,7 @@ def test_persisted_timestamps_remain_monotonic_after_restart_and_clock_rollback(
         event_bus=EventBus(),
         recent_turn_limit=20,
     )
-    restarted.record_turn(
+    restarted.turns.record_completed(
         context=CompanionContext(
             user_id="tester",
             user_name="Tester",

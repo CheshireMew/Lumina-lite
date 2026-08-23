@@ -4,13 +4,17 @@ from collections.abc import Iterator
 
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextPack
+from lumina_lite.config.defaults import (
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+)
 from lumina_lite.providers.types import ProviderRequestError
 
 
 class UnavailableLLMProvider:
     provider_id = "unavailable"
-    context_window_tokens = 16_384
-    max_output_tokens = 2_048
+    context_window_tokens = DEFAULT_CONTEXT_WINDOW_TOKENS
+    max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS
 
     def __init__(self, reason: str) -> None:
         self.unavailable_reason = reason.strip() or "The selected chat connection is unavailable."

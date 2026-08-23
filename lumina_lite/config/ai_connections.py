@@ -5,7 +5,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from lumina_lite.config.defaults import (
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MODEL_PROFILE,
+)
 from lumina_lite.config.models import AiSection, CliProviderConfig, ModelProviderProfile
+from lumina_lite.config.schema import profile_token_budgets_valid
 
 LLM_API_KEY_ENV = "LUMINA_LITE_LLM_API_KEY"
 LLM_API_KEY_PROFILE_ENV = "LUMINA_LITE_LLM_PROFILE_ID"
@@ -20,11 +26,11 @@ class ProviderDefinition:
     name: str
     chat_endpoint: str = ""
     chat_model: str = ""
-    context_window_tokens: int = 16_384
-    max_output_tokens: int = 2_048
+    context_window_tokens: int = DEFAULT_CONTEXT_WINDOW_TOKENS
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     openai_base_url: str = ""
     anthropic_base_url: str = ""
-    execution_api: str = "openai-completions"
+    execution_api: str = str(DEFAULT_MODEL_PROFILE["execution_api"])
     execution_model: str = ""
     heavy_model: str = ""
     balanced_model: str = ""
@@ -77,8 +83,8 @@ class ResolvedChatConnection:
     api_key: str = field(default="", repr=False)
     credential_source: str = "none"
     streaming: bool = True
-    context_window_tokens: int = 16_384
-    max_output_tokens: int = 2_048
+    context_window_tokens: int = DEFAULT_CONTEXT_WINDOW_TOKENS
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     available: bool = False
     reason: str = ""
     reason_code: str = ""
@@ -104,15 +110,6 @@ class ResolvedCliConnection:
 
 
 PROVIDER_DEFINITIONS: tuple[ProviderDefinition, ...] = (
-    ProviderDefinition(
-        provider_id="pollinations",
-        name="Pollinations",
-        chat_endpoint="https://text.pollinations.ai/openai",
-        chat_model="openai",
-        note="内置匿名免密聊天入口，无需 API Key。",
-        chat_streaming=False,
-        chat_requires_api_key=False,
-    ),
     ProviderDefinition(
         provider_id="echo",
         name="Echo（本地测试）",
@@ -237,6 +234,15 @@ PROVIDER_DEFINITIONS: tuple[ProviderDefinition, ...] = (
         auth_url="https://console.bce.baidu.com/qianfan/ais/console/applicationConsole/application",
     ),
     ProviderDefinition(
+        provider_id="ollama",
+        name="Ollama（本地）",
+        chat_endpoint="http://127.0.0.1:11434/v1/chat/completions",
+        chat_model="",
+        note="复用 Ollama 的 OpenAI 兼容聊天接口；模型从本机服务发现。",
+        chat_streaming=False,
+        chat_requires_api_key=False,
+    ),
+    ProviderDefinition(
         provider_id="custom",
         name="自定义服务商",
         chat_requires_api_key=False,
@@ -290,6 +296,12 @@ def resolve_chat_connection(
     selected_id = str(
         ai.chat_profile_id if profile_id is None else profile_id
     ).strip()
+    if not selected_id:
+        return ResolvedChatConnection(
+            profile_id="",
+            reason="No chat connection is selected.",
+            reason_code="not_configured",
+        )
     profile = resolve_profile(ai, selected_id)
     if profile is None:
         return ResolvedChatConnection(
@@ -651,13 +663,7 @@ def _resolved_chat_connection(
 
 
 def _valid_token_budget(profile: ModelProviderProfile) -> bool:
-    context_window = profile.context_window_tokens
-    max_output = profile.max_output_tokens
-    return (
-        isinstance(context_window, int)
-        and not isinstance(context_window, bool)
-        and isinstance(max_output, int)
-        and not isinstance(max_output, bool)
-        and context_window >= 2_048
-        and 256 <= max_output <= context_window // 2
+    return profile_token_budgets_valid(
+        profile.context_window_tokens,
+        profile.max_output_tokens,
     )

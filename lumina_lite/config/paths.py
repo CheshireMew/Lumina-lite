@@ -143,6 +143,10 @@ def workspace_boundary_conflict(
         ("diagnostics directory", _canonical(data_dir / "diagnostics")),
         ("avatar state file", _canonical(data_dir / "avatar_view_state.json")),
         (
+            "control window state file",
+            _canonical(data_dir / "control_window_state.json"),
+        ),
+        (
             "speech recognition model directory",
             _canonical(config.providers.stt_model_dir),
         ),

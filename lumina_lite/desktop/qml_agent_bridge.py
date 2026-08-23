@@ -7,8 +7,9 @@ from uuid import uuid4
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
+from lumina_lite.companion.agent_task_contract import positive_int, task_phase_code
 from lumina_lite.companion.events import EventType, RuntimeEvent
-from lumina_lite.companion.runtime import CompanionRuntime
+from lumina_lite.companion.runtime_contracts import AgentTaskRuntimePort
 from lumina_lite.desktop import presentation
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
 from lumina_lite.desktop.task_runner import DesktopTaskRunner
@@ -27,7 +28,7 @@ class QmlAgentBridge(QObject):
     def __init__(
         self,
         *,
-        runtime: CompanionRuntime,
+        runtime: AgentTaskRuntimePort,
         system: QmlSystemBridge,
         turn_running: Callable[[], bool],
         save_settings: Callable[[dict[str, object]], bool],
@@ -47,13 +48,7 @@ class QmlAgentBridge(QObject):
         self._last_role_turn_payload: dict[str, object] = {}
         self._last_context_pack_payload: dict[str, object] = {}
         self._permission_prompt: dict[str, object] = {}
-        active_loader = getattr(runtime, "active_agent_tasks", None)
-        active_tasks = active_loader() if callable(active_loader) else []
-        self._active_agent_task_snapshots = {
-            str(item.get("task_id") or ""): dict(item)
-            for item in active_tasks
-            if str(item.get("task_id") or "")
-        }
+        self._active_agent_task_snapshots: dict[str, dict[str, object]] = {}
         self._agent_task_history: list[dict[str, object]] = []
         self._agent_task_history_page = 1
         self._agent_task_history_page_size = 3
@@ -61,11 +56,11 @@ class QmlAgentBridge(QObject):
         self._agent_task_history_has_next = False
         self._agent_task_history_loading = False
         self._agent_task_history_generation = 0
+        self._selected_agent_task_id = ""
+        self._selected_agent_task_detail: dict[str, object] = {}
+        self._agent_task_detail_loading = False
+        self._agent_task_detail_generation = 0
         self._shutdown_requested = False
-        history_loader = getattr(runtime, "agent_task_history", None)
-        self._agent_task_history_loader = (
-            history_loader if callable(history_loader) else None
-        )
         self._load_agent_task_history(1)
         self._capability_thread: AgentCapabilityThread | None = None
         self._capability_generation = 0
@@ -116,6 +111,32 @@ class QmlAgentBridge(QObject):
     def agentTaskHistoryLoading(self) -> bool:
         return self._agent_task_history_loading
 
+    @Property("QVariantMap", notify=tasksChanged)  # type: ignore[arg-type]
+    def selectedAgentTaskDetail(self) -> dict[str, object]:
+        if not self._selected_agent_task_id:
+            return {}
+        if self._agent_task_detail_loading:
+            return {
+                "task_id": self._selected_agent_task_id,
+                "loading": True,
+                "detail_text": self._system.i18n.t(
+                    "main.agent_task.details_loading"
+                ),
+            }
+        if not self._selected_agent_task_detail:
+            return {}
+        item = self._decorate_task(self._selected_agent_task_detail)
+        item["loading"] = False
+        item["can_revise"] = bool(
+            item.get("owner") == "lumina_cli"
+            and item.get("status") in {"queued", "running"}
+        )
+        item["detail_text"] = presentation.agent_task_detail_text(
+            item,
+            self._system.i18n,
+        )
+        return item
+
     @Property(str, notify=turnStateChanged)
     def turnStateText(self) -> str:
         return presentation.turn_state_history_detail_text(
@@ -161,11 +182,74 @@ class QmlAgentBridge(QObject):
 
     @Slot(str, result=bool)
     def cancelAgentTask(self, task_id: str) -> bool:
-        return self._runtime.cancel_agent_task(task_id)
+        normalized = str(task_id or "").strip()
+        if self._shutdown_requested or not normalized:
+            return False
+        self._task_runner.start(
+            f"agent-cancel:{normalized}:{uuid4().hex}",
+            lambda: self._runtime.cancel_agent_task(normalized),
+            lambda _result: self._reload_agent_tasks(),
+        )
+        return True
 
     @Slot(str, result=bool)
     def retryAgentTask(self, task_id: str) -> bool:
         return bool(self._runtime.retry_agent_task(task_id))
+
+    @Slot(str)
+    def showAgentTaskDetail(self, task_id: str) -> None:
+        normalized = str(task_id or "").strip()
+        if not normalized:
+            return
+        self._selected_agent_task_id = normalized
+        active = self._active_agent_task_snapshots.get(normalized)
+        if active is not None:
+            self._selected_agent_task_detail = dict(active)
+            self._agent_task_detail_loading = False
+            self.tasksChanged.emit()
+            return
+        self._load_agent_task_detail(normalized)
+
+    @Slot()
+    def closeAgentTaskDetail(self) -> None:
+        self._agent_task_detail_generation += 1
+        self._selected_agent_task_id = ""
+        self._selected_agent_task_detail = {}
+        self._agent_task_detail_loading = False
+        self.tasksChanged.emit()
+
+    @Slot(str, str, result=bool)
+    def reviseAgentTask(self, task_id: str, instruction: str) -> bool:
+        normalized = str(instruction or "").strip()
+        normalized_task_id = str(task_id or "").strip()
+        if (
+            self._shutdown_requested
+            or not normalized
+            or not normalized_task_id
+        ):
+            return False
+
+        def finish(result: object) -> None:
+            if bool(result):
+                self._load_agent_task_detail(normalized_task_id)
+                return
+            self._system.show_toast(
+                "error",
+                self._system.i18n.t("main.agent_task.details_revision"),
+                self._system.i18n.t(
+                    "main.agent_task.details_revision_failed"
+                ),
+            )
+
+        self._task_runner.start(
+            f"agent-revise:{normalized_task_id}:{uuid4().hex}",
+            lambda: self._runtime.revise_agent_task(
+                normalized_task_id,
+                normalized,
+            ),
+            finish,
+        )
+        return True
 
     @Slot()
     def loadPreviousAgentTaskHistory(self) -> None:
@@ -184,6 +268,7 @@ class QmlAgentBridge(QObject):
     def handle_event(self, event: RuntimeEvent) -> None:
         payload = event.payload
         if event.type is EventType.RUNTIME_READY:
+            self._reload_agent_tasks()
             if self.agent_mode:
                 self.refresh_capabilities()
         elif event.type is EventType.TURN_STARTED:
@@ -224,6 +309,8 @@ class QmlAgentBridge(QObject):
             self.turnStateChanged.emit()
         elif event.type is EventType.AGENT_TASK_STATUS_CHANGED:
             self._handle_task_status(payload)
+        elif event.type is EventType.AGENT_TASK_PROJECTION_READY:
+            self._reload_agent_tasks()
         elif event.type is EventType.AGENT_CLI_PERMISSION_REQUIRED:
             self._handle_permission_required(payload)
         elif event.type is EventType.TURN_FINISHED:
@@ -275,7 +362,9 @@ class QmlAgentBridge(QObject):
         self._task_timer.stop()
         self._capability_generation += 1
         self._agent_task_history_generation += 1
+        self._agent_task_detail_generation += 1
         self._agent_task_history_loading = False
+        self._agent_task_detail_loading = False
         self._capability_refresh_pending = False
         thread = self._capability_thread
         if thread is not None and thread.isRunning():
@@ -306,12 +395,17 @@ class QmlAgentBridge(QObject):
     def _handle_task_status(self, payload: dict[str, object]) -> None:
         task_id = str(payload.get("task_id") or "")
         if task_id:
+            if task_id == self._selected_agent_task_id:
+                self._selected_agent_task_detail = dict(payload)
+                self._agent_task_detail_loading = False
             status = str(payload.get("status") or "")
             if status in {"completed", "failed", "cancelled", "interrupted"}:
                 self._active_agent_task_snapshots.pop(task_id, None)
                 self._load_agent_task_history(1)
             else:
                 self._active_agent_task_snapshots[task_id] = dict(payload)
+                self.tasksChanged.emit()
+            if task_id == self._selected_agent_task_id:
                 self.tasksChanged.emit()
         if (
             self._permission_prompt
@@ -359,16 +453,17 @@ class QmlAgentBridge(QObject):
     def _decorate_task(self, raw: dict[str, object]) -> dict[str, object]:
         item = dict(raw)
         status = str(item.get("status") or "")
+        phase_code = task_phase_code(status, item.get("phase_code"))
+        item["phase_code"] = phase_code
         presentation_warning = bool(
             str(item.pop("presentation_error", "") or "").strip()
         )
-        item.pop("stage", None)
         item.pop("error", None)
         item["status_label"] = self._system.i18n.t(
             f"main.agent_task.status.{status}"
         )
         item["stage_label"] = self._system.i18n.t(
-            f"main.agent_task.stage.{status}"
+            f"main.agent_task.stage.{phase_code}"
         )
         if presentation_warning:
             item["display_summary"] = self._system.i18n.t(
@@ -391,6 +486,8 @@ class QmlAgentBridge(QObject):
             "queued",
             "running",
             "waiting_permission",
+            "waiting_client",
+            "blocked",
             "cancelling",
             "finalizing",
         }:
@@ -425,8 +522,7 @@ class QmlAgentBridge(QObject):
             self.tasksChanged.emit()
 
     def _reload_agent_tasks(self) -> None:
-        active_loader = getattr(self._runtime, "active_agent_tasks", None)
-        active_tasks = active_loader() if callable(active_loader) else []
+        active_tasks = self._runtime.active_agent_tasks()
         self._active_agent_task_snapshots = {
             str(item.get("task_id") or ""): dict(item)
             for item in active_tasks
@@ -437,15 +533,7 @@ class QmlAgentBridge(QObject):
     def _load_agent_task_history(self, page: int) -> None:
         if self._shutdown_requested:
             return
-        loader = self._agent_task_history_loader
         target_page = max(1, int(page))
-        if loader is None:
-            self._agent_task_history = []
-            self._agent_task_history_page = 1
-            self._agent_task_history_has_previous = False
-            self._agent_task_history_has_next = False
-            self._agent_task_history_loading = False
-            return
         self._agent_task_history_generation += 1
         generation = self._agent_task_history_generation
         page_size = self._agent_task_history_page_size
@@ -454,7 +542,7 @@ class QmlAgentBridge(QObject):
 
         def load() -> dict[str, object]:
             try:
-                result = loader(
+                result = self._runtime.agent_task_history(
                     page=target_page,
                     page_size=page_size,
                 )
@@ -478,6 +566,53 @@ class QmlAgentBridge(QObject):
             f"agent-history:{generation}:{uuid4().hex}",
             load,
             finish_history_load,
+        )
+
+    def _load_agent_task_detail(self, task_id: str) -> None:
+        if self._shutdown_requested or not task_id:
+            return
+        self._agent_task_detail_generation += 1
+        generation = self._agent_task_detail_generation
+        self._agent_task_detail_loading = True
+        self.tasksChanged.emit()
+
+        def load() -> dict[str, object]:
+            try:
+                detail = self._runtime.agent_task_detail(task_id)
+            except Exception as exc:
+                logger.exception(
+                    "AGENT TASK DETAIL LOAD FAILED | task_id=%s",
+                    task_id,
+                )
+                return {"error": str(exc).strip() or type(exc).__name__}
+            return {"detail": detail}
+
+        def finish(result: object) -> None:
+            if (
+                generation != self._agent_task_detail_generation
+                or task_id != self._selected_agent_task_id
+            ):
+                return
+            self._agent_task_detail_loading = False
+            wrapped = result if isinstance(result, dict) else {}
+            detail = wrapped.get("detail")
+            self._selected_agent_task_detail = (
+                dict(detail) if isinstance(detail, dict) else {}
+            )
+            if wrapped.get("error") or not self._selected_agent_task_detail:
+                self._system.show_toast(
+                    "error",
+                    self._system.i18n.t("common.error"),
+                    self._system.i18n.t(
+                        "main.agent_task.history_load_failed"
+                    ),
+                )
+            self.tasksChanged.emit()
+
+        self._task_runner.start(
+            f"agent-detail:{generation}:{uuid4().hex}",
+            load,
+            finish,
         )
 
     def _finish_agent_task_history_load(
@@ -512,7 +647,7 @@ class QmlAgentBridge(QObject):
             else []
         )
         self._agent_task_history = items
-        self._agent_task_history_page = _positive_int(
+        self._agent_task_history_page = positive_int(
             page_result.get("page"),
             1,
         )
@@ -552,13 +687,3 @@ class QmlAgentBridge(QObject):
         thread.deleteLater()
         if refresh_pending and self.agent_mode:
             QTimer.singleShot(0, self.refresh_capabilities)
-
-
-def _positive_int(value: object, fallback: int) -> int:
-    if isinstance(value, bool):
-        return fallback
-    try:
-        parsed = int(str(value))
-    except (TypeError, ValueError):
-        return fallback
-    return parsed if parsed > 0 else fallback

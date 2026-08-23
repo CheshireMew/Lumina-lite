@@ -27,7 +27,6 @@ def main() -> int:
     parser.add_argument("--task", default="outputs/iteration_checks/next_task.json", help="Path to next_task.json.")
     parser.add_argument("--output-dir", default="outputs/iteration_checks", help="Output directory.")
     parser.add_argument("--latest-report", default=None, help="Path to latest.json for stale-task validation.")
-    parser.add_argument("--allow-stale", action="store_true", help="Allow rebuilding from a stale next_task.json.")
     args = parser.parse_args()
 
     next_task = load_next_task(args.task)
@@ -36,15 +35,14 @@ def main() -> int:
         next_task,
         latest_report=args.latest_report,
         base_dir=ROOT,
-        require_latest_match=not args.allow_stale,
     )
     print(f"task_fresh={freshness['fresh']}")
     if freshness["issues"]:
         print("freshness_issues:")
         for issue in freshness["issues"]:
             print(f"- {issue}")
-    if not freshness["fresh"] and not args.allow_stale:
-        print("Refusing to continue from a stale next_task.json. Run `npm run iterate` first or pass --allow-stale.")
+    if not freshness["fresh"]:
+        print("Refusing to continue from a stale next_task.json. Run `npm run iterate` first.")
         return 2
 
     active_task = build_active_task(next_task, source_task=args.task)
@@ -53,7 +51,6 @@ def main() -> int:
     artifact_chain = verify_iteration_artifact_chain(
         output_dir=args.output_dir,
         base_dir=ROOT,
-        require_latest_match=not args.allow_stale,
     )
     artifact_chain_json, artifact_chain_markdown = write_artifact_chain_report(
         artifact_chain,
@@ -62,7 +59,6 @@ def main() -> int:
     iteration_status = build_iteration_status(
         output_dir=args.output_dir,
         base_dir=ROOT,
-        require_latest_match=not args.allow_stale,
     )
     iteration_status_json, iteration_status_markdown = write_iteration_status_report(
         iteration_status,

@@ -1,7 +1,6 @@
 {
   "name": "lumina-lite",
   "private": true,
-  "version": "0.1.0",
   "description": "Lightweight local-first native desktop AI companion",
   "author": "CheshireMew",
   "scripts": {

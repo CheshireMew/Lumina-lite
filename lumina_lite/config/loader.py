@@ -1,20 +1,13 @@
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import replace
+from importlib import import_module
 from io import BytesIO
 from pathlib import Path
+from types import ModuleType
 from typing import Any
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback.
-    try:
-        import tomli as tomllib
-    except ModuleNotFoundError:
-        tomllib = None
 
 from lumina_lite.config.ai_connections import (
     EXECUTION_APIS,
@@ -22,7 +15,12 @@ from lumina_lite.config.ai_connections import (
     valid_http_url,
 )
 from lumina_lite.config.cli_catalog import get_cli_definition
-from lumina_lite.config.defaults import DEFAULT_CONFIG
+from lumina_lite.config.defaults import (
+    DEFAULT_CONFIG,
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MODEL_PROFILE,
+)
 from lumina_lite.config.file_io import ConfigFileTooLargeError, read_config_bytes
 from lumina_lite.config.models import (
     AgentSection,
@@ -38,19 +36,32 @@ from lumina_lite.config.models import (
     ProvidersSection,
 )
 from lumina_lite.config.paths import AppPaths, workspace_boundary_conflict
+from lumina_lite.config.schema import (
+    agent_relation_violations,
+    audio_relation_violations,
+    config_value_is_valid,
+    profile_token_budget_violations,
+)
 from lumina_lite.config.value_boundaries import (
     MAX_AI_PROFILE_FIELDS,
     MAX_AI_PROFILES,
     MAX_INVALID_FIELD_CHARACTERS,
     MAX_RECOVERY_INVALID_FIELDS,
-    number_value_within_boundary,
     text_value_within_boundary,
 )
-from lumina_lite.config.voice_settings import valid_tts_pitch, valid_tts_rate
-from lumina_lite.providers.stt.limits import (
-    SUPPORTED_VAD_FRAME_DURATIONS_MS,
-    max_speech_frames,
-)
+
+
+def _load_toml_module() -> ModuleType | None:
+    try:
+        return import_module("tomllib")
+    except ModuleNotFoundError:
+        try:
+            return import_module("tomli")
+        except ModuleNotFoundError:
+            return None
+
+
+tomllib = _load_toml_module()
 
 
 class _InvalidFields:
@@ -115,8 +126,6 @@ def load_config(
     recovery = ConfigRecoveryStatus(source_path=str(config_path))
 
     if config_path.exists():
-        if tomllib is None:
-            raise RuntimeError("TOML config loading requires Python 3.11 or newer.")
         user_data, read_error = _read_user_config(config_path)
         if read_error:
             recovery = ConfigRecoveryStatus(
@@ -143,8 +152,11 @@ def load_config(
 
 
 def _read_user_config(config_path: Path) -> tuple[dict[str, Any], str]:
+    parser = tomllib
+    if parser is None:
+        raise RuntimeError("TOML config loading requires tomllib or tomli.")
     try:
-        loaded = tomllib.load(BytesIO(read_config_bytes(config_path)))
+        loaded = parser.load(BytesIO(read_config_bytes(config_path)))
     except ConfigFileTooLargeError:
         return {}, "config_too_large"
     except (UnicodeDecodeError, RecursionError, ValueError):
@@ -185,68 +197,10 @@ def _merge_valid_config(
 
 def _valid_config_value(field: str, default: object, value: object) -> bool:
     if isinstance(default, list):
-        valid_type = isinstance(value, list) and all(isinstance(item, str) and item for item in value)
-        return valid_type
-    if isinstance(default, bool):
-        valid_type = isinstance(value, bool)
-    elif isinstance(default, int):
-        valid_type = isinstance(value, int) and not isinstance(value, bool)
-    elif isinstance(default, float):
-        valid_type = isinstance(value, (int, float)) and not isinstance(value, bool)
-    elif isinstance(default, str):
-        valid_type = isinstance(value, str)
-    else:
-        valid_type = isinstance(value, type(default))
-    if not valid_type:
-        return False
-    if isinstance(value, str) and not text_value_within_boundary(field, value):
-        return False
-    if (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and not _finite_number(value)
-    ):
-        return False
-    if isinstance(value, (int, float)) and not number_value_within_boundary(
-        field,
-        value,
-    ):
-        return False
-    choices = {
-        "app.language": {"zh-CN", "en-US"},
-        "agent.mode": {"chat", "agent"},
-        "agent.cli_id": {"lumina_cli", "claude_code", "codex_cli", "grok_build"},
-        "agent.auth_mode": {"account", "api"},
-        "agent.permission_mode": {"plan", "accept_edits", "auto"},
-        "providers.stt": {"none", "sensevoice"},
-        "providers.stt_device": {"auto", "cpu", "cuda"},
-        "providers.tts": {"none", "edge", "sapi"},
-    }
-    if field in choices and value not in choices[field]:
-        return False
-    if field in {
-        "agent.command_timeout_seconds",
-        "memory.recent_turn_limit",
-    } and float(str(value)) <= 0:
-        return False
-    if (
-        field == "audio.frame_duration_ms"
-        and int(str(value)) not in SUPPORTED_VAD_FRAME_DURATIONS_MS
-    ):
-        return False
-    if field == "audio.min_speech_frames" and int(str(value)) < 5:
-        return False
-    if field == "audio.vad_aggressiveness" and not 0 <= int(str(value)) <= 3:
-        return False
-    if field == "audio.speech_start_threshold" and not 0.1 <= float(str(value)) <= 1:
-        return False
-    if field == "audio.speech_end_threshold" and not (1 / 15) + 0.001 <= float(str(value)) <= 1:
-        return False
-    if field == "providers.tts_rate" and not valid_tts_rate(str(value)):
-        return False
-    if field == "providers.tts_pitch" and not valid_tts_pitch(str(value)):
-        return False
-    return True
+        return isinstance(value, list) and all(
+            isinstance(item, str) and item for item in value
+        )
+    return config_value_is_valid(field, value)
 
 
 def _valid_provider_profiles(
@@ -284,10 +238,10 @@ def _valid_provider_profiles(
             if field_name in {"context_window_tokens", "max_output_tokens"}:
                 continue
             default = (
-                "custom"
+                str(DEFAULT_MODEL_PROFILE["provider_id"])
                 if field_name == "provider_id"
                 else (
-                    "openai-completions"
+                    str(DEFAULT_MODEL_PROFILE["execution_api"])
                     if field_name == "execution_api"
                     else ""
                 )
@@ -308,30 +262,30 @@ def _valid_provider_profiles(
         if invalid_text:
             continue
         context_window_tokens = _strict_integer(
-            raw.get("context_window_tokens", 16_384)
+            raw.get("context_window_tokens", DEFAULT_CONTEXT_WINDOW_TOKENS)
         )
         max_output_tokens = _strict_integer(
-            raw.get("max_output_tokens", 2_048)
+            raw.get("max_output_tokens", DEFAULT_MAX_OUTPUT_TOKENS)
         )
         invalid_tokens = False
-        if context_window_tokens is None or not number_value_within_boundary(
-            f"{prefix}.context_window_tokens",
-            context_window_tokens,
-        ):
+        if context_window_tokens is None:
             invalid_fields.add(f"{prefix}.context_window_tokens")
             invalid_tokens = True
-        if max_output_tokens is None or not number_value_within_boundary(
-            f"{prefix}.max_output_tokens",
-            max_output_tokens,
-        ):
+        if max_output_tokens is None:
             invalid_fields.add(f"{prefix}.max_output_tokens")
             invalid_tokens = True
         if invalid_tokens:
             continue
         assert context_window_tokens is not None
         assert max_output_tokens is not None
-        if max_output_tokens > context_window_tokens // 2:
-            invalid_fields.add(f"{prefix}.max_output_tokens")
+        token_violations = profile_token_budget_violations(
+            context_window_tokens,
+            max_output_tokens,
+        )
+        if token_violations:
+            invalid_fields.extend(
+                f"{prefix}.{field_name}" for field_name in token_violations
+            )
             continue
         normalized["context_window_tokens"] = context_window_tokens
         normalized["max_output_tokens"] = max_output_tokens
@@ -345,7 +299,9 @@ def _valid_provider_profiles(
         ):
             invalid_fields.add(prefix)
             continue
-        normalized["provider_id"] = provider_id or "custom"
+        normalized["provider_id"] = provider_id or str(
+            DEFAULT_MODEL_PROFILE["provider_id"]
+        )
         profile_id = profile_id_value.strip()
         name = name_value.strip()
         if not profile_id or profile_id.startswith("builtin:") or profile_id in seen_ids or not name:
@@ -381,37 +337,42 @@ def _valid_provider_profiles(
 
 def _validate_cross_fields(data: dict[str, Any], invalid_fields: _InvalidFields) -> None:
     audio = data["audio"]
-    if audio["speech_end_threshold"] > audio["speech_start_threshold"]:
-        for field in ("speech_start_threshold", "speech_end_threshold"):
-            path = f"audio.{field}"
-            if path not in invalid_fields:
-                invalid_fields.add(path)
-            audio[field] = DEFAULT_CONFIG["audio"][field]
-    if audio["min_speech_frames"] > max_speech_frames(
-        audio["frame_duration_ms"]
+    for path in audio_relation_violations(
+        frame_duration_ms=audio["frame_duration_ms"],
+        min_speech_frames=audio["min_speech_frames"],
+        speech_start_threshold=audio["speech_start_threshold"],
+        speech_end_threshold=audio["speech_end_threshold"],
     ):
-        invalid_fields.add("audio.min_speech_frames")
-        audio["min_speech_frames"] = DEFAULT_CONFIG["audio"]["min_speech_frames"]
+        invalid_fields.add(path)
+        field_name = path.removeprefix("audio.")
+        audio[field_name] = DEFAULT_CONFIG["audio"][field_name]
 
     agent = data["agent"]
     definition = get_cli_definition(str(agent["cli_id"]))
-    if definition is None or str(agent["auth_mode"]) not in definition.auth_modes:
-        invalid_fields.add("agent.auth_mode")
-        agent["auth_mode"] = "api" if definition is None or "api" in definition.auth_modes else definition.auth_modes[0]
-    supported_permission_modes = {
-        item.mode for item in definition.permission_modes
-    } if definition is not None else {"plan"}
-    if agent["permission_mode"] not in supported_permission_modes:
-        invalid_fields.add("agent.permission_mode")
-        agent["permission_mode"] = (
-            definition.permission_modes[0].mode if definition is not None else "plan"
-        )
+    for path in agent_relation_violations(
+        cli_id=str(agent["cli_id"]),
+        auth_mode=str(agent["auth_mode"]),
+        permission_mode=str(agent["permission_mode"]),
+    ):
+        invalid_fields.add(path)
+        if path == "agent.auth_mode":
+            agent["auth_mode"] = (
+                "api"
+                if definition is None or "api" in definition.auth_modes
+                else definition.auth_modes[0]
+            )
+        else:
+            agent["permission_mode"] = (
+                definition.permission_modes[0].mode
+                if definition is not None
+                else "plan"
+            )
 
     ai = data["ai"]
     user_ids = {str(profile.get("profile_id") or "") for profile in ai["profiles"]}
     builtin_ids = {definition.profile_id for definition in provider_definitions() if definition.provider_id != "custom"}
     valid_ids = user_ids | builtin_ids
-    if ai["chat_profile_id"] not in valid_ids:
+    if ai["chat_profile_id"] and ai["chat_profile_id"] not in valid_ids:
         invalid_fields.add("ai.chat_profile_id")
         ai["chat_profile_id"] = DEFAULT_CONFIG["ai"]["chat_profile_id"]
     if ai["execution_profile_id"] and ai["execution_profile_id"] not in valid_ids:
@@ -455,7 +416,7 @@ def _build_config(data: dict[str, Any], *, recovery: ConfigRecoveryStatus | None
             min_speech_frames=int(audio.get("min_speech_frames", 15)),
         ),
         ai=AiSection(
-            chat_profile_id=str(ai.get("chat_profile_id", "builtin:pollinations")),
+            chat_profile_id=str(ai.get("chat_profile_id", "")),
             execution_profile_id=str(ai.get("execution_profile_id", "")),
             chat_verified_fingerprint=str(
                 ai.get("chat_verified_fingerprint", "")
@@ -543,13 +504,6 @@ def _recover_workspace_boundary(
             invalid_fields=invalid_fields.as_tuple(),
         ),
     )
-
-
-def _finite_number(value: int | float) -> bool:
-    try:
-        return math.isfinite(float(value))
-    except (OverflowError, TypeError, ValueError):
-        return False
 
 
 def _strict_integer(value: object) -> int | None:

@@ -7,9 +7,15 @@ from copy import deepcopy
 from dataclasses import replace
 
 from lumina_lite.companion.context_pack import ContextMessage, ContextPack
+from lumina_lite.config.defaults import (
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+)
+from lumina_lite.config.value_boundaries import (
+    MIN_CONTEXT_WINDOW_TOKENS,
+    MIN_OUTPUT_TOKENS,
+)
 
-DEFAULT_CONTEXT_WINDOW_TOKENS = 16_384
-DEFAULT_MAX_OUTPUT_TOKENS = 2_048
 PROMPT_OVERHEAD_TOKENS = 96
 MAX_ROLE_CONTEXT_COLLECTION_ITEMS = 64
 ROLE_SOURCE_CONTENT_TOKEN_LIMIT = 512
@@ -65,8 +71,11 @@ def build_role_context_pack(
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     retry_system_reserve_tokens: int = 0,
 ) -> ContextPack:
-    window = max(2_048, int(context_window_tokens))
-    output_reserve = max(256, min(int(max_output_tokens), window // 2))
+    window = max(MIN_CONTEXT_WINDOW_TOKENS, int(context_window_tokens))
+    output_reserve = max(
+        MIN_OUTPUT_TOKENS,
+        min(int(max_output_tokens), window // 2),
+    )
     input_budget = max(1_024, window - output_reserve)
     retry_reserve = max(
         0,

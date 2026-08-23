@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import Any, Protocol
+from typing import Any
 
 from lumina_lite.avatar.registry import list_avatar_options
 from lumina_lite.companion.role.state_store import (
     MAX_ROLE_TENDENCY_CONTENT_CHARACTERS,
 )
+from lumina_lite.companion.runtime_contracts import SettingsRuntimePort
 from lumina_lite.config.cli_catalog import get_cli_definition, permission_mode_options
 from lumina_lite.config.defaults import DEFAULT_SYSTEM_PROMPT
-from lumina_lite.config.models import AppConfig
 from lumina_lite.config.value_boundaries import (
     numeric_boundary_for,
     text_boundary_for,
@@ -25,20 +25,8 @@ from lumina_lite.providers.stt.limits import (
 )
 
 
-class SettingsRuntime(Protocol):
-    @property
-    def config(self) -> AppConfig:
-        ...
-
-    def setup_snapshot(self) -> dict[str, object]:
-        ...
-
-    def role_state_snapshot(self) -> dict[str, object]:
-        ...
-
-
 def build_settings_snapshot(
-    runtime: SettingsRuntime,
+    runtime: SettingsRuntimePort,
     tr: Translator,
     *,
     audio_devices: list[Any],
@@ -171,7 +159,7 @@ def _settings_boundaries() -> dict[str, object]:
 
 
 def build_setup_diagnostic_snapshot(
-    runtime: SettingsRuntime,
+    runtime: SettingsRuntimePort,
     cli_catalog: CliCatalogService,
     connections: ConnectionService,
     settings: dict[str, object],

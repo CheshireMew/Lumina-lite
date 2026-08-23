@@ -8,6 +8,12 @@ from lumina_lite.atomic_io import atomic_write_json, atomic_write_text
 from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
 from lumina_lite.tooling.collections import dedupe_strings
 from lumina_lite.tooling.json_artifacts import json_digest
+from lumina_lite.tooling.repository_state import (
+    ITERATION_SCHEMA_VERSION,
+    REPOSITORY_STATE_VERSION,
+    RepositoryStateError,
+    capture_repository_state,
+)
 
 STABILIZATION_GROUP_ORDER = [
     "deleted_legacy",
@@ -37,7 +43,6 @@ def inspect_next_task_freshness(
     *,
     latest_report: str | Path | None = None,
     base_dir: str | Path | None = None,
-    require_latest_match: bool = True,
 ) -> dict[str, Any]:
     base = Path(base_dir) if base_dir is not None else Path.cwd()
     task = _resolve_path(task_path, base=base)
@@ -49,17 +54,38 @@ def inspect_next_task_freshness(
         issues.append("missing_next_task")
     if not source.exists():
         issues.append("missing_source_report")
-    if require_latest_match and latest.exists() and source.exists() and source != latest:
+    if latest.exists() and source.exists() and source != latest:
         issues.append("source_report_differs_from_latest")
-    if require_latest_match and task.exists() and latest.exists() and task.stat().st_mtime < latest.stat().st_mtime:
-        issues.append("next_task_older_than_latest_report")
-    if task.exists() and source.exists() and task.stat().st_mtime < source.stat().st_mtime:
-        issues.append("next_task_older_than_source_report")
     expected_digest = str(next_task.get("source_report_digest") or "")
     if not expected_digest:
         issues.append("missing_source_report_digest")
     elif source.exists() and _json_file_digest(source) != expected_digest:
         issues.append("source_report_digest_mismatch")
+
+    source_report_data = _load_json(source) if source.exists() else {}
+    latest_report_data = _load_json(latest) if latest.exists() else {}
+    task_state = _artifact_repository_state(next_task, "next_task", issues)
+    source_state = _artifact_repository_state(
+        source_report_data,
+        "source_report",
+        issues,
+    )
+    latest_state = _artifact_repository_state(
+        latest_report_data,
+        "latest_report",
+        issues,
+    )
+    if task_state and source_state and task_state != source_state:
+        issues.append("next_task_repository_state_mismatch")
+    if task_state and latest_state and task_state != latest_state:
+        issues.append("latest_report_repository_state_mismatch")
+    try:
+        current_state = capture_repository_state(base)
+    except RepositoryStateError:
+        current_state = {}
+        issues.append("repository_state_unavailable")
+    if task_state and current_state and task_state != current_state:
+        issues.append("repository_state_changed")
 
     return {
         "fresh": not issues,
@@ -67,6 +93,7 @@ def inspect_next_task_freshness(
         "task_path": str(task),
         "source_report": str(source),
         "latest_report": str(latest),
+        "repository_state": current_state,
     }
 
 
@@ -74,7 +101,6 @@ def verify_iteration_artifact_chain(
     *,
     output_dir: str | Path,
     base_dir: str | Path | None = None,
-    require_latest_match: bool = True,
 ) -> dict[str, Any]:
     base = Path(base_dir) if base_dir is not None else Path.cwd()
     target_dir = _resolve_path(output_dir, base=base)
@@ -93,8 +119,15 @@ def verify_iteration_artifact_chain(
     missing = [name for name, path in paths.items() if not Path(path).exists()]
     issues.extend(f"missing_{name}" for name in missing)
     if missing:
-        return {"ok": False, "issues": issues, "paths": paths}
+        return {
+            "ok": False,
+            "issues": issues,
+            "paths": paths,
+            "schema_version": ITERATION_SCHEMA_VERSION,
+            "repository_state": {},
+        }
 
+    latest = _load_json(latest_path)
     next_task = _load_json(next_task_path)
     active_task = _load_json(active_task_path)
     stabilization = _load_json(stabilization_path)
@@ -103,7 +136,6 @@ def verify_iteration_artifact_chain(
         next_task,
         latest_report=latest_path,
         base_dir=base,
-        require_latest_match=require_latest_match,
     )
     issues.extend(f"next_task:{issue}" for issue in freshness["issues"])
 
@@ -131,21 +163,35 @@ def verify_iteration_artifact_chain(
     if stabilization.get("stabilization_items") != active_task.get("stabilization_items"):
         issues.append("stabilization_items_mismatch")
 
-    return {"ok": not issues, "issues": issues, "paths": paths}
+    expected_state = _artifact_repository_state(latest, "latest_report", issues)
+    for label, artifact in (
+        ("next_task", next_task),
+        ("active_task", active_task),
+        ("stabilization_report", stabilization),
+    ):
+        artifact_state = _artifact_repository_state(artifact, label, issues)
+        if expected_state and artifact_state and artifact_state != expected_state:
+            issues.append(f"{label}_repository_state_mismatch")
+
+    return {
+        "ok": not issues,
+        "issues": dedupe_strings(issues),
+        "paths": paths,
+        "schema_version": ITERATION_SCHEMA_VERSION,
+        "repository_state": expected_state,
+    }
 
 
 def build_iteration_status(
     *,
     output_dir: str | Path,
     base_dir: str | Path | None = None,
-    require_latest_match: bool = True,
 ) -> dict[str, Any]:
     base = Path(base_dir) if base_dir is not None else Path.cwd()
     target_dir = _resolve_path(output_dir, base=base)
     artifact_chain = verify_iteration_artifact_chain(
         output_dir=target_dir,
         base_dir=base,
-        require_latest_match=require_latest_match,
     )
     active_path = target_dir / "active_task.json"
     latest_path = target_dir / "latest.json"
@@ -160,6 +206,13 @@ def build_iteration_status(
         issues.append("missing_artifact_chain_report")
     else:
         chain_report = _load_json(chain_report_path)
+        chain_report_state = _artifact_repository_state(
+            chain_report,
+            "artifact_chain_report",
+            issues,
+        )
+        if chain_report_state != artifact_chain.get("repository_state"):
+            issues.append("artifact_chain_report_repository_state_mismatch")
         if bool(chain_report.get("ok")) != bool(artifact_chain.get("ok")):
             issues.append("artifact_chain_report_ok_mismatch")
         if [str(item) for item in chain_report.get("issues") or []] != [
@@ -171,9 +224,7 @@ def build_iteration_status(
     dirty_paths = [str(item) for item in active_task.get("dirty_paths") or []]
     failed_checks = [str(item) for item in active_task.get("failed_checks") or []]
     skipped_checks = _latest_skipped_checks(latest_report)
-    worktree_groups = {
-        str(name): len(items) for name, items in (active_task.get("worktree_groups") or {}).items()
-    }
+    worktree_groups = {str(name): len(items) for name, items in (active_task.get("worktree_groups") or {}).items()}
     check_statuses = _latest_check_statuses(latest_report)
     stabilization_items = [
         item for item in (stabilization_report.get("stabilization_items") or []) if isinstance(item, dict)
@@ -208,6 +259,8 @@ def build_iteration_status(
     )
     next_scope_candidates = _next_scope_candidates(can_start_next_scope=not next_scope_blockers)
     return {
+        "schema_version": ITERATION_SCHEMA_VERSION,
+        "repository_state": artifact_chain.get("repository_state") or {},
         "ok": ok,
         "latest_created_at": str(latest_report.get("created_at") or ""),
         "last_iteration_ok": last_iteration_ok,
@@ -272,6 +325,8 @@ def write_artifact_chain_report(
     target_dir.mkdir(parents=True, exist_ok=True)
     report = {
         "created_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": ITERATION_SCHEMA_VERSION,
+        "repository_state": artifact_chain.get("repository_state") or {},
         "ok": bool(artifact_chain.get("ok")),
         "issues": [str(item) for item in artifact_chain.get("issues") or []],
         "paths": artifact_chain.get("paths") or {},
@@ -312,8 +367,7 @@ def build_active_task(
     else:
         mode = "next_scope"
         objective = str(
-            next_task.get("objective")
-            or "Choose and implement the next scoped Lumina Lite Agent companion task."
+            next_task.get("objective") or "Choose and implement the next scoped Lumina Lite Agent companion task."
         )
         actions = [
             "Pick one small task from the documented project direction.",
@@ -327,6 +381,8 @@ def build_active_task(
     stabilization_items = build_stabilization_items(worktree_groups, failed_checks=failed_checks)
 
     return {
+        "schema_version": ITERATION_SCHEMA_VERSION,
+        "repository_state": next_task.get("repository_state") or {},
         "created_at": datetime.now(timezone.utc).isoformat(),
         "mode": mode,
         "objective": objective,
@@ -501,6 +557,8 @@ def write_stabilization_report(
     target_dir = Path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     report = {
+        "schema_version": ITERATION_SCHEMA_VERSION,
+        "repository_state": active_task.get("repository_state") or {},
         "created_at": datetime.now(timezone.utc).isoformat(),
         "mode": active_task.get("mode"),
         "status": active_task.get("status"),
@@ -522,6 +580,7 @@ def write_stabilization_report(
 
 
 def _format_active_task_markdown(task: dict[str, Any]) -> str:
+    repository_state = task.get("repository_state") or {}
     lines = [
         "# Active Lumina Lite Iteration Task",
         "",
@@ -530,6 +589,9 @@ def _format_active_task_markdown(task: dict[str, Any]) -> str:
         f"- status: {task.get('status', '')}",
         f"- source_task: {task.get('source_task', '')}",
         f"- source_task_digest: {task.get('source_task_digest', '')}",
+        f"- schema_version: {task.get('schema_version', '')}",
+        f"- git_head: {repository_state.get('head', '')}",
+        f"- repository_content_digest: {repository_state.get('content_digest', '')}",
         "",
         "## Objective",
         "",
@@ -583,6 +645,7 @@ def _format_active_task_markdown(task: dict[str, Any]) -> str:
 
 
 def _format_stabilization_report_markdown(report: dict[str, Any]) -> str:
+    repository_state = report.get("repository_state") or {}
     lines = [
         "# Lumina Lite Worktree Stabilization Report",
         "",
@@ -594,6 +657,9 @@ def _format_stabilization_report_markdown(report: dict[str, Any]) -> str:
         f"- source_task: {report.get('source_task', '')}",
         f"- source_task_digest: {report.get('source_task_digest', '')}",
         f"- dirty_path_count: {report.get('dirty_path_count', 0)}",
+        f"- schema_version: {report.get('schema_version', '')}",
+        f"- git_head: {repository_state.get('head', '')}",
+        f"- repository_content_digest: {repository_state.get('content_digest', '')}",
         "",
         "## Stabilization Plan",
         "",
@@ -624,11 +690,15 @@ def _format_stabilization_report_markdown(report: dict[str, Any]) -> str:
 
 
 def _format_artifact_chain_markdown(report: dict[str, Any]) -> str:
+    repository_state = report.get("repository_state") or {}
     lines = [
         "# Lumina Lite Artifact Chain",
         "",
         f"- created_at: {report.get('created_at', '')}",
         f"- ok: {str(bool(report.get('ok'))).lower()}",
+        f"- schema_version: {report.get('schema_version', '')}",
+        f"- git_head: {repository_state.get('head', '')}",
+        f"- repository_content_digest: {repository_state.get('content_digest', '')}",
         "",
         "## Issues",
         "",
@@ -646,6 +716,7 @@ def _format_artifact_chain_markdown(report: dict[str, Any]) -> str:
 
 
 def _format_iteration_status_markdown(report: dict[str, Any]) -> str:
+    repository_state = report.get("repository_state") or {}
     lines = [
         "# Lumina Lite Iteration Status",
         "",
@@ -661,6 +732,9 @@ def _format_iteration_status_markdown(report: dict[str, Any]) -> str:
         f"- verified_stabilization_item_count: {report.get('verified_stabilization_item_count', 0)}",
         f"- stabilization_complete: {str(bool(report.get('stabilization_complete'))).lower()}",
         f"- can_start_next_scope: {str(bool(report.get('can_start_next_scope'))).lower()}",
+        f"- schema_version: {report.get('schema_version', '')}",
+        f"- git_head: {repository_state.get('head', '')}",
+        f"- repository_content_digest: {repository_state.get('content_digest', '')}",
         f"- failed_check_count: {len(report.get('failed_checks') or [])}",
         f"- skipped_check_count: {len(report.get('skipped_checks') or [])}",
         "",
@@ -793,7 +867,9 @@ def _status_next_action(
         return "Open `outputs/iteration_checks/latest.md` and repair the first failing check."
     if mode == "stabilize_current_worktree":
         if not next_stabilization_item:
-            return "All stabilization items are verified; review the worktree for staging or choose the next scoped task."
+            return (
+                "All stabilization items are verified; review the worktree for staging or choose the next scoped task."
+            )
         return "Read `outputs/iteration_checks/stabilization_report.md` and stabilize the current dirty worktree."
     if mode == "next_scope":
         return "Choose the next scoped Lumina Lite Agent companion task."
@@ -1044,7 +1120,9 @@ def _evaluate_stabilization_items(
             and _check_status_ok(check_statuses, "no_old_multimodal_runtime")
         ):
             current["status"] = "verified"
-            current["evidence"] = "provider behavior is covered by runtime_tests and no legacy multimodal references remain."
+            current["evidence"] = (
+                "provider behavior is covered by runtime_tests and no legacy multimodal references remain."
+            )
         elif (
             current.get("group") == "tests"
             and current.get("status") == "needs_review"
@@ -1134,6 +1212,28 @@ def _resolve_path(value: str | Path, *, base: Path) -> Path:
     return path.resolve()
 
 
+def _artifact_repository_state(
+    artifact: dict[str, Any],
+    label: str,
+    issues: list[str],
+) -> dict[str, object]:
+    if artifact.get("schema_version") != ITERATION_SCHEMA_VERSION:
+        issues.append(f"{label}_schema_version_mismatch")
+    state = artifact.get("repository_state")
+    if not isinstance(state, dict):
+        issues.append(f"{label}_repository_state_missing")
+        return {}
+    required_text = ("head", "status_digest", "content_digest")
+    if (
+        state.get("version") != REPOSITORY_STATE_VERSION
+        or not isinstance(state.get("dirty"), bool)
+        or any(not isinstance(state.get(field), str) or not state.get(field) for field in required_text)
+    ):
+        issues.append(f"{label}_repository_state_invalid")
+        return {}
+    return {str(key): value for key, value in state.items()}
+
+
 def _json_file_digest(path: Path) -> str:
     return json_digest(_load_json(path))
 
@@ -1142,10 +1242,7 @@ def _load_json(path: Path) -> dict[str, Any]:
     with path.open("rb") as handle:
         payload = handle.read(ITERATION_ARTIFACT_MAX_BYTES + 1)
     if len(payload) > ITERATION_ARTIFACT_MAX_BYTES:
-        raise ValueError(
-            f"Iteration artifact exceeds {ITERATION_ARTIFACT_MAX_BYTES} bytes: "
-            f"{path}"
-        )
+        raise ValueError(f"Iteration artifact exceeds {ITERATION_ARTIFACT_MAX_BYTES} bytes: {path}")
     try:
         value = strict_json_loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, JsonDocumentError) as exc:
@@ -1153,4 +1250,3 @@ def _load_json(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"Iteration artifact root must be an object: {path}")
     return value
-

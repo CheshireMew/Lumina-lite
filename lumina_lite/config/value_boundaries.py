@@ -37,7 +37,9 @@ MAX_INVALID_FIELD_CHARACTERS = 512
 MAX_NUMERIC_LITERAL_CHARACTERS = 64
 
 MAX_AGENT_COMMAND_TIMEOUT_SECONDS = 86_400.0
+MIN_CONTEXT_WINDOW_TOKENS = 2_048
 MAX_CONTEXT_WINDOW_TOKENS = 4_194_304
+MIN_OUTPUT_TOKENS = 256
 MAX_OUTPUT_TOKENS = 1_048_576
 MAX_CHAT_VERIFICATION_REVISION = 2_147_483_647
 MAX_RECENT_TURN_LIMIT = 1_000
@@ -204,13 +206,13 @@ _CONFIG_NUMERIC_BOUNDARIES: dict[str, NumericBoundary] = {
 _PROFILE_NUMERIC_BOUNDARIES: dict[str, NumericBoundary] = {
     "context_window_tokens": NumericBoundary(
         "context window token budget",
-        2_048,
+        MIN_CONTEXT_WINDOW_TOKENS,
         MAX_CONTEXT_WINDOW_TOKENS,
         True,
     ),
     "max_output_tokens": NumericBoundary(
         "output token budget",
-        256,
+        MIN_OUTPUT_TOKENS,
         MAX_OUTPUT_TOKENS,
         True,
     ),

@@ -6,15 +6,6 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      lumina_cli_bundle_url:
-        description: HTTPS URL of the canonical Lumina CLI 0.2.0 Windows bundle ZIP
-        required: true
-        type: string
-      lumina_cli_bundle_sha256:
-        description: SHA-256 of the canonical Lumina CLI Windows bundle ZIP
-        required: true
-        type: string
 
 concurrency:
   group: lumina-lite-ci-${{ github.ref }}
@@ -25,12 +16,15 @@ permissions:
 
 jobs:
   quality:
-    name: Quality and tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+    name: Quality and tests (Windows, Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+      QT_QPA_PLATFORM: offscreen
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
         python-version: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@v6
@@ -49,41 +43,3 @@ jobs:
         run: python -m pytest tests/test_lumina_lite_runtime.py -q
       - name: Qt offscreen smoke test
         run: python -m lumina_lite.smoke
-
-  package:
-    name: Windows package with verified Lumina CLI
-    runs-on: windows-latest
-    needs: quality
-    if: github.event_name == 'workflow_dispatch'
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: |
-            requirements-lite.txt
-            requirements-build.txt
-      - name: Prepare Lite environment
-        shell: pwsh
-        run: ./scripts/setup_lite_env.ps1 -SkipDevDependencies
-      - name: Acquire and verify Lumina CLI runtime bundle
-        shell: pwsh
-        env:
-          LUMINA_CLI_ARCHIVE_URL: ${{ inputs.lumina_cli_bundle_url }}
-          LUMINA_CLI_ARCHIVE_SHA256: ${{ inputs.lumina_cli_bundle_sha256 }}
-        run: |
-          $bundleRoot = ./scripts/acquire_lumina_cli_bundle.ps1 `
-            -ArchiveUrl $env:LUMINA_CLI_ARCHIVE_URL `
-            -ExpectedSha256 $env:LUMINA_CLI_ARCHIVE_SHA256
-          "LUMINA_CLI_BUNDLE_ROOT=$bundleRoot" |
-            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Build through the canonical Lite entrypoint
-        shell: pwsh
-        run: ./scripts/build_lite.ps1
-      - uses: actions/upload-artifact@v7
-        with:
-          name: LuminaLite-windows
-          path: dist_lite/LuminaLite
-          if-no-files-found: error
-          retention-days: 14

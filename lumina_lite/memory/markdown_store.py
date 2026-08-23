@@ -20,13 +20,13 @@ from lumina_lite.memory.constants import (
     MEMORY_SCOPE_KINDS,
     MEMORY_STATUSES,
 )
+from lumina_lite.memory.conversation_history_store import ConversationHistoryStore
 from lumina_lite.memory.evidence import MemoryEvidence, normalize_memory_evidence
 from lumina_lite.memory.indexer import (
     MarkdownMemoryIndex,
     MemoryFileStamp,
     MemoryIndexEntry,
 )
-from lumina_lite.memory.markdown_history_store import MarkdownHistoryStore
 from lumina_lite.memory.memory_audit_store import MemoryAuditStore
 from lumina_lite.memory.search_terms import extract_search_terms
 from lumina_lite.memory.storage_boundaries import (
@@ -97,7 +97,7 @@ class MarkdownMemoryStore:
         self.root = Path(root)
         self.items_dir = self.root / "items"
         self.index_dir = self.root / "index"
-        self.history = MarkdownHistoryStore(self.root)
+        self.history = ConversationHistoryStore(self.root)
         self.audit = MemoryAuditStore(self.root)
         self._lock = threading.RLock()
         self._index = MarkdownMemoryIndex(self.root)

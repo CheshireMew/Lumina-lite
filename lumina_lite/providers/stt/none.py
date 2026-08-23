@@ -4,6 +4,8 @@ from __future__ import annotations
 class NoneSTTProvider:
     provider_id = "none"
     available = False
+    unavailable_reason = ""
+    model_ready = True
 
     def transcribe(self, audio_path: str) -> str:
         raise RuntimeError("STT is disabled.")

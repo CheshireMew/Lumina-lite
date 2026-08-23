@@ -3,7 +3,7 @@ from __future__ import annotations
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from lumina_lite.companion.events import EventType, RuntimeEvent
-from lumina_lite.companion.runtime import CompanionRuntime
+from lumina_lite.companion.runtime_contracts import MemoryRuntimePort
 from lumina_lite.desktop.memory_panel_controller import MemoryPanelController
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
 from lumina_lite.desktop.task_runner import DesktopTaskRunner
@@ -25,7 +25,7 @@ class QmlMemoryBridge(QObject):
     def __init__(
         self,
         *,
-        runtime: CompanionRuntime,
+        runtime: MemoryRuntimePort,
         system: QmlSystemBridge,
         task_runner: DesktopTaskRunner,
         parent: QObject | None = None,

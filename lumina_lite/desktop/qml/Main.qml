@@ -17,7 +17,28 @@ ApplicationWindow {
     flags: Qt.Window | Qt.FramelessWindowHint
     property string overlay: ""
     property var overlayStack: []
+    property Item overlayReturnFocusItem: null
+    property string observedOverlay: ""
     property bool motionOpen: false
+
+    function restoreOverlayFocus() {
+        const target = overlayReturnFocusItem
+        overlayReturnFocusItem = null
+        Qt.callLater(() => {
+            if (target && target.visible && target.enabled)
+                target.forceActiveFocus(Qt.OtherFocusReason)
+        })
+    }
+
+    onOverlayChanged: {
+        const wasOpen = observedOverlay.length > 0
+        const isOpen = overlay.length > 0
+        if (!wasOpen && isOpen)
+            overlayReturnFocusItem = window.activeFocusItem
+        observedOverlay = overlay
+        if (wasOpen && !isOpen)
+            restoreOverlayFocus()
+    }
 
     function showPrimaryOverlay(target) {
         overlayStack = []
@@ -41,7 +62,7 @@ ApplicationWindow {
     }
 
     Component.onCompleted: {
-        if (bridge.settings.setupWizardRequired)
+        if (bridge.setup.required)
             showPrimaryOverlay("setup")
     }
 
@@ -199,6 +220,7 @@ ApplicationWindow {
             Layout.fillHeight: true
             Layout.minimumWidth: 470
             onRequestHistory: window.showPrimaryOverlay("history")
+            onRequestConnections: window.showPrimaryOverlay("connections")
         }
     }
 

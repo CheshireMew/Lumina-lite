@@ -5,14 +5,16 @@ import queue
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
 
 from PySide6.QtCore import QObject, QRunnable, QThread, Signal, Slot
 
-from lumina_lite.companion.runtime import CompanionRuntime
+from lumina_lite.companion.runtime_contracts import (
+    AgentTaskRuntimePort,
+    ConversationRuntimePort,
+    SpeechRuntimePort,
+)
 from lumina_lite.config.ai_connections import ResolvedChatConnection
 from lumina_lite.config.connection_test import ConnectionTestResult, test_openai_chat_connection
-from lumina_lite.config.models import AppConfig
 from lumina_lite.desktop import attachments
 from lumina_lite.observability import new_trace_id, observability_scope
 from lumina_lite.providers.stt.audio_capture import MicrophoneCapture
@@ -21,43 +23,13 @@ logger = logging.getLogger("lumina_lite.desktop.workers")
 VOICE_AUDIO_QUEUE_MAX_SEGMENTS = 2
 
 
-class VoiceWorkerRuntime(Protocol):
-    @property
-    def config(self) -> AppConfig:
-        ...
-
-    def stt_cancellation_token(self) -> int:
-        ...
-
-    def stt_available(self) -> bool:
-        ...
-
-    def stt_unavailable_reason(self) -> str:
-        ...
-
-    def start_stt_session(self, cancellation_token: int) -> None:
-        ...
-
-    def stt_model_ready(self) -> bool:
-        ...
-
-    def transcribe_user_audio(self, audio_data: object) -> str:
-        ...
-
-    def stt_trace_id(self) -> str:
-        ...
-
-    def finish_stt_session(self) -> None:
-        ...
-
-
 class TurnThread(QThread):
     completed = Signal(int, str, str)
 
     def __init__(
         self,
         *,
-        runtime: CompanionRuntime,
+        runtime: ConversationRuntimePort,
         text: str,
         parent_trace_id: str = "",
         generation: int,
@@ -102,7 +74,13 @@ class TurnThread(QThread):
 class AgentCapabilityThread(QThread):
     snapshot_ready = Signal(int, str, object)
 
-    def __init__(self, *, runtime: CompanionRuntime, generation: int, engine: str) -> None:
+    def __init__(
+        self,
+        *,
+        runtime: AgentTaskRuntimePort,
+        generation: int,
+        engine: str,
+    ) -> None:
         super().__init__()
         self._runtime = runtime
         self._generation = generation
@@ -187,7 +165,7 @@ class VoiceInputThread(_InterruptibleThread):
     status_changed = Signal(str)
     error_text = Signal(str)
 
-    def __init__(self, *, runtime: VoiceWorkerRuntime) -> None:
+    def __init__(self, *, runtime: SpeechRuntimePort) -> None:
         super().__init__()
         self._runtime = runtime
         self._cancellation_token = runtime.stt_cancellation_token()

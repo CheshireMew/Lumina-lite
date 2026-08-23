@@ -154,7 +154,7 @@ def main() -> int:
 
     config = ConfigService.load(args.config).config
     profile = resolve_chat_profile(config.ai)
-    if profile is None or profile.provider_id in {"echo", "pollinations"}:
+    if profile is None or profile.provider_id == "echo":
         raise SystemExit("A configured OpenAI-compatible chat profile is required.")
     api_key = os.environ.get("LUMINA_LITE_LLM_API_KEY") or profile.api_key
     if not api_key:

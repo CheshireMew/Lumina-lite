@@ -83,7 +83,7 @@ TURN_ENVELOPE_SCHEMA = {
     ),
     "task_control": (
         "仅 task_control route 使用：action、task_id、permission_answer、"
-        "follow_up_task；其余 route 为 null"
+        "revision_instruction、follow_up_task；其余 route 为 null"
     ),
     "memory_intent": (
         "用户明确要求操作记忆时使用：action、category、memory_id、content、"
@@ -130,7 +130,7 @@ def turn_contract(
             "conversation": "聊天、讨论、解释、回忆或修正上一条回应",
             "clarify": "确实要执行本地任务，但 missing_inputs 仍有会实质改变结果的关键缺口",
             "task": "明确要求现在执行授权工作区内的本地任务，且 missing_inputs 为空",
-            "task_control": "查询、取消、续接任务，或回答当前 CLI 授权问题",
+            "task_control": "查询、取消、修订、续接任务，或回答当前 CLI 授权问题",
         },
         "dialogue_act_meanings": {
             "respond": "一般对话回应",

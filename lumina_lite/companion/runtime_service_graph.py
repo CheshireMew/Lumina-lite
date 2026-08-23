@@ -17,6 +17,7 @@ from lumina_lite.config.ai_connections import (
     resolve_cli_connection,
     resolve_cli_provider_config,
 )
+from lumina_lite.config.chat_availability import chat_availability_signature
 from lumina_lite.config.cli_catalog import get_cli_definition
 from lumina_lite.config.models import AppConfig
 from lumina_lite.memory.conversation_curator import ConversationCurator
@@ -61,7 +62,7 @@ class RuntimeServiceGraph:
         return cls(
             providers=providers,
             memory=memory,
-            turns=TurnRepository(memory),
+            turns=TurnRepository(memory.turns),
             role_harness=role_harness,
             conversation_curator=build_conversation_curator(
                 memory,
@@ -88,7 +89,7 @@ class ServiceGraphChanges:
 
     @property
     def provider_registry(self) -> bool:
-        return self.chat_connection or self.stt or self.tts
+        return self.chat_connection or self.chat_llm or self.stt or self.tts
 
     @property
     def requires_background_idle(self) -> bool:
@@ -114,9 +115,9 @@ def describe_service_graph_changes(
     previous_chat = resolve_chat_connection(previous.ai)
     next_chat = resolve_chat_connection(next_config.ai)
     chat_connection_changed = next_chat != previous_chat
-    chat_llm_changed = _chat_llm_signature(next_chat) != _chat_llm_signature(
-        previous_chat
-    )
+    chat_llm_changed = chat_availability_signature(
+        next_config
+    ) != chat_availability_signature(previous)
     stt_changed = _stt_signature(next_config) != _stt_signature(previous)
     tts_changed = _tts_signature(next_config) != _tts_signature(previous)
     memory_changed = next_config.memory != previous.memory
@@ -213,7 +214,7 @@ def prepare_service_graph_update(
         providers=next_providers,
         memory=next_memory,
         turns=(
-            TurnRepository(next_memory) if changes.memory else current.turns
+            TurnRepository(next_memory.turns) if changes.memory else current.turns
         ),
         role_harness=next_role_harness,
         conversation_curator=(

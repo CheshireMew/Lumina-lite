@@ -250,6 +250,7 @@ class TaskControl:
     action: str
     task_id: str = ""
     permission_answer: str = ""
+    revision_instruction: str = ""
     follow_up_task: TaskBrief | None = None
 
     def to_dict(self) -> dict[str, object]:
@@ -257,6 +258,7 @@ class TaskControl:
             "action": self.action,
             "task_id": self.task_id,
             "permission_answer": self.permission_answer,
+            "revision_instruction": self.revision_instruction,
             "follow_up_task": (
                 self.follow_up_task.to_dict() if self.follow_up_task is not None else None
             ),

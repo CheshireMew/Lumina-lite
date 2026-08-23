@@ -7,6 +7,7 @@ Surface {
     id: root
     elevated: true
     signal requestHistory()
+    signal requestConnections()
     clip: true
 
     ColumnLayout {
@@ -194,6 +195,14 @@ Surface {
                         }
 
                         IconButton {
+                            objectName: "showActiveAgentTaskDetailButton"
+                            property string taskId: modelData.task_id || ""
+                            glyph: "\uE946"
+                            label: bridge.system.tr("main.agent_task.details")
+                            onClicked: bridge.agent.showAgentTaskDetail(taskId)
+                        }
+
+                        IconButton {
                             objectName: "cancelAgentTaskButton"
                             property string taskId: modelData.task_id || ""
                             visible: Boolean(modelData.can_cancel)
@@ -201,6 +210,83 @@ Surface {
                             label: bridge.system.tr("main.agent_task.cancel")
                             accentColor: Theme.danger
                             onClicked: bridge.agent.cancelAgentTask(taskId)
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            id: agentTaskDetailCard
+            property var detail: bridge.agent.selectedAgentTaskDetail
+            visible: Boolean(detail && detail.task_id)
+            Layout.fillWidth: true
+            Layout.preferredHeight: visible ? (detail.can_revise ? 360 : 300) : 0
+            color: "#E5121722"
+            border.width: 1
+            border.color: "#48A99AF8"
+
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 14
+                spacing: 8
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                        Layout.fillWidth: true
+                        text: bridge.system.tr("main.agent_task.details")
+                        color: Theme.text
+                        font.family: Theme.font
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                    }
+                    IconButton {
+                        glyph: "\uE711"
+                        label: bridge.system.tr("main.agent_task.details_close")
+                        onClicked: bridge.agent.closeAgentTaskDetail()
+                    }
+                }
+
+                ScrollView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    TextArea {
+                        width: parent.width
+                        readOnly: true
+                        selectByMouse: true
+                        wrapMode: TextEdit.Wrap
+                        text: agentTaskDetailCard.detail.detail_text || ""
+                        color: Theme.textMuted
+                        font.family: Theme.font
+                        font.pixelSize: 11
+                        background: null
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: Boolean(agentTaskDetailCard.detail.can_revise)
+                    TextField {
+                        id: taskRevisionInput
+                        Layout.fillWidth: true
+                        placeholderText: bridge.system.tr(
+                            "main.agent_task.details_revision_placeholder"
+                        )
+                        color: Theme.text
+                    }
+                    PrimaryButton {
+                        text: bridge.system.tr(
+                            "main.agent_task.details_revision_submit"
+                        )
+                        enabled: taskRevisionInput.text.trim().length > 0
+                        onClicked: {
+                            if (bridge.agent.reviseAgentTask(
+                                        agentTaskDetailCard.detail.task_id || "",
+                                        taskRevisionInput.text.trim())) {
+                                taskRevisionInput.clear()
+                            }
                         }
                     }
                 }
@@ -289,6 +375,12 @@ Surface {
                             }
                         }
                         IconButton {
+                            glyph: "\uE946"
+                            label: bridge.system.tr("main.agent_task.details")
+                            onClicked: bridge.agent.showAgentTaskDetail(
+                                           modelData.task_id || "")
+                        }
+                        IconButton {
                             visible: modelData.status === "interrupted"
                             glyph: "\uE72C"
                             label: bridge.system.tr("main.agent_task.retry")
@@ -331,7 +423,10 @@ Surface {
                     Layout.fillWidth: true
                     Layout.minimumHeight: 46
                     Layout.maximumHeight: 112
-                    placeholderText: bridge.system.trv("main.input.placeholder", {"display_name": bridge.avatar.characterName})
+                    enabled: bridge.conversation.chatAvailable
+                    placeholderText: bridge.conversation.chatAvailable
+                                     ? bridge.system.trv("main.input.placeholder", {"display_name": bridge.avatar.characterName})
+                                     : bridge.conversation.chatUnavailableText
                     color: Theme.text
                     placeholderTextColor: Theme.textFaint
                     selectionColor: Theme.accent
@@ -382,6 +477,13 @@ Surface {
                 }
 
                 IconButton {
+                    visible: !bridge.conversation.chatAvailable
+                    glyph: "\uE968"
+                    label: bridge.system.tr("main.ai_connections")
+                    accentColor: Theme.mint
+                    onClicked: root.requestConnections()
+                }
+                IconButton {
                     glyph: bridge.conversation.attachmentBusy ? "\uE711" : "\uE722"
                     label: bridge.conversation.attachmentBusy
                            ? (bridge.conversation.attachmentCancelling
@@ -425,7 +527,9 @@ Surface {
                     visible: !bridge.conversation.turnRunning
                     glyph: "\uE724"
                     text: bridge.system.tr("main.send")
-                    enabled: input.characterCount > 0 && !input.overCharacterLimit
+                    enabled: bridge.conversation.chatAvailable
+                             && input.characterCount > 0
+                             && !input.overCharacterLimit
                     implicitWidth: 82
                     onClicked: {
                         if (bridge.conversation.sendMessage(input.text)) input.clear()

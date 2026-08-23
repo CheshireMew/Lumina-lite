@@ -3,15 +3,21 @@ from __future__ import annotations
 import threading
 from dataclasses import asdict
 from math import isfinite
-from typing import Protocol
 from uuid import uuid4
 
+from lumina_lite.companion.runtime_contracts import ConfigurationRuntimePort
 from lumina_lite.config.ai_connections import (
     profile_supports_cli,
     provider_definitions,
 )
+from lumina_lite.config.chat_availability import test_provider_enabled
 from lumina_lite.config.cli_catalog import cli_definitions, install_cli
-from lumina_lite.config.models import AppConfig, ModelProviderProfile
+from lumina_lite.config.defaults import (
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MODEL_PROFILE,
+)
+from lumina_lite.config.models import ModelProviderProfile
 from lumina_lite.config.value_boundaries import (
     numeric_boundary_for,
     text_boundary_for,
@@ -19,22 +25,12 @@ from lumina_lite.config.value_boundaries import (
 from lumina_lite.desktop.cli_catalog_service import CliCatalogService
 
 
-class ConnectionRuntime(Protocol):
-    @property
-    def config(self) -> AppConfig:
-        ...
-
-    def apply_config_patch(
-        self,
-        patch: dict[str, object],
-        *,
-        persist: bool = True,
-    ) -> object:
-        ...
-
-
 class ConnectionService:
-    def __init__(self, runtime: ConnectionRuntime, cli_catalog: CliCatalogService) -> None:
+    def __init__(
+        self,
+        runtime: ConfigurationRuntimePort,
+        cli_catalog: CliCatalogService,
+    ) -> None:
         self._runtime = runtime
         self._cli_catalog = cli_catalog
 
@@ -42,6 +38,8 @@ class ConnectionService:
         config = self._runtime.config
         definitions: list[dict[str, object]] = []
         for definition in provider_definitions():
+            if definition.provider_id == "echo" and not test_provider_enabled():
+                continue
             data = asdict(definition)
             data["profile_id"] = definition.profile_id
             definitions.append(data)
@@ -99,7 +97,7 @@ class ConnectionService:
             return False
         ai_patch: dict[str, object] = {"profiles": profiles}
         if config.ai.chat_profile_id == profile_id:
-            ai_patch["chat_profile_id"] = "builtin:pollinations"
+            ai_patch["chat_profile_id"] = ""
         if config.ai.execution_profile_id == profile_id:
             ai_patch["execution_profile_id"] = ""
         self._runtime.apply_config_patch({"ai": ai_patch}, persist=True)
@@ -124,24 +122,26 @@ def model_profile_from_editor_fields(
     return ModelProviderProfile(
         profile_id=profile_id,
         name=str(raw.get("name") or default_name).strip(),
-        provider_id=str(raw.get("provider_id") or "custom"),
+        provider_id=str(
+            raw.get("provider_id") or DEFAULT_MODEL_PROFILE["provider_id"]
+        ),
         api_key=str(raw.get("api_key") or ""),
         chat_endpoint=str(raw.get("chat_endpoint") or ""),
         chat_model=str(raw.get("chat_model") or ""),
         context_window_tokens=_positive_whole_number(
             raw.get("context_window_tokens"),
-            default=16_384,
+            default=DEFAULT_CONTEXT_WINDOW_TOKENS,
             field="context_window_tokens",
         ),
         max_output_tokens=_positive_whole_number(
             raw.get("max_output_tokens"),
-            default=2_048,
+            default=DEFAULT_MAX_OUTPUT_TOKENS,
             field="max_output_tokens",
         ),
         openai_base_url=str(raw.get("openai_base_url") or ""),
         anthropic_base_url=str(raw.get("anthropic_base_url") or ""),
         execution_api=str(
-            raw.get("execution_api") or "openai-completions"
+            raw.get("execution_api") or DEFAULT_MODEL_PROFILE["execution_api"]
         ),
         execution_model=str(raw.get("execution_model") or ""),
         heavy_model=str(raw.get("heavy_model") or ""),

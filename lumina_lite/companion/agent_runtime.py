@@ -76,7 +76,7 @@ class AgentRuntimeService:
 
     @property
     def owns_task_truth(self) -> bool:
-        return bool(getattr(self._backend, "owns_task_truth", False))
+        return self._backend.owns_task_truth
 
     def available_tools(self) -> list[str]:
         return self._backend.available_tools()
@@ -104,6 +104,9 @@ class AgentRuntimeService:
 
     def capability_status(self) -> dict[str, object]:
         return self._backend.capability_status()
+
+    def extension_catalog(self) -> dict[str, object]:
+        return self._backend.extension_catalog()
 
     def account_status(self) -> AgentAccountStatus:
         return self._backend.account_status()

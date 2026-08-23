@@ -26,17 +26,6 @@ def _shutdown_agent_manager(manager, *, timeout_ms: int = 5_000) -> None:
     assert report.ok
 
 
-def _override_test_cli_process(runtime: AgentRuntimeService, command: list[str]) -> None:
-    runtime.workspace_root.mkdir(parents=True, exist_ok=True)
-    runtime._backend._command = lambda: list(command)  # type: ignore[method-assign]
-    if hasattr(runtime._backend, "_inspect_isolation"):
-        runtime._backend._inspect_isolation = lambda _executable: {  # type: ignore[method-assign]
-            "available": True,
-            "reason_code": "",
-            "detail": "",
-        }
-
-
 def test_action_executor_fails_explicitly_when_lifecycle_returns_no_token(
     tmp_path: Path,
     monkeypatch,
@@ -153,44 +142,79 @@ def test_role_affect_is_the_single_tts_style_source() -> None:
     assert tts_style_for_affect("sleepy") == "quiet"
     assert tts_style_for_affect("neutral") == "natural"
 
-def test_control_window_formats_agent_task_plan_for_chat_panel() -> None:
+def test_control_window_formats_persisted_agent_task_detail() -> None:
     from lumina_lite.desktop.i18n import translator
     from lumina_lite.desktop.presentation import (
         agent_capability_status_text,
         agent_cli_permission_options,
-        agent_step_status_text,
-        agent_task_plan_text,
+        agent_task_detail_text,
     )
 
     payload = {
         "goal": "创建计划文件",
-        "step_count": 2,
-        "steps": [
+        "status": "running",
+        "status_label": "执行中",
+        "stage_label": "Agent 正在处理",
+        "elapsed_text": "0:12",
+        "workspace_root": "D:/workspace",
+        "cli_id": "lumina_cli",
+        "permission_mode": "accept_edits",
+        "plan": {
+            "revision": 2,
+            "steps": [
+                {
+                    "id": "boundary",
+                    "index": 1,
+                    "summary": "确认任务目标、工作区和授权边界",
+                    "status": "completed",
+                    "detail": "授权工作区：D:/workspace",
+                },
+                {
+                    "id": "execution",
+                    "index": 2,
+                    "summary": "通过 lumina_cli 执行任务",
+                    "status": "running",
+                    "detail": "正在执行已确认的工作。",
+                },
+                {
+                    "id": "verification",
+                    "index": 3,
+                    "summary": "核对执行结果和工作区产物",
+                    "status": "pending",
+                    "detail": "等待执行完成后验证。",
+                },
+            ],
+        },
+        "verification": [
             {
-                "index": 1,
-                "tool": "list_dir",
-                "risk": "low",
-                "summary": "查看 . 的文件列表",
-            },
+                "status": "passed",
+                "kind": "process_exit",
+                "summary": "退出码 0",
+            }
+        ],
+        "sources": [
             {
-                "index": 2,
-                "tool": "write_text",
-                "risk": "medium",
-                "summary": "写入 plans/today.txt（6 字）",
-                "arguments": {"content": {"chars": 6}},
-            },
+                "label": "用户任务",
+                "kind": "user_request",
+                "excerpt": "创建计划文件",
+            }
+        ],
+        "artifacts": [
+            {
+                "change": "created",
+                "relative_path": "plans/today.txt",
+            }
         ],
     }
 
-    text = agent_task_plan_text(payload, translator("zh-CN"))
+    text = agent_task_detail_text(payload, translator("zh-CN"))
 
-    assert text == "我会这样做：创建计划文件\n1. 查看 . 的文件列表\n2. 写入 plans/today.txt（6 字） · medium"
-    assert "先整理需求" not in text
-    assert agent_step_status_text(payload["steps"][1], translator("zh-CN")) == "执行：写入 plans/today.txt（6 字）"
-
-    assert agent_task_plan_text({"goal": "空任务", "steps": []}, translator("zh-CN")) == (
-        "我会这样做：空任务\n还没有可执行步骤。"
-    )
+    assert "执行计划 · 第 2 版" in text
+    assert "2. [执行中] 通过 lumina_cli 执行任务" in text
+    assert "验证回执" in text
+    assert "输入来源" in text
+    assert "工作区产物" in text
+    assert "plans/today.txt" in text
     assert agent_cli_permission_options(
         {
             "options": ["允许 (yes)", "拒绝 (no)"],
@@ -372,9 +396,21 @@ def test_external_cli_prompt_uses_task_brief_without_companion_persona(tmp_path:
     assert "Run commands from the authorized workspace" in prompt
     assert '"status":"completed|failed"' in prompt
 
-def test_settings_dialog_agent_cli_default_executable_hint() -> None:
+def test_settings_dialog_agent_cli_default_executable_hint(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import lumina_lite.config.lumina_cli_runtime as cli_runtime
     from lumina_lite.companion.agent_cli_protocol import _codex_app_server_command, _grok_acp_command
     from lumina_lite.config.cli_catalog import cli_definitions, get_cli_definition
+
+    monkeypatch.delenv("LUMINA_LITE_CLI_EXECUTABLE", raising=False)
+    monkeypatch.delenv("LUMINA_CLI_DEV_ROOT", raising=False)
+    monkeypatch.setattr(
+        cli_runtime,
+        "application_root",
+        lambda: tmp_path / "isolated-app",
+    )
 
     claude_default = default_agent_cli_argv("claude_code")
     codex_default = default_agent_cli_argv("codex_cli")
@@ -389,7 +425,7 @@ def test_settings_dialog_agent_cli_default_executable_hint() -> None:
     assert codex_default[0] == "codex"
     assert codex_default[1:] == ("app-server", "--stdio")
     assert grok_default == ("grok", "agent", "stdio")
-    assert default_agent_cli_argv("lumina_cli")
+    assert default_agent_cli_argv("lumina_cli") == ()
     assert {item.cli_id for item in cli_definitions()} == {
         "lumina_cli",
         "claude_code",
@@ -1552,7 +1588,7 @@ def test_agent_runtime_can_execute_third_party_cli_backend(tmp_path: Path) -> No
         allow_shell=False,
         command_timeout_seconds=10,
     )
-    _override_test_cli_process(
+    override_test_cli_process(
         agent_runtime,
         [
             sys.executable,
@@ -1606,7 +1642,7 @@ def test_runtime_rejects_unchanged_preexisting_expected_output(tmp_path: Path) -
         allow_shell=False,
         command_timeout_seconds=10,
     )
-    _override_test_cli_process(runtime, [sys.executable, str(script)])
+    override_test_cli_process(runtime, [sys.executable, str(script)])
 
     result = runtime.run(
         AgentExecutionRequest(
@@ -1681,6 +1717,88 @@ def test_agent_runtime_builds_lumina_cli_as_the_builtin_backend(tmp_path: Path) 
     assert status["command_source"] == "bundled_fixed_version"
 
 
+def test_lumina_cli_discovers_verified_extensions_and_steers_same_task(
+    tmp_path: Path,
+) -> None:
+    from lumina_lite.companion.agent_backend_lumina import LuminaCliBackend
+
+    class Client:
+        client_id = "lite_extension_test"
+
+        def __init__(self) -> None:
+            self.requests: list[tuple[str, object]] = []
+
+        def add_notification_listener(self, _listener) -> None:
+            return None
+
+        def request(self, method: str, params: object = None):
+            self.requests.append((method, params))
+            if method == "extension.list":
+                return [
+                    {
+                        "id": "extension_record_1",
+                        "status": "enabled",
+                        "source": "@example/lumina-tools@1.0.0",
+                        "manifest": {
+                            "id": "example.tools",
+                            "name": "Example Tools",
+                            "version": "1.0.0",
+                            "apiVersion": "lumina.extension.v1",
+                            "entry": "index.js",
+                            "capabilities": ["agent.tool"],
+                            "resources": {
+                                "skills": ["skills/example/SKILL.md"],
+                                "prompts": [],
+                                "themes": [],
+                            },
+                        },
+                    }
+                ]
+            if method == "extension.runtime":
+                return {
+                    "entries": [str(tmp_path / "index.js")],
+                    "resources": {
+                        "skills": [str(tmp_path / "SKILL.md")],
+                        "prompts": [],
+                        "themes": [],
+                    },
+                }
+            if method == "task.steer":
+                return {"id": "task_steer", "status": "queued"}
+            raise AssertionError(method)
+
+        def close(self) -> None:
+            return None
+
+    client = Client()
+    backend = LuminaCliBackend(
+        events=EventBus(),
+        workspace_root=tmp_path,
+        state_root=tmp_path / "state",
+        timeout_seconds=10,
+        client=client,  # type: ignore[arg-type]
+    )
+
+    catalog = backend.extension_catalog()
+    assert catalog["supported"] is True
+    assert catalog["verified"] is True
+    assert catalog["enabled"] == 1
+    assert catalog["runtime_resources"] == {
+        "skills": 1,
+        "prompts": 0,
+        "themes": 0,
+    }
+    assert catalog["items"][0]["capabilities"] == ["agent.tool"]
+    assert backend.steer_task("task_steer", "改成生成 Markdown") == {
+        "id": "task_steer",
+        "status": "queued",
+    }
+    assert client.requests[-1] == (
+        "task.steer",
+        {"id": "task_steer", "instruction": "改成生成 Markdown"},
+    )
+
+
 def test_agent_execution_request_uses_strict_shared_task_boundaries() -> None:
     from lumina_lite.companion.agent_models import (
         MAX_AGENT_TASK_ID_CHARS,
@@ -1752,17 +1870,25 @@ def test_agent_runtime_reports_cli_capability_status(tmp_path: Path, monkeypatch
     codex_path = tmp_path / "codex.cmd"
     codex_path.write_text("@echo off\n", encoding="utf-8")
     monkeypatch.setattr(
-        "lumina_lite.companion.agent_backend_base.resolve_cli_executable",
+        "lumina_lite.companion.agent_command_resolver.resolve_cli_executable",
         lambda definition: str(codex_path) if definition.cli_id == "codex_cli" else "",
     )
     monkeypatch.setattr(
-        "lumina_lite.companion.agent_backend_base.find_external_executable",
+        "lumina_lite.companion.agent_command_resolver.find_external_executable",
         lambda _name, **_kwargs: None,
     )
     monkeypatch.setattr(
-        CodexCliBackend,
-        "_probe_command",
-        lambda self, executable: {"available": True, "reason": "", "version": "codex test"},
+        "lumina_lite.companion.agent_capability_probe.find_external_executable",
+        lambda _name, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        custom_runtime._backend._capability_probe,
+        "_probe_version",
+        lambda executable: {
+            "available": True,
+            "reason": "",
+            "version": "codex test",
+        },
     )
     monkeypatch.setattr(
         CodexCliBackend,
@@ -1815,12 +1941,12 @@ def test_claude_capability_reports_unsupported_owned_options(
         if option != "--safe-mode"
     )
     monkeypatch.setattr(
-        "lumina_lite.companion.agent_backend_base.resolve_cli_executable",
+        "lumina_lite.companion.agent_command_resolver.resolve_cli_executable",
         lambda _definition: str(executable),
     )
     monkeypatch.setattr(
-        runtime._backend,
-        "_probe_command",
+        runtime._backend._capability_probe,
+        "_probe_version",
         lambda _executable: {
             "available": True,
             "reason": "",
@@ -2022,6 +2148,8 @@ def test_agent_account_mode_receives_no_api_routing_environment(
     monkeypatch,
     cli_id: str,
 ) -> None:
+    if cli_id == "lumina_cli":
+        stub_lumina_cli_runtime_available(monkeypatch)
     for key, value in _CLI_ROUTING_ENVIRONMENT.items():
         monkeypatch.setenv(key, value)
     runtime = AgentRuntimeService(
@@ -2061,7 +2189,11 @@ def test_agent_account_mode_receives_no_api_routing_environment(
     )
 
 
-def test_companion_runtime_capability_snapshot_includes_agent_status(tmp_path: Path) -> None:
+def test_companion_runtime_capability_snapshot_includes_agent_status(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    stub_lumina_cli_runtime_available(monkeypatch)
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
         desktop=DesktopSection(),
@@ -2093,10 +2225,10 @@ def test_companion_runtime_capability_snapshot_includes_agent_status(tmp_path: P
 
     status = runtime.capability_snapshot()
 
-    assert status["llm"]["provider"] == "builtin:pollinations"
-    assert status["llm"]["configured_provider"] == "builtin:pollinations"
-    assert status["llm"]["available"] is True
-    assert status["llm"]["reason_code"] == ""
+    assert status["llm"]["provider"] == "unavailable"
+    assert status["llm"]["configured_provider"] == ""
+    assert status["llm"]["available"] is False
+    assert status["llm"]["reason_code"] == "not_configured"
     assert status["agent"]["engine"] == "lumina_cli"
     assert status["agent"]["available"] is False
     assert status["agent"]["reason"] == "config_missing"
@@ -2136,7 +2268,7 @@ def test_agent_runtime_parses_claude_stream_json_backend(tmp_path: Path) -> None
         allow_shell=False,
         command_timeout_seconds=10,
     )
-    _override_test_cli_process(
+    override_test_cli_process(
         agent_runtime,
         [sys.executable, str(script), "--input-format", "stream-json"],
     )
@@ -2192,7 +2324,7 @@ def test_claude_cli_delete_is_confirmed_from_real_filesystem_result(tmp_path: Pa
         command_timeout_seconds=10,
         permission_mode="accept_edits",
     )
-    _override_test_cli_process(
+    override_test_cli_process(
         runtime,
         [sys.executable, str(script), str(workspace), "--input-format", "stream-json"],
     )
@@ -2241,7 +2373,7 @@ def test_claude_cli_claimed_delete_fails_when_file_still_exists(tmp_path: Path) 
         command_timeout_seconds=10,
         permission_mode="accept_edits",
     )
-    _override_test_cli_process(
+    override_test_cli_process(
         runtime,
         [sys.executable, str(script), "--input-format", "stream-json"],
     )
@@ -2280,7 +2412,7 @@ def test_claude_nested_tool_error_overrides_exit_zero_and_success_claim(tmp_path
         command_timeout_seconds=10,
         permission_mode="accept_edits",
     )
-    _override_test_cli_process(
+    override_test_cli_process(
         runtime,
         [sys.executable, str(script), "--input-format", "stream-json"],
     )
@@ -2308,7 +2440,7 @@ def test_external_cli_rejects_exit_zero_without_structured_outcome(tmp_path: Pat
         command_timeout_seconds=10,
         permission_mode="accept_edits",
     )
-    _override_test_cli_process(runtime, [sys.executable, str(script)])
+    override_test_cli_process(runtime, [sys.executable, str(script)])
 
     result = runtime.run(AgentExecutionRequest(goal="ambiguous result"))
 
@@ -2334,7 +2466,7 @@ def test_external_cli_rejects_file_outcome_without_required_check(tmp_path: Path
         command_timeout_seconds=10,
         permission_mode="accept_edits",
     )
-    _override_test_cli_process(runtime, [sys.executable, str(script)])
+    override_test_cli_process(runtime, [sys.executable, str(script)])
 
     result = runtime.run(
         AgentExecutionRequest(
@@ -2369,7 +2501,7 @@ def test_external_cli_rejects_workspace_changes_without_checks(tmp_path: Path) -
         command_timeout_seconds=10,
         permission_mode="accept_edits",
     )
-    _override_test_cli_process(runtime, [sys.executable, str(script)])
+    override_test_cli_process(runtime, [sys.executable, str(script)])
 
     result = runtime.run(AgentExecutionRequest(goal="change workspace"))
 
@@ -2568,7 +2700,7 @@ def test_agent_runtime_parses_codex_json_backend(tmp_path: Path) -> None:
         allow_shell=False,
         command_timeout_seconds=10,
     )
-    _override_test_cli_process(agent_runtime, [sys.executable, str(script)])
+    override_test_cli_process(agent_runtime, [sys.executable, str(script)])
 
     result = agent_runtime.run(AgentExecutionRequest(goal="codex json task"))
 
@@ -2629,7 +2761,7 @@ def test_agent_runtime_runs_grok_acp_and_approves_workspace_edit(tmp_path: Path)
         command_timeout_seconds=10,
         permission_mode="auto",
     )
-    _override_test_cli_process(agent_runtime, [sys.executable, str(script), str(workspace)])
+    override_test_cli_process(agent_runtime, [sys.executable, str(script), str(workspace)])
 
     result = agent_runtime.run(AgentExecutionRequest(goal="grok acp task"))
 
@@ -2685,7 +2817,7 @@ def test_codex_app_server_relays_real_approval_request_to_ui(tmp_path: Path) -> 
             assert runtime.answer_permission(str(event.payload["question_id"]), "yes")
 
     events.subscribe(capture)
-    _override_test_cli_process(runtime, [sys.executable, str(script)])
+    override_test_cli_process(runtime, [sys.executable, str(script)])
 
     result = runtime.run(AgentExecutionRequest(goal="approval relay"))
 
@@ -2829,7 +2961,7 @@ def test_claude_assistant_tool_use_is_not_misclassified_as_permission(tmp_path: 
         command_timeout_seconds=10,
         permission_mode="accept_edits",
     )
-    _override_test_cli_process(runtime, [sys.executable, str(script), "--input-format", "stream-json"])
+    override_test_cli_process(runtime, [sys.executable, str(script), "--input-format", "stream-json"])
 
     result = runtime.run(AgentExecutionRequest(goal="normal tool event"))
 
@@ -2897,7 +3029,7 @@ def test_agent_runtime_injects_claude_connection_config(tmp_path: Path) -> None:
         ),
     )
     claude_arguments = agent_runtime._backend._command()[1:]
-    _override_test_cli_process(
+    override_test_cli_process(
         agent_runtime,
         [sys.executable, str(script), *claude_arguments],
     )
@@ -2907,10 +3039,15 @@ def test_agent_runtime_injects_claude_connection_config(tmp_path: Path) -> None:
     assert result.ok is True
     assert "claude api injected" in result.results[0].output
     assert plan_payloads
-    displayed_command = str(plan_payloads[0]["steps"][0]["arguments"]["command"])
-    assert "agent-key" not in displayed_command
-    assert "--settings" in displayed_command
-    assert "--model agent-main" in displayed_command
+    plan_payload = plan_payloads[0]
+    assert [step["id"] for step in plan_payload["steps"]] == [
+        "boundary",
+        "execution",
+        "verification",
+    ]
+    serialized_plan = json.dumps(plan_payload, ensure_ascii=False)
+    assert "agent-key" not in serialized_plan
+    assert "ANTHROPIC_AUTH_TOKEN" not in serialized_plan
 
 def test_agent_runtime_injects_codex_connection_config(tmp_path: Path) -> None:
     script = tmp_path / "fake_codex_api.py"
@@ -2957,7 +3094,7 @@ def test_agent_runtime_injects_codex_connection_config(tmp_path: Path) -> None:
         ),
     )
     codex_arguments = agent_runtime._backend._command()[1:]
-    _override_test_cli_process(
+    override_test_cli_process(
         agent_runtime,
         [sys.executable, str(script), *codex_arguments],
     )
@@ -3006,7 +3143,7 @@ def test_agent_runtime_answers_cli_permission_request(tmp_path: Path) -> None:
         command_timeout_seconds=10,
         permission_mode="accept_edits",
     )
-    _override_test_cli_process(
+    override_test_cli_process(
         agent_runtime,
         [sys.executable, str(script), "--input-format", "stream-json"],
     )
@@ -3048,7 +3185,7 @@ def test_agent_runtime_times_out_unanswered_cli_permission_request(tmp_path: Pat
         command_timeout_seconds=1.0,
         permission_mode="accept_edits",
     )
-    _override_test_cli_process(
+    override_test_cli_process(
         agent_runtime,
         [sys.executable, str(script), "--input-format", "stream-json"],
     )
@@ -3085,7 +3222,7 @@ def test_agent_runtime_cancels_running_cli_backend(tmp_path: Path) -> None:
         allow_shell=False,
         command_timeout_seconds=10,
     )
-    _override_test_cli_process(agent_runtime, [sys.executable, str(script)])
+    override_test_cli_process(agent_runtime, [sys.executable, str(script)])
     result_holder: list[AgentTaskResult] = []
     thread = threading.Thread(
         target=lambda: result_holder.append(agent_runtime.run(AgentExecutionRequest(goal="cancel cli"))),
@@ -3571,6 +3708,60 @@ def test_agent_task_presentation_failure_preserves_completed_execution(tmp_path:
     assert snapshot["presentation_error"] == "result model unavailable"
     assert runtime_errors[-1]["kind"] == "agent_result_presentation"
     _shutdown_agent_manager(manager)
+
+
+def test_agent_task_store_migrates_localized_v1_stage_to_phase_code(
+    tmp_path: Path,
+) -> None:
+    from lumina_lite.companion.agent_task_manager import (
+        AgentTaskManager,
+        AgentTaskWork,
+    )
+    from lumina_lite.companion.agent_task_store import AgentTaskStore
+
+    task_root = tmp_path / "tasks"
+    manager = AgentTaskManager(
+        events=EventBus(),
+        cancel_active_execution=lambda: True,
+        store=AgentTaskStore(task_root),
+    )
+    manager.submit(
+        AgentTaskWork(
+            task_id="task_legacy_stage",
+            goal="验证旧任务记录迁移",
+            runner=lambda: AgentTaskResult(
+                goal="验证旧任务记录迁移",
+                results=[ActionResult(tool="test", ok=True, output="done")],
+            ),
+            on_finished=lambda _result: None,
+            workspace_root=str(tmp_path),
+        )
+    )
+    assert manager.wait_for_idle(timeout=2)
+    _shutdown_agent_manager(manager)
+
+    record_path = task_root / "records" / "task_legacy_stage.json"
+    legacy = json.loads(record_path.read_text(encoding="utf-8"))
+    legacy["schema_version"] = 1
+    legacy["stage"] = "任务已经完成"
+    legacy.pop("phase_code")
+    record_path.write_text(
+        json.dumps(legacy, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    migrated_store = AgentTaskStore(task_root)
+    migrated = migrated_store.get(
+        "task_legacy_stage",
+        workspace_root=tmp_path,
+    )
+    persisted = json.loads(record_path.read_text(encoding="utf-8"))
+
+    assert migrated is not None
+    assert migrated["phase_code"] == "completed"
+    assert persisted["schema_version"] == 2
+    assert persisted["phase_code"] == "completed"
+    assert "stage" not in persisted
 
 
 def test_cancelling_during_finalization_stops_presentation_and_has_one_terminal_state(
@@ -4984,7 +5175,9 @@ def test_action_executor_rejects_non_finite_or_non_positive_timeout(
 
 def test_agent_backend_requires_existing_authorized_workspace_without_creating_it(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
+    stub_lumina_cli_runtime_available(monkeypatch)
     missing = tmp_path / "missing-workspace"
     runtime = AgentRuntimeService(
         cli_id="lumina_cli",
@@ -5073,7 +5266,7 @@ def test_execution_lifecycle_uses_hidden_process_group_and_agent_stdio(
 
     process = lifecycle.start_process(
         token,
-        list(default_agent_cli_argv("lumina_cli")),
+        ["fake-agent.exe"],
         cwd=tmp_path,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -5351,8 +5544,12 @@ def test_action_executor_limits_command_output(tmp_path: Path) -> None:
         AgentAction(
             "run_command",
             {
-                "command": ["python", "-c", "print('x' * 50)"],
-                "output_limit": 12,
+                "command": [
+                    "python",
+                    "-c",
+                    "import sys; sys.stdout.write('HEAD' + 'x' * 50 + 'TAIL')",
+                ],
+                "output_limit": 20,
             },
         )
     )
@@ -5367,8 +5564,9 @@ def test_action_executor_limits_command_output(tmp_path: Path) -> None:
     )
 
     assert result.ok is True
-    assert result.output.startswith("xxxxxxxxxxxx")
-    assert "truncated" in result.output
+    assert result.output.startswith("HEAD")
+    assert "truncated 38 chars; final output follows" in result.output
+    assert result.output.endswith("TAIL")
     assert invalid_limit.ok is False
     assert "output_limit" in invalid_limit.error
     assert invalid_limit.output == ""
@@ -6075,7 +6273,7 @@ def test_codex_app_server_sends_current_permission_enums(
         command_timeout_seconds=10,
         permission_mode=permission_mode,
     )
-    _override_test_cli_process(
+    override_test_cli_process(
         runtime,
         [sys.executable, str(script), sandbox, approval_policy],
     )
@@ -6219,3 +6417,60 @@ def test_codex_command_and_file_approval_keep_decision_schema_and_deny_escape(
         "result": {"decision": "decline"},
     }
     assert "permissions" not in payload["result"]
+def test_runtime_switches_agent_executor_and_task_owner_as_one_service_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lumina_lite.companion.agent_backend_lumina import LuminaCliBackend
+    from lumina_lite.companion.agent_task_manager import AgentTaskManager
+    from lumina_lite.companion.lumina_cli_task_manager import LuminaCliTaskManager
+
+    monkeypatch.setattr(LuminaCliBackend, "all_tasks", lambda _self: [])
+    monkeypatch.setattr(
+        LuminaCliBackend,
+        "resume_waiting_tasks",
+        lambda _self, _records=None: [],
+    )
+    config = AppConfig(
+        app=AppSection(data_dir=tmp_path),
+        companion=CompanionSection(user_name="Tester"),
+        memory=MemorySection(path=tmp_path / "memory"),
+        providers=ProvidersSection(stt="none", tts="none"),
+        ai=AiSection(chat_profile_id="builtin:echo"),
+        agent=AgentSection(
+            mode="agent",
+            cli_id="lumina_cli",
+            workspace_root=tmp_path / "workspace",
+        ),
+    )
+    events = EventBus()
+    runtime = CompanionRuntime(
+        config_service=ConfigService.in_memory(config),
+        event_bus=events,
+        service_graph=RuntimeServiceGraph.create(config=config, events=events),
+        avatar_director=AvatarDirector(events),
+    )
+    first_manager = runtime._background_agent._tasks
+    assert isinstance(first_manager, LuminaCliTaskManager)
+    assert runtime._services.agent_runtime.owns_task_truth
+
+    runtime.apply_config_patch(
+        {"agent": {"cli_id": "codex_cli"}},
+        persist=False,
+    )
+    local_manager = runtime._background_agent._tasks
+    assert isinstance(local_manager, AgentTaskManager)
+    assert not runtime._services.agent_runtime.owns_task_truth
+    assert first_manager._shutdown
+
+    runtime.apply_config_patch(
+        {"agent": {"cli_id": "lumina_cli"}},
+        persist=False,
+    )
+    final_manager = runtime._background_agent._tasks
+    assert isinstance(final_manager, LuminaCliTaskManager)
+    assert runtime._services.agent_runtime.owns_task_truth
+    assert local_manager._shutdown
+
+    runtime.request_shutdown()
+    assert runtime.wait_for_shutdown(ShutdownDeadline.after_milliseconds(3_000)).ok

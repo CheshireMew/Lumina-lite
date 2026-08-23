@@ -6,7 +6,7 @@ from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from lumina_lite.avatar.registry import AvatarResolution
 from lumina_lite.companion.events import EventType, RuntimeEvent
-from lumina_lite.companion.runtime import CompanionRuntime
+from lumina_lite.companion.runtime_contracts import AvatarRuntimePort
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.avatar_presentation_controller import (
     MAX_AVATAR_VIEW_STATE_BYTES,
@@ -23,7 +23,7 @@ class QmlAvatarBridge(QObject):
     def __init__(
         self,
         *,
-        runtime: CompanionRuntime,
+        runtime: AvatarRuntimePort,
         playback: AvatarPlaybackController,
         system: QmlSystemBridge,
         turn_running: Callable[[], bool],

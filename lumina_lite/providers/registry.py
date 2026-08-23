@@ -4,6 +4,7 @@ import threading
 from collections.abc import Mapping
 
 from lumina_lite.config.ai_connections import resolve_chat_connection
+from lumina_lite.config.chat_availability import resolve_chat_availability
 from lumina_lite.config.models import AppConfig
 from lumina_lite.providers.llm.echo import EchoLLMProvider
 from lumina_lite.providers.llm.openai_compatible import OpenAICompatibleLLMProvider
@@ -30,6 +31,10 @@ class ProviderRegistry:
             config.ai,
             environment=environment,
         )
+        self.chat_availability = resolve_chat_availability(
+            config,
+            environment=environment,
+        )
         self.llm = self._create_llm()
         self.stt = self._create_stt(config.providers.stt)
         self.tts = self._create_tts(config.providers.tts)
@@ -52,6 +57,10 @@ class ProviderRegistry:
         registry._provider_errors = {}
         registry.chat_connection = resolve_chat_connection(
             config.ai,
+            environment=environment,
+        )
+        registry.chat_availability = resolve_chat_availability(
+            config,
             environment=environment,
         )
 
@@ -87,11 +96,12 @@ class ProviderRegistry:
 
     def _create_llm(self) -> LLMProvider:
         connection = self.chat_connection
-        if connection.available and connection.provider_id == "echo":
+        availability = self.chat_availability
+        if availability.available and connection.provider_id == "echo":
             return EchoLLMProvider()
-        if connection.available:
+        if availability.available:
             return OpenAICompatibleLLMProvider.from_connection(connection)
-        reason = connection.reason or "The selected chat connection is unavailable."
+        reason = availability.reason or "The selected chat connection is unavailable."
         self._provider_errors["llm"] = reason
         return UnavailableLLMProvider(reason)
 
@@ -126,11 +136,13 @@ class ProviderRegistry:
     def capability_status(self) -> dict[str, dict[str, object]]:
         return {
             "llm": {
-                "provider": getattr(self.llm, "provider_id", self._config.ai.chat_profile_id),
+                "provider": self.llm.provider_id,
                 "configured_provider": self._config.ai.chat_profile_id,
                 "available": "llm" not in self._provider_errors,
                 "reason": self._provider_errors.get("llm", ""),
-                "reason_code": self.chat_connection.reason_code,
+                "reason_code": self.chat_availability.reason_code,
+                "configured": self.chat_availability.configured,
+                "verified": self.chat_availability.verified,
             },
             "stt": {
                 "provider": self.stt.provider_id,

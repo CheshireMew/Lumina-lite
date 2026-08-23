@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QTimer
@@ -18,6 +19,7 @@ from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.avatar_window import AvatarWindow
 from lumina_lite.desktop.event_bridge import QtEventBridge
 from lumina_lite.desktop.qml_window import QmlControlWindow
+from lumina_lite.desktop.quit_coordinator import ApplicationQuitCoordinator
 from lumina_lite.desktop.tray import TrayController
 from lumina_lite.diagnostics import (
     config_revision,
@@ -27,7 +29,7 @@ from lumina_lite.diagnostics import (
     runtime_environment_snapshot,
 )
 from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
-from lumina_lite.smoke import smoke_duration_ms
+from lumina_lite.smoke_flags import smoke_duration_ms
 
 logger = logging.getLogger("lumina_lite.app")
 APPLICATION_SHUTDOWN_TIMEOUT_MS = 30_000
@@ -117,31 +119,47 @@ class DesktopShell:
             playback=self.avatar_playback,
             display_name=self.avatar_director.display_name,
         )
+        self.tray: TrayController | None = None
         self.control_window = QmlControlWindow(
             runtime=self.runtime,
             playback=self.avatar_playback,
             avatar_resolution=self.avatar_resolution,
             can_hide_to_tray=lambda: bool(
-                getattr(self, "tray", None) is not None
+                self.tray is not None
                 and self.tray.available
             ),
-            quit_application=self.app.quit,
+            request_application_quit=self.request_quit,
         )
-        self.tray = TrayController(
+        tray = TrayController(
             app=self.app,
             avatar_window=self.avatar_window,
             show_control_window=self.show_control_window,
+            request_quit=self.request_quit,
             app_name=self.config.app.name,
             language=self.config.app.language,
         )
-        self.app.setQuitOnLastWindowClosed(not self.tray.available)
+        self.tray = tray
+        self.app.setQuitOnLastWindowClosed(not tray.available)
         self._shell_event_bridge = QtEventBridge()
         self._shell_event_bridge.event_received.connect(self._handle_runtime_event)
         self.events.subscribe(self.avatar_playback.post_event)
         self.events.subscribe(self.control_window.post_event)
         self.events.subscribe(self._shell_event_bridge.post)
         self._shutdown_report: ShutdownReport | None = None
-        self.app.aboutToQuit.connect(self.shutdown)
+        self._shutdown_requested = False
+        self._quit_coordinator = ApplicationQuitCoordinator(
+            app=self.app,
+            request_shutdown=self._request_shutdown_domains,
+            wait_for_shutdown=self._wait_for_shutdown_domains,
+            commit_quit=self.app.quit,
+            language=lambda: self.config.app.language,
+            on_terminal=self._record_shutdown_report,
+            timeout_ms=APPLICATION_SHUTDOWN_TIMEOUT_MS,
+            parent=self.app,
+        )
+        self.app.aboutToQuit.connect(
+            self._quit_coordinator.ensure_shutdown_requested
+        )
 
     def run(self) -> int:
         self._show_initial_windows()
@@ -149,7 +167,7 @@ class DesktopShell:
         smoke_ms = smoke_duration_ms()
         if smoke_ms > 0:
             self.control_window.exercise_overlays_for_smoke(smoke_ms)
-            QTimer.singleShot(smoke_ms, self.app.quit)
+            QTimer.singleShot(smoke_ms, self.request_quit)
         return self.app.exec()
 
     def _show_initial_windows(self) -> None:
@@ -160,7 +178,7 @@ class DesktopShell:
         if (
             not self.config.desktop.start_avatar_window
             and not self.config.desktop.start_control_window
-            and not self.tray.available
+            and not (self.tray is not None and self.tray.available)
         ):
             logger.warning(
                 "No startup window was configured and the system tray is "
@@ -172,29 +190,63 @@ class DesktopShell:
         if self._shutdown_report is not None:
             return self._shutdown_report
         logger.info("APPLICATION SHUTDOWN requested")
+        started_at = time.monotonic()
         deadline = ShutdownDeadline.after_milliseconds(
             APPLICATION_SHUTDOWN_TIMEOUT_MS
         )
-        # Every domain receives cancellation before any domain begins waiting.
-        # Frame decoding shares the Qt pool with desktop bridge work, so it must
-        # be cancelled before the control window's shared pool wait.
-        self.avatar_playback.stop()
-        self.control_window.request_shutdown()
-        self.runtime.request_shutdown()
-        desktop_report = self.control_window.wait_for_shutdown(deadline)
-        runtime_report = self.runtime.wait_for_shutdown(deadline)
-        report = ShutdownReport.combine(desktop_report, runtime_report)
-        self._shutdown_report = report
-        if not report.ok:
+        self._request_shutdown_domains()
+        report = self._wait_for_shutdown_domains(deadline)
+        self._record_shutdown_report(report)
+        elapsed_ms = round((time.monotonic() - started_at) * 1000)
+        if report.ok:
+            logger.info(
+                "APPLICATION SHUTDOWN COMPLETE | elapsed_ms=%s",
+                elapsed_ms,
+            )
+        else:
             logger.critical(
-                "APPLICATION SHUTDOWN INCOMPLETE | lingering_workers=%s",
+                "APPLICATION SHUTDOWN INCOMPLETE | elapsed_ms=%s | "
+                "lingering_workers=%s",
+                elapsed_ms,
                 ",".join(report.lingering_workers),
             )
         return report
 
+    def request_quit(self) -> None:
+        self._quit_coordinator.request_quit()
+
+    def _request_shutdown_domains(self) -> None:
+        if self._shutdown_requested:
+            return
+        self._shutdown_requested = True
+        # Every domain receives cancellation before any domain begins waiting.
+        # Avatar decoding and desktop work own separate pools and are drained in
+        # that order before the runtime services are closed.
+        self.avatar_playback.stop()
+        self.control_window.request_shutdown()
+        self.runtime.prepare_for_shutdown()
+
+    def _wait_for_shutdown_domains(
+        self,
+        deadline: ShutdownDeadline,
+    ) -> ShutdownReport:
+        desktop_report = self.control_window.wait_for_shutdown(deadline)
+        if not desktop_report.ok:
+            return desktop_report
+        if not self.avatar_playback.wait_for_done(
+            deadline.remaining_milliseconds()
+        ):
+            return ShutdownReport(("avatar-frame-decoder",))
+        self.runtime.request_shutdown()
+        runtime_report = self.runtime.wait_for_shutdown(deadline)
+        return ShutdownReport.combine(desktop_report, runtime_report)
+
+    def _record_shutdown_report(self, report: ShutdownReport) -> None:
+        self._shutdown_report = report
+
     def show_control_window(self) -> None:
         if self.control_window.isMinimized():
-            self.control_window.showNormal()
+            self.control_window.restore_from_minimized()
         else:
             self.control_window.show()
         self.control_window.raise_()
@@ -219,7 +271,9 @@ class DesktopShell:
                 }
             ),
         )
-        self.tray.set_language(self.config.app.language)
-        self.tray.set_app_name(self.config.app.name)
+        tray = self.tray
+        if tray is not None:
+            tray.set_language(self.config.app.language)
+            tray.set_app_name(self.config.app.name)
         self.control_window.set_app_name(self.config.app.name)
         self.avatar_window.set_always_on_top(self.config.desktop.avatar_always_on_top)

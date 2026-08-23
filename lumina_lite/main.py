@@ -14,7 +14,7 @@ def main() -> int:
     _configure_qt_environment()
     configure_console_logging()
     startup_log_path = _configure_bootstrap_logging()
-    from lumina_lite.smoke import (
+    from lumina_lite.smoke_monitor import (
         finish_qml_smoke,
         install_qml_smoke_error_handler,
     )

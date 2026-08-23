@@ -7,12 +7,12 @@
 ```text
 用户消息
   -> CompanionRuntime
-  -> MemoryService 提供 Markdown 事实与最近对话
+  -> MemoryService 提供 Markdown 长期记忆与 JSONL 最近对话
   -> RoleHarness 构建有 token 预算、带 source_id 的 ContextPack
   -> 聊天 provider 返回 ConversationTurnEnvelope
   -> 本地门禁校验 route、字段、来源与表达形式
   -> 以 message_id + turn_id 发布完整回复、角色状态、动作与 TTS
-  -> TurnRepository 写入 Markdown 对话历史
+  -> TurnRepository 写入 JSONL 对话历史
 ```
 
 `RoleHarness` 同时决定 `route`、`dialogue_act`、场景、意图、回复策略、`speech`、`affect` 和来源声明。生产代码中不存在前置角色判断或第二次角色润色。

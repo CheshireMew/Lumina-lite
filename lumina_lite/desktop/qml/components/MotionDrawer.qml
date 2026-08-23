@@ -26,6 +26,8 @@ Surface {
             Button {
                 id: motionButton
                 width:parent.width; height:46; hoverEnabled:true
+                text: modelData.label
+                Accessible.name: text
                 contentItem: Row {
                     leftPadding: 12
                     spacing: 10

@@ -41,3 +41,9 @@ jobs:
             echo "Deleted architecture reference found in an active boundary."
             exit 1
           fi
+      - name: Reject retired paths, generated artifacts and oversized Git blobs
+        shell: pwsh
+        run: |
+          python -m lumina_lite.tooling.repository_guard --all-history
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m lumina_lite.tooling.repository_guard

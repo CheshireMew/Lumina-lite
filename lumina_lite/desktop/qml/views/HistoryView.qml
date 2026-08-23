@@ -27,6 +27,9 @@ OverlayShell {
                     width: dates.cellWidth - 12
                     height: dates.cellHeight - 12
                     hoverEnabled: true
+                    text: modelData
+                    Accessible.name: text
+                    Accessible.description: bridge.system.tr("history.dialog.jump")
                     contentItem: Column {
                         anchors.centerIn: parent
                         spacing: 6

@@ -73,10 +73,10 @@ class SpeechRuntime:
         return self._providers.stt.available
 
     def stt_unavailable_reason(self) -> str:
-        return str(getattr(self._providers.stt, "unavailable_reason", ""))
+        return self._providers.stt.unavailable_reason
 
     def stt_model_ready(self) -> bool:
-        return bool(getattr(self._providers.stt, "model_ready", True))
+        return self._providers.stt.model_ready
 
     def stt_cancellation_token(self) -> int:
         with self._service_graph_lock:
@@ -92,10 +92,8 @@ class SpeechRuntime:
                 raise RuntimeError("A voice input session is already active.")
             self._stt_session_active = True
             self._stt_trace_id = new_trace_id("trace_stt")
-            start_stt = getattr(self._providers.stt, "start", None)
             try:
-                if callable(start_stt):
-                    start_stt()
+                self._providers.stt.start()
             except Exception:
                 self._stt_session_active = False
                 self._stt_trace_id = ""
@@ -117,9 +115,7 @@ class SpeechRuntime:
     def cancel_stt(self) -> None:
         with self._service_graph_lock:
             self._stt_cancellation_generation += 1
-            stop_stt = getattr(self._providers.stt, "stop", None)
-            if callable(stop_stt):
-                stop_stt()
+            self._providers.stt.stop()
 
     def cancel_audio(self) -> None:
         self.cancel_stt()
@@ -213,7 +209,7 @@ class SpeechRuntime:
     def _transcribe_user_audio_traced(self, audio_data: object) -> str:
         stt = self._providers.stt
         if not stt.available:
-            reason = str(getattr(stt, "unavailable_reason", "")) or "STT is disabled."
+            reason = stt.unavailable_reason or "STT is disabled."
             raise RuntimeError(reason)
         provider = stt.provider_id
         audio_size = (
@@ -309,9 +305,7 @@ class SpeechRuntime:
                 self._tts_queue.task_done()
 
     def _stop_tts(self) -> None:
-        stop = getattr(self._providers.tts, "stop", None)
-        if callable(stop):
-            stop()
+        self._providers.tts.stop()
 
     def _speak_assistant_message(
         self,
@@ -330,10 +324,8 @@ class SpeechRuntime:
             or generation != self.current_tts_generation()
         ):
             return False
-        start = getattr(tts, "start", None)
         try:
-            if callable(start):
-                start()
+            tts.start()
         except Exception as exc:
             logger.error(
                 "TTS START FAILED | exception_type=%s",
@@ -359,9 +351,7 @@ class SpeechRuntime:
             )
             return True
         if self._shutdown_event.is_set() or generation != self.current_tts_generation():
-            stop = getattr(tts, "stop", None)
-            if callable(stop):
-                stop()
+            tts.stop()
             return False
         speech_duration_ms = estimate_speech_duration_ms(assistant_message)
         self._events.publish(

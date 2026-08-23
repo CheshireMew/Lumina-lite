@@ -22,7 +22,7 @@ Claude Code、Codex CLI、Grok Build、Lumina CLI 在产品层都是同一种对
 - 执行绑定：`AppConfig.agent.cli_id`、`AppConfig.agent.auth_mode`、`AppConfig.ai.execution_profile_id`。
 - 授权文件夹与权限：`AppConfig.agent.workspace_root`、`permission_mode`。
 
-Lumina CLI 后端的任务唯一真源是 CLI 后台服务的 SQLite 事件记录，Lite 的 `LuminaCliTaskManager` 只保存运行中的内存投影，不另写任务文件。其他外部 CLI 仍使用 Lite 本地任务服务。同一个任务只有一个所有者，不会在两边各维护一份状态。
+Lumina CLI 后端的任务唯一真源是 CLI 后台服务的 SQLite 事件记录，Lite 的 `LuminaCliTaskManager` 只保存运行中的内存投影，不另写任务文件。其他外部 CLI 仍由 Lite 的 `AgentTaskStore` 持久化。同一个任务只有一个所有者，不会在两边各维护一份状态。
 
 配置不保存任意 argv。正式版只加载随 Lite 发布并校验过版本的 Lumina CLI；开发模式只有显式设置 `LUMINA_CLI_DEV_ROOT` 才会使用独立源码目录。
 
@@ -38,7 +38,7 @@ command_timeout_seconds = 120
 permission_mode = "plan"
 
 [ai]
-chat_profile_id = "builtin:pollinations"
+chat_profile_id = "deepseek-main"
 execution_profile_id = "deepseek-main"
 
 [[ai.profiles]]
@@ -97,16 +97,22 @@ Agent 任务的唯一输入是协议顶层 `taskBrief`，权限意图是顶层 `
 
 Lite 使用稳定的 `task_id` 创建任务，并订阅同一条任务记录。Lite 断开后，依赖 Lite 临时凭据的任务进入 `waiting_client`；凭据不会落盘。相同 Lite 客户端重连并重新提供凭据后，后台服务继续原任务，而不是新建第二条记录。
 
+任务详情使用一份版本化执行合同，不把外部 CLI 的内部推理冒充成计划。合同固定记录三段真实生命周期：确认目标与授权边界、调用选定 CLI、验证结果与工作区产物。Lite 本地任务把合同、任务上下文来源、验证回执和产物写进同一任务记录；Lumina CLI 任务则从 daemon 的 `taskBrief`、状态、`result.evidence` 和 `result.artifacts` 重建同一投影。`task.steer` 只修订 daemon 中原有任务，Lite 不创建第二条任务真源；不支持 steer 的一次性外部 CLI 明确报告不可原地修订。
+
 Lite 只有在最终角色回复和会话记录成功写入后，才调用 `task.acknowledge`。因此 CLI 完成但 Lite 暂时关闭时，结果不会丢失；重连后仍可投递给用户。
 
 ## 扩展与工作记忆
 
 Lumina CLI 原生扩展由独立版本的 `lumina.extension.v1` 管理。npm、Git 或本地来源先进入暂存状态，展示来源和能力；持久启用必须由用户确认。启用后的扩展由同一后台登记同时提供给 TUI 和后台 Agent。Pi 扩展兼容只存在于独立的 `@lumina-cli/pi-compat` 包，Lumina 核心不依赖它，也不跟随 Pi 核心更新。
 
+Lite 只消费 `extension.list` 和 `extension.runtime` 做发现与核验：核对 manifest 版本、来源、声明能力、启用状态以及实际装载的 entry/skill/prompt/theme 数量。扩展的暂存、启用和禁用仍由 Lumina CLI 负责，Lite 不实现第二套扩展安装器。MCP 如果存在，也只是 `lumina.extension.v1` 下的一种可选能力，不进入 Lite runtime 核心。
+
 项目工作记忆存放在 Lumina CLI 数据目录，并按工作区标识隔离。Markdown 是可读真源，SQLite FTS5 只做索引。自动记录只接受已经验证的命令、文件和检查结果；不生成用户画像、人物关系或角色记忆，也不使用 embedding 或向量库。
 
 ## UI
 
 “神经链接”页面只展示：聊天模型、任务执行 CLI、模型来源、执行模型和服务商 API Key。内置预设隐藏协议地址；只有“自定义服务商”展开兼容端点。CLI 路径、环境变量、Claude 模型映射和 Codex provider 参数不向用户暴露。
+
+Ollama 是免密聊天预设：Lite 通过 `/api/tags` 探测服务和发现模型，再把用户选择写入现有 OpenAI-compatible 聊天 profile，并继续使用同一条真实连接测试。Lite 不下载模型、不管理 Ollama 进程，也不建立第二套本地模型运行时。
 
 首次运行诊断向导读取同一份运行配置并探测聊天资料、选定 CLI、账号登录状态、授权工作区、麦克风与 TTS 语音。完成状态持久化为 `app.setup_completed`，设置页可以随时重新运行。核心检查未通过时，最终操作明确显示为“稍后处理并关闭向导”；这只表示用户选择暂时关闭向导，未通过项目仍会持续显示在设置页，也不会被改写成成功状态。

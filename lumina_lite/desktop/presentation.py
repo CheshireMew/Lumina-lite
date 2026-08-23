@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from lumina_lite.desktop.config_recovery import format_config_recovery_text
 from lumina_lite.desktop.i18n import Translator
 
@@ -312,34 +314,131 @@ def setup_check_text(payload: dict[str, object], tr: Translator) -> str:
     return "\n".join(lines)
 
 
-def agent_task_plan_text(payload: dict[str, object], tr: Translator) -> str:
-    goal = str(payload.get("goal") or "").strip()
-    lines = [tr.t("main.agent_plan.title", goal=goal or "Agent task")]
-    steps = payload.get("steps")
-    if not isinstance(steps, list) or not steps:
-        lines.append(tr.t("main.agent_plan.empty"))
-        return "\n".join(lines)
-    for fallback_index, step in enumerate(steps, start=1):
-        if not isinstance(step, dict):
+def agent_task_detail_text(payload: dict[str, object], tr: Translator) -> str:
+    none = tr.t("main.agent_task.details_none")
+    lines = [
+        str(payload.get("goal") or tr.t("main.agent_task.title")),
+        " · ".join(
+            value
+            for value in (
+                str(payload.get("status_label") or payload.get("status") or ""),
+                str(payload.get("stage_label") or ""),
+                str(payload.get("elapsed_text") or ""),
+            )
+            if value
+        ),
+        "",
+        tr.t("main.agent_task.details_permissions"),
+        tr.t(
+            "main.agent_task.details_workspace",
+            value=str(payload.get("workspace_root") or none),
+        ),
+        tr.t(
+            "main.agent_task.details_cli",
+            value=str(payload.get("cli_id") or none),
+        ),
+        tr.t(
+            "main.agent_task.details_permission_mode",
+            value=str(payload.get("permission_mode") or none),
+        ),
+    ]
+
+    raw_plan = payload.get("plan")
+    plan = raw_plan if isinstance(raw_plan, dict) else {}
+    lines.extend(
+        (
+            "",
+            tr.t(
+                "main.agent_task.details_plan",
+                revision=str(plan.get("revision") or 1),
+            ),
+        )
+    )
+    raw_steps = plan.get("steps")
+    steps = raw_steps if isinstance(raw_steps, list) else []
+    if not steps:
+        lines.append(none)
+    for fallback_index, raw_step in enumerate(steps, start=1):
+        if not isinstance(raw_step, dict):
             continue
-        try:
-            index = int(step.get("index") or fallback_index)
-        except (TypeError, ValueError):
-            index = fallback_index
-        summary = str(step.get("summary") or step.get("tool") or "").strip()
-        if not summary:
-            continue
-        risk = str(step.get("risk") or "").strip()
-        suffix = f" · {risk}" if risk and risk != "low" else ""
-        lines.append(tr.t("main.agent_plan.step", index=index, summary=f"{summary}{suffix}"))
-    if len(lines) == 1:
-        lines.append(tr.t("main.agent_plan.empty"))
-    return "\n".join(lines)
+        status = str(raw_step.get("status") or "pending")
+        status_label = tr.t(f"main.agent_task.plan_step.{status}")
+        summary = str(raw_step.get("summary") or "").strip()
+        lines.append(
+            f"{raw_step.get('index') or fallback_index}. [{status_label}] {summary}"
+        )
+        detail = str(raw_step.get("detail") or "").strip()
+        if detail:
+            lines.append(f"   {detail}")
+
+    _append_receipt_section(
+        lines,
+        title=tr.t("main.agent_task.details_verification"),
+        raw_items=payload.get("verification"),
+        none=none,
+        formatter=lambda item: " · ".join(
+            value
+            for value in (
+                str(item.get("status") or ""),
+                str(item.get("kind") or ""),
+                str(item.get("summary") or ""),
+                str(item.get("path") or ""),
+            )
+            if value
+        ),
+    )
+    _append_receipt_section(
+        lines,
+        title=tr.t("main.agent_task.details_sources"),
+        raw_items=payload.get("sources"),
+        none=none,
+        formatter=lambda item: " · ".join(
+            value
+            for value in (
+                str(item.get("label") or item.get("kind") or ""),
+                str(item.get("reference") or ""),
+                str(item.get("excerpt") or ""),
+            )
+            if value
+        ),
+    )
+    _append_receipt_section(
+        lines,
+        title=tr.t("main.agent_task.details_artifacts"),
+        raw_items=payload.get("artifacts"),
+        none=none,
+        formatter=lambda item: " · ".join(
+            value
+            for value in (
+                str(item.get("change") or ""),
+                str(item.get("relative_path") or item.get("path") or ""),
+            )
+            if value
+        ),
+    )
+    return "\n".join(lines).strip()
 
 
-def agent_step_status_text(payload: dict[str, object], tr: Translator) -> str:
-    summary = str(payload.get("summary") or payload.get("tool") or "").strip()
-    return tr.t("main.agent_step.running", summary=summary or "Agent")
+def _append_receipt_section(
+    lines: list[str],
+    *,
+    title: str,
+    raw_items: object,
+    none: str,
+    formatter: Callable[[dict[str, object]], str],
+) -> None:
+    lines.extend(("", title))
+    items = raw_items if isinstance(raw_items, list) else []
+    appended = False
+    for raw_item in items:
+        if not isinstance(raw_item, dict):
+            continue
+        text = formatter(raw_item)
+        if text:
+            lines.append(f"- {text}")
+            appended = True
+    if not appended:
+        lines.append(none)
 
 
 def agent_permission_prompt(

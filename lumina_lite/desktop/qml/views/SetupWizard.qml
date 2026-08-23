@@ -9,18 +9,18 @@ OverlayShell {
     objectName: "setupWizard"
     title: bridge.system.tr("setup.title")
     subtitle: bridge.system.tr("setup.subtitle")
-    statusText: bridge.settings.configMutationDeferred
+    statusText: bridge.configuration.deferred
                 ? bridge.system.tr("settings.changes_deferred.status") : ""
     glyph: "\uE9D9"
     property int step: 0
     property var snapshot: ({})
-    property var accountStatus: bridge.settings.agentAccountStatus
+    property var accountStatus: bridge.connections.agentAccountStatus
     property string connectionTestState: ""
     property string connectionTestMessage: ""
     signal openRequested(string target)
 
     function refresh() {
-        snapshot = bridge.settings.setupDiagnosticSnapshot()
+        snapshot = bridge.setup.diagnosticSnapshot()
     }
 
     function statusRows() {
@@ -51,16 +51,20 @@ OverlayShell {
 
     Component.onCompleted: {
         refresh()
-        bridge.settings.refreshSpeechModelStatus()
+        bridge.speech.refreshStatus()
     }
     Connections {
-        target: bridge.settings
+        target: bridge.connections
         function onOptionsChanged() { root.refresh() }
         function onConnectionTestFinished(ok, message) {
             root.connectionTestState = ok ? "ok" : "error"
             root.connectionTestMessage = message
             root.refresh()
         }
+    }
+    Connections {
+        target: bridge.setup
+        function onChanged() { root.refresh() }
         function onSetupCompletionFinished(ok, error) {
             if (ok)
                 root.closeRequested()
@@ -155,14 +159,14 @@ OverlayShell {
                                 }
                                 Row {
                                     spacing: 10
-                                    PrimaryButton { text:bridge.system.tr("setup.refresh"); subtle:true; onClicked:{bridge.settings.rescanCliCatalogs();root.refresh()} }
+                                    PrimaryButton { text:bridge.system.tr("setup.refresh"); subtle:true; onClicked:{bridge.connections.rescanCliCatalogs();root.refresh()} }
                                     PrimaryButton {
-                                        text: bridge.settings.connectionTestBusy ? bridge.system.tr("connections.testing") : bridge.system.tr("setup.test_chat")
-                                        enabled: !bridge.settings.connectionTestBusy
+                                        text: bridge.connections.connectionTestBusy ? bridge.system.tr("connections.testing") : bridge.system.tr("setup.test_chat")
+                                        enabled: !bridge.connections.connectionTestBusy
                                         onClicked: {
                                             root.connectionTestState = "running"
                                             root.connectionTestMessage = bridge.system.tr("setup.testing")
-                                            bridge.settings.testActiveChatConnection()
+                                            bridge.connections.testActiveChatConnection()
                                         }
                                     }
                                     PrimaryButton { text:bridge.system.tr("setup.open_connections"); subtle:true; onClicked:root.openRequested("connections") }
@@ -180,9 +184,9 @@ OverlayShell {
                                     visible: !!(root.snapshot.execution || {}).required
                                              && (root.snapshot.execution || {}).auth_mode === "account"
                                     status: root.accountStatus
-                                    onLoginRequested: bridge.settings.loginAgentAccount()
-                                    onCancelRequested: bridge.settings.cancelAgentAccountLogin()
-                                    onRefreshRequested: bridge.settings.refreshAgentAccountStatus()
+                                    onLoginRequested: bridge.connections.loginAgentAccount()
+                                    onCancelRequested: bridge.connections.cancelAgentAccountLogin()
+                                    onRefreshRequested: bridge.connections.refreshAgentAccountStatus()
                                 }
                                 Text { width:parent.width;text:bridge.system.tr("setup.outside_read_rule");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap }
                                 PrimaryButton { text:bridge.system.tr("setup.open_settings");subtle:true;onClicked:root.openRequested("settings") }
@@ -199,7 +203,7 @@ OverlayShell {
                             width: parent.width
                             height: setupSpeechModelStatus.active ? 186 : ((setupSpeechModelStatus.error || "").length > 0 ? 180 : 150)
                             visible: root.snapshot.stt_provider === "sensevoice"
-                            property var setupSpeechModelStatus: bridge.settings.speechModelStatus
+                            property var setupSpeechModelStatus: bridge.speech.status
                             surfaceColor: setupSpeechModelStatus.ready ? "#1648C9A9" : "#161F2430"
                             Column {
                                 anchors.fill: parent
@@ -229,13 +233,13 @@ OverlayShell {
                                     PrimaryButton {
                                         visible: setupSpeechModelCard.setupSpeechModelStatus.canDownload
                                         text: setupSpeechModelCard.setupSpeechModelStatus.resumable ? bridge.system.tr("settings.speech_model.resume") : bridge.system.tr("settings.speech_model.download")
-                                        onClicked: bridge.settings.prepareSpeechModel()
+                                        onClicked: bridge.speech.prepare()
                                     }
                                     PrimaryButton {
                                         visible: setupSpeechModelCard.setupSpeechModelStatus.canCancel
                                         danger: true
                                         text: bridge.system.tr("settings.speech_model.cancel")
-                                        onClicked: bridge.settings.cancelSpeechModelPreparation()
+                                        onClicked: bridge.speech.cancelPreparation()
                                     }
                                 }
                             }
@@ -271,13 +275,13 @@ OverlayShell {
                               : (root.snapshot.ready
                                  ? bridge.system.tr("setup.complete")
                                  : bridge.system.tr("setup.defer_and_close"))
-                        enabled: root.step < 4 || !bridge.settings.configMutationBusy
+                        enabled: root.step < 4 || !bridge.configuration.busy
                         onClicked: {
                             if (root.step < 4) {
                                 root.step++
                                 root.refresh()
                             } else {
-                                bridge.settings.completeSetupWizard()
+                                bridge.setup.complete()
                             }
                         }
                     }

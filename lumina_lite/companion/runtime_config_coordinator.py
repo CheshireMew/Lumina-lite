@@ -79,6 +79,9 @@ class RuntimeConfigCoordinator:
 
         changes = describe_service_graph_changes(previous, next_config)
         turn_lock_acquired = False
+        prepared_task_manager: Any | None = None
+        retired_task_manager: Any | None = None
+        task_manager_swapped = False
         if changes.requires_foreground_idle:
             turn_lock_acquired = self._turn_lock.acquire(blocking=False)
             if not turn_lock_acquired:
@@ -88,16 +91,16 @@ class RuntimeConfigCoordinator:
                     "while a turn is running.",
                 )
         try:
-            if (
-                self._background_agent.active_snapshots()
-                and changes.requires_background_idle
-            ):
-                raise ConfigMutationBlockedError(
-                    "background_task_active",
-                    "Runtime services cannot change while a background task is active.",
-                )
             curation_paused = False
             with self._service_graph_lock:
+                if changes.requires_background_idle and (
+                    self._background_agent.active_snapshots()
+                    or not self._background_agent.can_reconfigure()
+                ):
+                    raise ConfigMutationBlockedError(
+                        "background_task_active",
+                        "Runtime services cannot change while a background task is active.",
+                    )
                 if changes.stt and self._speech.stt_session_active():
                     raise ConfigMutationBlockedError(
                         "voice_input_active",
@@ -112,6 +115,10 @@ class RuntimeConfigCoordinator:
                     events=self._events,
                     changes=changes,
                 )
+                if changes.agent_execution:
+                    prepared_task_manager = self._background_agent.prepare_task_manager(
+                        next_services.agent_runtime
+                    )
 
                 self._config_service.commit(next_config, persist=persist)
                 try:
@@ -130,6 +137,11 @@ class RuntimeConfigCoordinator:
                         previous_services.agent_runtime.cancel()
 
                     self._replace_services(next_services)
+                    if prepared_task_manager is not None:
+                        retired_task_manager = self._background_agent.replace_task_manager(
+                            prepared_task_manager
+                        )
+                        task_manager_swapped = True
                     if changes.provider_registry:
                         self._speech.replace_providers(next_services.providers)
                     if changes.avatar:
@@ -147,6 +159,12 @@ class RuntimeConfigCoordinator:
                         )
                         self._avatar.set_state("idle")
                 except Exception as service_error:
+                    if task_manager_swapped and retired_task_manager is not None:
+                        failed_manager = self._background_agent.replace_task_manager(
+                            retired_task_manager
+                        )
+                        self._background_agent.dispose_task_manager(failed_manager)
+                        task_manager_swapped = False
                     self._replace_services(previous_services)
                     self._speech.replace_providers(
                         previous_services.providers
@@ -171,9 +189,21 @@ class RuntimeConfigCoordinator:
                 finally:
                     if curation_paused:
                         self._runtime_memory.finish_service_change()
+        except Exception:
+            if prepared_task_manager is not None and not task_manager_swapped:
+                current_manager = (
+                    retired_task_manager
+                    if retired_task_manager is prepared_task_manager
+                    else prepared_task_manager
+                )
+                self._background_agent.dispose_task_manager(current_manager)
+            raise
         finally:
             if turn_lock_acquired:
                 self._turn_lock.release()
+
+        if retired_task_manager is not None:
+            self._background_agent.dispose_task_manager(retired_task_manager)
 
         try:
             audit = append_config_audit(

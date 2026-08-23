@@ -22,6 +22,10 @@ from lumina_lite.tooling.iteration_controller import (
 )
 from lumina_lite.tooling.json_artifacts import json_digest
 from lumina_lite.tooling.quality_gate import QUALITY_STEPS, quality_step_command
+from lumina_lite.tooling.repository_state import (
+    ITERATION_SCHEMA_VERSION,
+    capture_repository_state,
+)
 
 RUNTIME_TEST_TIMEOUT_SECONDS = 600
 
@@ -99,12 +103,12 @@ class ProjectIterationService:
 def default_lite_checks() -> list[IterationCheck]:
     old_multimodal_pattern = "|".join(
         [
-            "vis" + "ion",
-            "Vis" + "ion",
-            "embed" + "ding",
-            "enable_" + "embed" + "ding",
-            "Vis" + "ionProvider",
-            "None" + "Vis" + "ionProvider",
+            rf"\b{'vis' + 'ion'}\b",
+            rf"\b{'Vis' + 'ion'}\b",
+            rf"\b{'embed' + 'ding'}\b",
+            rf"\b{'enable_' + 'embed' + 'ding'}\b",
+            rf"\b{'Vis' + 'ionProvider'}\b",
+            rf"\b{'None' + 'Vis' + 'ionProvider'}\b",
         ]
     )
     misleading_docs_pattern = "|".join(
@@ -113,7 +117,7 @@ def default_lite_checks() -> list[IterationCheck]:
             "可选 STT/TTS/" + "Vis" + "ion",
             "STT、TTS、" + "Vis" + "ion",
             "enable_" + "embed" + "ding_index",
-            "vis" + "ion = \"none\"",
+            "vis" + 'ion = "none"',
         ]
     )
     return [
@@ -278,11 +282,14 @@ def write_iteration_reports(
     result: ProjectIterationResult,
     *,
     output_dir: str | Path,
+    base_dir: str | Path | None = None,
 ) -> tuple[Path, Path]:
     target_dir = Path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     data = iteration_result_to_dict(result)
     data["created_at"] = datetime.now(timezone.utc).isoformat()
+    data["schema_version"] = ITERATION_SCHEMA_VERSION
+    data["repository_state"] = capture_repository_state(base_dir or Path.cwd())
 
     json_path = target_dir / "latest.json"
     markdown_path = target_dir / "latest.md"
@@ -297,7 +304,12 @@ def write_project_iteration_artifacts(
     output_dir: str | Path,
     base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    json_path, markdown_path = write_iteration_reports(result, output_dir=output_dir)
+    base = Path(base_dir) if base_dir is not None else Path.cwd()
+    json_path, markdown_path = write_iteration_reports(
+        result,
+        output_dir=output_dir,
+        base_dir=base,
+    )
     report_data = load_next_task(json_path)
     next_task_json, next_task_markdown = write_next_task(
         report_data,
@@ -314,12 +326,12 @@ def write_project_iteration_artifacts(
         active_task,
         output_dir=output_dir,
     )
-    artifact_chain = verify_iteration_artifact_chain(output_dir=output_dir, base_dir=base_dir)
+    artifact_chain = verify_iteration_artifact_chain(output_dir=output_dir, base_dir=base)
     artifact_chain_json, artifact_chain_markdown = write_artifact_chain_report(
         artifact_chain,
         output_dir=output_dir,
     )
-    iteration_status = build_iteration_status(output_dir=output_dir, base_dir=base_dir)
+    iteration_status = build_iteration_status(output_dir=output_dir, base_dir=base)
     iteration_status_json, iteration_status_markdown = write_iteration_status_report(
         iteration_status,
         output_dir=output_dir,
@@ -386,7 +398,9 @@ def build_next_task(
         steps = _repair_steps_for_failed_checks(failed)
     elif dirty_paths:
         title = "Stabilize current Lumina Lite worktree"
-        objective = "Review, verify, and document the current dirty worktree before starting a new implementation scope."
+        objective = (
+            "Review, verify, and document the current dirty worktree before starting a new implementation scope."
+        )
         steps = [
             "Review the current worktree snapshot and avoid overwriting unrelated changes.",
             "Group dirty paths by architecture boundary and confirm each change serves the Lite Agent companion target.",
@@ -396,7 +410,9 @@ def build_next_task(
         ]
     else:
         title = "Continue the next scoped Lumina Lite iteration"
-        objective = "Choose the next small implementation task that moves Lumina Lite toward the Agent companion target."
+        objective = (
+            "Choose the next small implementation task that moves Lumina Lite toward the Agent companion target."
+        )
         steps = [
             "Review the current worktree snapshot and avoid overwriting unrelated changes.",
             "Pick one scoped task from the current project direction.",
@@ -405,6 +421,8 @@ def build_next_task(
         ]
 
     return {
+        "schema_version": ITERATION_SCHEMA_VERSION,
+        "repository_state": report_data.get("repository_state") or {},
         "title": title,
         "objective": objective,
         "source_report": str(source_report),
@@ -424,12 +442,16 @@ def build_next_task(
 
 
 def _format_markdown_report(data: dict[str, Any]) -> str:
+    repository_state = data.get("repository_state") or {}
     lines = [
         "# Lumina Lite Iteration Check",
         "",
         f"- created_at: {data.get('created_at', '')}",
         f"- status: {'ok' if data.get('ok') else 'failed'}",
         f"- goal: {data.get('goal', '')}",
+        f"- schema_version: {data.get('schema_version', '')}",
+        f"- git_head: {repository_state.get('head', '')}",
+        f"- repository_content_digest: {repository_state.get('content_digest', '')}",
         "",
         "## Next Actions",
         "",
@@ -475,6 +497,7 @@ def _format_markdown_report(data: dict[str, Any]) -> str:
 
 
 def _format_next_task_markdown(task: dict[str, Any]) -> str:
+    repository_state = task.get("repository_state") or {}
     lines = [
         "# Next Lumina Lite Iteration Task",
         "",
@@ -482,6 +505,9 @@ def _format_next_task_markdown(task: dict[str, Any]) -> str:
         f"- source_report: {task.get('source_report', '')}",
         f"- source_report_created_at: {task.get('source_report_created_at', '')}",
         f"- source_report_digest: {task.get('source_report_digest', '')}",
+        f"- schema_version: {task.get('schema_version', '')}",
+        f"- git_head: {repository_state.get('head', '')}",
+        f"- repository_content_digest: {repository_state.get('content_digest', '')}",
         "",
         "## Objective",
         "",
@@ -605,4 +631,3 @@ def _pytest_failures_from_detail(detail: str) -> list[str]:
         if stripped.startswith("FAILED "):
             actions.append(f"Start with `{stripped.removeprefix('FAILED ').split(' - ', 1)[0]}`.")
     return dedupe_strings(actions[:5])
-

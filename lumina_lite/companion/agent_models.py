@@ -262,6 +262,10 @@ class CliProcessResult:
 
 class AgentBackend(Protocol):
     @property
+    def owns_task_truth(self) -> bool:
+        ...
+
+    @property
     def engine(self) -> str:
         ...
 
@@ -297,6 +301,9 @@ class AgentBackend(Protocol):
         ...
 
     def capability_status(self) -> dict[str, object]:
+        ...
+
+    def extension_catalog(self) -> dict[str, object]:
         ...
 
     def account_status(self) -> AgentAccountStatus:

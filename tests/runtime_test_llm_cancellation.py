@@ -10,6 +10,10 @@ from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextPack
 from lumina_lite.companion.events import EventBus
 from lumina_lite.companion.role.harness import RoleHarness
+from lumina_lite.config.defaults import (
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+)
 from lumina_lite.config.models import AppConfig, AppSection, MemorySection, ProvidersSection
 from lumina_lite.memory.markdown_store import MarkdownMemoryStore
 from lumina_lite.memory.memory_service import MemoryService
@@ -374,6 +378,8 @@ def test_finished_request_cannot_release_another_active_response(monkeypatch) ->
 
 class _CancelDuringStartProvider:
     provider_id = "cancel_during_start"
+    context_window_tokens = DEFAULT_CONTEXT_WINDOW_TOKENS
+    max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS
 
     def __init__(self) -> None:
         self.cancelled = False

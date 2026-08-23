@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from lumina_lite.atomic_io import durable_append_text
 from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
+from lumina_lite.memory.corruption import StorageCorruption
 from lumina_lite.memory.storage_boundaries import (
     MAX_MEMORY_AUDIT_FILE_BYTES,
     StorageBoundaryError,
@@ -32,24 +33,8 @@ class MemoryAuditStorageLimitError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class MemoryAuditCorruption:
-    path: str
-    reason_code: str
-    line: int
-    observed_bytes: int = 0
-    limit_bytes: int = 0
-
-    def to_dict(self) -> dict[str, object]:
-        result: dict[str, object] = {
-            "path": self.path,
-            "reason_code": self.reason_code,
-            "line": self.line,
-        }
-        if self.observed_bytes:
-            result["observed_bytes"] = self.observed_bytes
-        if self.limit_bytes:
-            result["limit_bytes"] = self.limit_bytes
-        return result
+class MemoryAuditCorruption(StorageCorruption):
+    pass
 
 
 class MemoryAuditStore:

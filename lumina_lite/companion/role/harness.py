@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from lumina_lite.companion.context import CompanionContext
-from lumina_lite.companion.context_pack import ContextPack
+from lumina_lite.companion.context_pack import ContextMessage, ContextPack
 from lumina_lite.companion.role.context_builder import (
     build_role_context_pack,
     estimate_context_pack_tokens,
@@ -202,8 +202,8 @@ class RoleHarness:
             system_prompt=CONVERSATION_TURN_KERNEL,
             role_context=role_context,
             conversation=conversation if forced_act is None else (),
-            context_window_tokens=getattr(provider, "context_window_tokens", 16_384),
-            max_output_tokens=getattr(provider, "max_output_tokens", 2_048),
+            context_window_tokens=provider.context_window_tokens,
+            max_output_tokens=provider.max_output_tokens,
             retry_system_reserve_tokens=_RETRY_SYSTEM_RESERVE_TOKENS,
         )
         if on_context_pack is not None:
@@ -295,12 +295,14 @@ class RoleHarness:
         return envelope
 
 
-def _conversation_sources(conversation: tuple[object, ...]) -> list[dict[str, str]]:
+def _conversation_sources(
+    conversation: tuple[ContextMessage, ...],
+) -> list[dict[str, str]]:
     sources: list[dict[str, str]] = []
     for index, message in enumerate(conversation, start=1):
-        role = str(getattr(message, "role", "") or "message")
-        turn_id = str(getattr(message, "turn_id", "") or f"recent_{index}")
-        if str(getattr(message, "content", "") or "").strip():
+        role = message.role or "message"
+        turn_id = message.turn_id or f"recent_{index}"
+        if message.content.strip():
             sources.append(
                 {
                     "id": f"{turn_id}:{role}",

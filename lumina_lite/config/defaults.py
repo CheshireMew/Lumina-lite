@@ -3,6 +3,15 @@ from __future__ import annotations
 from typing import Any
 
 DEFAULT_SYSTEM_PROMPT = ""
+DEFAULT_CONTEXT_WINDOW_TOKENS = 16_384
+DEFAULT_MAX_OUTPUT_TOKENS = 2_048
+
+DEFAULT_MODEL_PROFILE: dict[str, object] = {
+    "provider_id": "custom",
+    "context_window_tokens": DEFAULT_CONTEXT_WINDOW_TOKENS,
+    "max_output_tokens": DEFAULT_MAX_OUTPUT_TOKENS,
+    "execution_api": "openai-completions",
+}
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -34,7 +43,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "permission_mode": "plan",
     },
     "ai": {
-        "chat_profile_id": "builtin:pollinations",
+        "chat_profile_id": "",
         "execution_profile_id": "",
         "chat_verified_fingerprint": "",
         "chat_verification_revision": 0,

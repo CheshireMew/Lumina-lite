@@ -13,6 +13,14 @@ from urllib.request import Request, urlopen
 
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.context_pack import ContextPack
+from lumina_lite.config.defaults import (
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+)
+from lumina_lite.config.value_boundaries import (
+    MIN_CONTEXT_WINDOW_TOKENS,
+    MIN_OUTPUT_TOKENS,
+)
 from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
 from lumina_lite.providers.types import ProviderRequestError
 
@@ -76,8 +84,8 @@ class OpenAICompatibleLLMProvider:
         api_key: str = "",
         timeout: float = 30.0,
         streaming: bool = True,
-        context_window_tokens: int = 16_384,
-        max_output_tokens: int = 2_048,
+        context_window_tokens: int = DEFAULT_CONTEXT_WINDOW_TOKENS,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     ) -> None:
         self.provider_id = connection_id
         self.model = model
@@ -86,8 +94,14 @@ class OpenAICompatibleLLMProvider:
         self.api_key = "" if clean_api_key.lower() in {"none", "null"} else clean_api_key
         self.timeout = timeout
         self.streaming = streaming
-        self.context_window_tokens = max(2_048, int(context_window_tokens))
-        self.max_output_tokens = max(256, min(int(max_output_tokens), self.context_window_tokens // 2))
+        self.context_window_tokens = max(
+            MIN_CONTEXT_WINDOW_TOKENS,
+            int(context_window_tokens),
+        )
+        self.max_output_tokens = max(
+            MIN_OUTPUT_TOKENS,
+            min(int(max_output_tokens), self.context_window_tokens // 2),
+        )
         self._request_lock = threading.Lock()
         self._cancel_generation = 0
         self._next_request_id = 0

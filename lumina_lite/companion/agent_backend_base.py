@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import os
-import re
 import subprocess
-import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -14,9 +12,9 @@ from lumina_lite.companion.action_executor import (
     parse_positive_finite_timeout,
 )
 from lumina_lite.companion.agent_account import AgentAccountStatus
+from lumina_lite.companion.agent_account_session import CliAccountSession
+from lumina_lite.companion.agent_capability_probe import CliCapabilityProbe
 from lumina_lite.companion.agent_cli_protocol import (
-    _cli_probe_failure_reason,
-    _command_display,
     _external_cli_prompt,
     _looks_like_session_lock,
     _normalize_permission_mode,
@@ -25,43 +23,36 @@ from lumina_lite.companion.agent_cli_result import action_result_from_cli_proces
 from lumina_lite.companion.agent_cli_transport import (
     CliProcessMonitor,
     CliStreamRouter,
-    run_line_cli_process,
 )
+from lumina_lite.companion.agent_command_resolver import CliCommandResolver
 from lumina_lite.companion.agent_execution_service import AgentExecutionService
 from lumina_lite.companion.agent_models import (
     AgentExecutionRequest,
     CliPermissionQuestion,
     CliProcessResult,
     CliRunState,
-    limit_cli_output,
 )
 from lumina_lite.companion.agent_permissions import CliPermissionCoordinator
 from lumina_lite.companion.agent_process import CliProcessSession
+from lumina_lite.companion.agent_process_adapter import CliProcessAdapter
 from lumina_lite.companion.agent_results import (
     AgentTaskResult,
     interrupted_task_result,
 )
+from lumina_lite.companion.agent_task_contract import build_task_plan
 from lumina_lite.companion.events import EventBus
 from lumina_lite.companion.execution_lifecycle import ExecutionLifecycle
-from lumina_lite.config.cli_catalog import get_cli_definition, resolve_cli_executable
 from lumina_lite.config.models import CliProviderConfig
 from lumina_lite.observability import (
     current_observability_context,
     new_trace_id,
     observability_scope,
 )
-from lumina_lite.subprocess_environment import (
-    find_external_executable,
-    platform_process_command,
-    run_external_process,
-    start_external_process,
-    terminate_external_process,
-)
-
-_ACCOUNT_STREAM_CHUNK_CHARS = 64 * 1024
 
 
 class ExternalCliBackendBase:
+    owns_task_truth = False
+
     """Coordinates an engine adapter with task, transport, and result services."""
 
     def __init__(
@@ -104,24 +95,35 @@ class ExternalCliBackendBase:
             permission_mode=_normalize_permission_mode(permission_mode),
         )
         self._execution = ExecutionLifecycle()
-        self._account_lock = threading.RLock()
-        self._account_cancel_event = threading.Event()
-        self._account_process: subprocess.Popen[Any] | None = None
-        self._account_login_active = False
-        self._account_callback: Callable[[AgentAccountStatus], None] | None = None
-        self._account_state = self._new_account_status(
-            phase=(
-                "not_required"
-                if normalized_auth_mode != "account"
-                else "logged_out"
-            ),
-            reason_code=(
-                ""
-                if normalized_auth_mode != "account"
-                else "dedicated_account_login_required"
-            ),
-        )
         self._stream_router = CliStreamRouter(engine=engine, events=events)
+        self._command_resolver = CliCommandResolver(
+            engine=engine,
+            command=lambda: self._command(),
+            environment=lambda: self._process_env(),
+        )
+        self._process_adapter = CliProcessAdapter(
+            engine=engine,
+            workspace_root=self._workspace_root,
+            timeout_seconds=self._timeout_seconds,
+            lifecycle=self._execution,
+            permissions=self._permissions,
+            stream_router=self._stream_router,
+            environment=lambda: self._process_env(),
+            input_payload=lambda prompt, command, request: self._input_payload(
+                prompt,
+                command,
+                request,
+            ),
+            keep_stdin_open=lambda command: self._keep_stdin_open(command),
+            handle_json=lambda message, state: self._handle_json_message(
+                message,
+                state,
+            ),
+            permission_payload=lambda answer, command, question: (
+                self._permission_payload(answer, command, question)
+            ),
+            mark_cancelled=lambda state: self._mark_cli_cancelled(state),
+        )
         self._task_execution = AgentExecutionService(
             engine=engine,
             events=events,
@@ -132,6 +134,23 @@ class ExternalCliBackendBase:
             ),
             execution_cancelled=self.is_execution_cancelled,
             plan_payload=self._plan_payload,
+        )
+        self._account_session = CliAccountSession(
+            engine=engine,
+            auth_mode=normalized_auth_mode,
+            state_root=self._state_root,
+            resolved_executable=lambda: self._resolved_executable(),
+            process_environment=lambda: self._process_env(),
+            account_home=lambda: self._account_home(),
+            prepare_home=lambda: self._prepare_isolated_home(),
+            login_command=lambda executable: self._account_login_command(executable),
+            probe_account=lambda executable: self._probe_dedicated_account(executable),
+        )
+        self._capability_probe = CliCapabilityProbe(
+            engine=engine,
+            workspace_root=self._workspace_root,
+            command=lambda: self._resolved_command(),
+            environment=lambda: self._process_env(),
         )
 
     @property
@@ -165,270 +184,27 @@ class ExternalCliBackendBase:
         return self._execution.cancel()
 
     def account_status(self) -> AgentAccountStatus:
-        if self._auth_mode != "account":
-            return self._store_account_status(
-                self._new_account_status(
-                    phase="not_required",
-                    message="当前执行连接使用 API 鉴权，无需 CLI 账号登录。",
-                )
-            )
-        if self._account_home() is None:
-            return self._store_account_status(
-                self._new_account_status(
-                    phase="unavailable",
-                    message="当前 CLI 不提供 Lumina 专用账号登录。",
-                    reason_code="dedicated_account_login_unsupported",
-                )
-            )
-        with self._account_lock:
-            if self._account_login_active:
-                return self._account_state
-        checking = self._new_account_status(
-            phase="checking",
-            active=True,
-            message="正在检查 Lumina 专用 CLI 登录状态。",
-        )
-        self._store_account_status(checking)
-        executable = self._resolved_executable()
-        if not executable:
-            return self._store_account_status(
-                self._new_account_status(
-                    phase="unavailable",
-                    message="未找到执行 CLI。",
-                    reason_code="not_found",
-                )
-            )
-        try:
-            status = self._probe_dedicated_account(executable)
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            status = self._new_account_status(
-                phase="error",
-                message="无法检查 Lumina 专用 CLI 登录状态。",
-                error=str(exc),
-                reason_code="account_status_probe_failed",
-            )
-        return self._store_account_status(status)
+        return self._account_session.status()
 
     def login_account(
         self,
         on_status: Callable[[AgentAccountStatus], None] | None = None,
     ) -> AgentAccountStatus:
-        if self._auth_mode != "account":
-            status = self.account_status()
-            self._notify_account_status(status, on_status)
-            return status
-        if self._account_home() is None:
-            status = self.account_status()
-            self._notify_account_status(status, on_status)
-            return status
-        current = self.account_status()
-        if current.authenticated:
-            self._notify_account_status(current, on_status)
-            return current
-        executable = self._resolved_executable()
-        if not executable:
-            status = self._new_account_status(
-                phase="unavailable",
-                message="未找到执行 CLI。",
-                reason_code="not_found",
-            )
-            self._notify_account_status(status, on_status)
-            return self._store_account_status(status)
-        command = self._account_login_command(executable)
-        if not command:
-            status = self._new_account_status(
-                phase="unavailable",
-                message="当前 CLI 不提供 Lumina 专用账号登录。",
-                reason_code="dedicated_account_login_unsupported",
-            )
-            self._notify_account_status(status, on_status)
-            return self._store_account_status(status)
-
-        with self._account_lock:
-            if self._account_login_active:
-                return self._account_state
-            self._account_login_active = True
-            self._account_callback = on_status
-            self._account_cancel_event.clear()
-        starting = self._new_account_status(
-            phase="starting",
-            active=True,
-            message="正在启动 Lumina 专用 CLI 设备登录。",
-        )
-        self._publish_account_status(starting)
-        output = ""
-        try:
-            if self._account_cancel_event.is_set():
-                return self._publish_account_status(
-                    self._new_account_status(
-                        phase="cancelled",
-                        message="Lumina 专用 CLI 登录已取消。",
-                        reason_code="account_login_cancelled",
-                    )
-                )
-            self._prepare_isolated_home()
-            if self._account_cancel_event.is_set():
-                return self._publish_account_status(
-                    self._new_account_status(
-                        phase="cancelled",
-                        message="Lumina 专用 CLI 登录已取消。",
-                        reason_code="account_login_cancelled",
-                    )
-                )
-            process = start_external_process(
-                platform_process_command(command),
-                cwd=self._state_root,
-                env=self._process_env(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-            with self._account_lock:
-                self._account_process = process
-            stream = process.stdout
-            if stream is not None:
-                while True:
-                    chunk = stream.readline(_ACCOUNT_STREAM_CHUNK_CHARS)
-                    if not chunk:
-                        break
-                    output = _bounded_account_output(output, chunk)
-                    progress = _account_progress(
-                        output,
-                        current=self._account_state,
-                    )
-                    if progress is not None:
-                        self._publish_account_status(
-                            self._new_account_status(
-                                phase="waiting_for_user",
-                                active=True,
-                                verification_url=progress[0],
-                                user_code=progress[1],
-                                message=(
-                                    "请在浏览器中打开验证地址，并输入设备码完成登录。"
-                                ),
-                            )
-                        )
-                    if self._account_cancel_event.is_set():
-                        terminate_external_process(process)
-                        break
-            return_code = process.wait()
-            if self._account_cancel_event.is_set():
-                return self._publish_account_status(
-                    self._new_account_status(
-                        phase="cancelled",
-                        message="Lumina 专用 CLI 登录已取消。",
-                        reason_code="account_login_cancelled",
-                    )
-                )
-            if return_code != 0:
-                return self._publish_account_status(
-                    self._new_account_status(
-                        phase="error",
-                        message="Lumina 专用 CLI 登录失败。",
-                        error=limit_cli_output(output, limit=1_000),
-                        reason_code="account_login_failed",
-                    )
-                )
-            if self._account_cancel_event.is_set():
-                return self._publish_account_status(
-                    self._new_account_status(
-                        phase="cancelled",
-                        message="Lumina 专用 CLI 登录已取消。",
-                        reason_code="account_login_cancelled",
-                    )
-                )
-            status = self._probe_dedicated_account(executable)
-            if self._account_cancel_event.is_set():
-                return self._publish_account_status(
-                    self._new_account_status(
-                        phase="cancelled",
-                        message="Lumina 专用 CLI 登录已取消。",
-                        reason_code="account_login_cancelled",
-                    )
-                )
-            if status.authenticated:
-                return self._publish_account_status(status)
-            return self._publish_account_status(
-                self._new_account_status(
-                    phase="error",
-                    message="CLI 登录进程已结束，但专用账号仍未通过验证。",
-                    reason_code="account_login_not_verified",
-                )
-            )
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            if self._account_cancel_event.is_set():
-                status = self._new_account_status(
-                    phase="cancelled",
-                    message="Lumina 专用 CLI 登录已取消。",
-                    reason_code="account_login_cancelled",
-                )
-            else:
-                status = self._new_account_status(
-                    phase="error",
-                    message="无法启动 Lumina 专用 CLI 登录。",
-                    error=str(exc),
-                    reason_code="account_login_failed",
-                )
-            return self._publish_account_status(status)
-        finally:
-            with self._account_lock:
-                self._account_process = None
-                self._account_login_active = False
-                self._account_callback = None
+        return self._account_session.login(on_status)
 
     def cancel_account_login(self) -> None:
-        with self._account_lock:
-            process = self._account_process
-            if not self._account_login_active:
-                return
-            self._account_cancel_event.set()
-            callback = self._account_callback
-            status = self._new_account_status(
-                phase="cancelling",
-                active=True,
-                verification_url=self._account_state.verification_url,
-                user_code=self._account_state.user_code,
-                message="正在取消 Lumina 专用 CLI 登录。",
-            )
-            self._account_state = status
-        self._notify_account_status(status, callback)
-        if process is not None:
-            terminate_external_process(process)
+        self._account_session.cancel()
 
     def capability_status(self) -> dict[str, object]:
-        command = self._resolved_command()
-        status: dict[str, object] = {
-            "engine": self._engine,
-            "available": False,
-            "reason": "",
-            "command": _command_display(command),
-            "command_source": "registry",
-            "workspace_root": str(self._workspace_root),
+        return self._capability_probe.snapshot()
+
+    def extension_catalog(self) -> dict[str, object]:
+        return {
+            "supported": False,
+            "verified": False,
+            "reason": "selected_cli_has_no_lumina_extension_registry",
+            "items": [],
         }
-        if not command:
-            status["reason"] = "invalid_command"
-            return status
-        executable = command[0]
-        resolved = (
-            executable
-            if Path(executable).is_file()
-            else (
-                find_external_executable(
-                    executable,
-                    env=self._process_env(),
-                )
-                or ""
-            )
-        )
-        status["executable"] = executable
-        status["resolved_path"] = resolved or ""
-        if not resolved:
-            status["reason"] = "not_found"
-            return status
-        status.update(self._probe_command(resolved))
-        return status
 
     def run(
         self,
@@ -480,24 +256,18 @@ class ExternalCliBackendBase:
         summary: str,
         task_id: str = "",
     ) -> dict[str, object]:
+        plan = build_task_plan(
+            request.task_brief,
+            cli_id=self._engine,
+            permission_mode=self._permissions.mode,
+        )
+        steps = plan.get("steps")
         return {
+            **plan,
             "task_id": task_id,
             "goal": request.goal,
-            "step_count": 1,
-            "steps": [
-                {
-                    "index": 1,
-                    "tool": self._engine,
-                    "risk": "medium",
-                    "known": True,
-                    "summary": summary,
-                    "argument_keys": ["workspace_root", "command"],
-                    "arguments": {
-                        "workspace_root": str(self._workspace_root),
-                        "command": _command_display(self._command()),
-                    },
-                }
-            ],
+            "step_count": len(steps) if isinstance(steps, list) else 0,
+            "execution_summary": summary,
         }
 
     def _run_cli(
@@ -592,19 +362,7 @@ class ExternalCliBackendBase:
         )
 
     def _resolved_command(self) -> list[str]:
-        command = self._command()
-        if not command:
-            return []
-        definition = get_cli_definition(self._engine)
-        if definition is None or definition.bundled:
-            return command
-        command_name = Path(command[0]).stem.lower()
-        if command_name != definition.executable.lower():
-            return command
-        resolved = resolve_cli_executable(definition)
-        if resolved:
-            command[0] = resolved
-        return command
+        return self._command_resolver.command()
 
     def _run_process(
         self,
@@ -614,30 +372,11 @@ class ExternalCliBackendBase:
         request: AgentExecutionRequest,
         execution_token: int,
     ) -> CliProcessResult:
-        payload = self._input_payload(prompt, command, request)
-        return run_line_cli_process(
-            lifecycle=self._execution,
+        return self._process_adapter.run(
+            command,
+            prompt,
+            request=request,
             execution_token=execution_token,
-            engine=self._engine,
-            command=command,
-            prompt=prompt,
-            payload=payload,
-            workspace_root=self._workspace_root,
-            environment=self._process_env(),
-            timeout_seconds=self._timeout_seconds,
-            keep_stdin_open=self._keep_stdin_open(command),
-            permissions=self._permissions,
-            execution_cancelled=lambda: self.is_execution_cancelled(
-                execution_token
-            ),
-            mark_cancelled=self._mark_cli_cancelled,
-            stream_router=self._stream_router,
-            handle_json=self._handle_json_message,
-            permission_payload=lambda answer, question: self._permission_payload(
-                answer,
-                command,
-                question,
-            ),
         )
 
     def _new_process_monitor(
@@ -649,24 +388,12 @@ class ExternalCliBackendBase:
         execution_token: int,
         protocol: str,
     ) -> CliProcessMonitor:
-        return CliProcessMonitor(
+        return self._process_adapter.monitor(
             session=session,
             state=state,
             command=command,
-            timeout_seconds=self._timeout_seconds,
+            execution_token=execution_token,
             protocol=protocol,
-            permissions=self._permissions,
-            execution_cancelled=lambda: self.is_execution_cancelled(
-                execution_token
-            ),
-            mark_cancelled=self._mark_cli_cancelled,
-            stream_router=self._stream_router,
-            handle_json=self._handle_json_message,
-            permission_payload=lambda answer, question: self._permission_payload(
-                answer,
-                command,
-                question,
-            ),
         )
 
     def _mark_cli_cancelled(self, state: CliRunState) -> None:
@@ -693,13 +420,7 @@ class ExternalCliBackendBase:
         return environment
 
     def _resolved_executable(self) -> str:
-        command = self._resolved_command()
-        if not command:
-            return ""
-        executable = command[0]
-        if Path(executable).is_file():
-            return executable
-        return find_external_executable(executable, env=self._process_env()) or ""
+        return self._command_resolver.executable()
 
     def _account_home(self) -> Path | None:
         return None
@@ -733,9 +454,7 @@ class ExternalCliBackendBase:
         error: str = "",
         reason_code: str = "",
     ) -> AgentAccountStatus:
-        home = self._account_home()
-        return AgentAccountStatus(
-            cli_id=self._engine,
+        return self._account_session.new_status(
             phase=phase,
             authenticated=authenticated,
             active=active,
@@ -744,83 +463,7 @@ class ExternalCliBackendBase:
             message=message,
             error=error,
             reason_code=reason_code,
-            dedicated_home=str(home) if home is not None else "",
         )
-
-    def _store_account_status(
-        self,
-        status: AgentAccountStatus,
-    ) -> AgentAccountStatus:
-        with self._account_lock:
-            self._account_state = status
-        return status
-
-    def _publish_account_status(
-        self,
-        status: AgentAccountStatus,
-    ) -> AgentAccountStatus:
-        with self._account_lock:
-            self._account_state = status
-            callback = self._account_callback
-        self._notify_account_status(status, callback)
-        return status
-
-    @staticmethod
-    def _notify_account_status(
-        status: AgentAccountStatus,
-        callback: Callable[[AgentAccountStatus], None] | None,
-    ) -> None:
-        if callback is None:
-            return
-        try:
-            callback(status)
-        except Exception:
-            return
-
-    def _probe_command(self, executable: str) -> dict[str, object]:
-        command = [executable, "--version"]
-        try:
-            completed = run_external_process(
-                command,
-                env=self._process_env(),
-                text=True,
-                capture_output=True,
-                timeout=3,
-            )
-        except subprocess.TimeoutExpired:
-            return {"available": False, "reason": "timeout"}
-        except FileNotFoundError:
-            return {"available": False, "reason": "not_found"}
-        except PermissionError as exc:
-            return {
-                "available": False,
-                "reason": "permission_denied",
-                "detail": str(exc),
-            }
-        except OSError as exc:
-            return {
-                "available": False,
-                "reason": "execution_error",
-                "detail": str(exc),
-            }
-        output = "\n".join(
-            part
-            for part in (completed.stdout.strip(), completed.stderr.strip())
-            if part
-        )
-        if completed.returncode == 0:
-            return {
-                "available": True,
-                "reason": "",
-                "version": limit_cli_output(output, limit=400),
-            }
-        return {
-            "available": False,
-            "reason": _cli_probe_failure_reason(output),
-            "detail": limit_cli_output(output, limit=400),
-            "exit_code": completed.returncode,
-        }
-
     def _input_payload(
         self,
         prompt: str,
@@ -855,35 +498,3 @@ def _is_cli_routing_environment_key(key: str) -> bool:
             "XAI_",
         )
     )
-
-
-def _account_progress(
-    output: str,
-    *,
-    current: AgentAccountStatus,
-) -> tuple[str, str] | None:
-    urls = re.findall(r"https?://[^\s<>'\"]+", output)
-    verification_url = urls[-1].rstrip(".,);]") if urls else ""
-    codes = re.findall(
-        r"\b[A-Z0-9]{3,}(?:-[A-Z0-9]{3,})+\b",
-        output.upper(),
-    )
-    user_code = codes[-1] if codes else ""
-    verification_url = verification_url or current.verification_url
-    user_code = user_code or current.user_code
-    if not verification_url and not user_code:
-        return None
-    if (
-        verification_url == current.verification_url
-        and user_code == current.user_code
-        and current.phase == "waiting_for_user"
-    ):
-        return None
-    return verification_url, user_code
-
-
-def _bounded_account_output(current: str, line: str) -> str:
-    combined = current + line
-    if len(combined) <= 8_000:
-        return combined
-    return combined[-8_000:]

@@ -201,6 +201,19 @@ class LuminaCliBackend:
             return False
         return isinstance(result, dict)
 
+    def steer_task(self, task_id: str, instruction: str) -> dict[str, Any] | None:
+        normalized = str(instruction or "").strip()
+        if not normalized:
+            return None
+        try:
+            result = self._client.request(
+                "task.steer",
+                {"id": task_id, "instruction": normalized},
+            )
+        except LuminaCliRpcError:
+            return None
+        return result if isinstance(result, dict) else None
+
     def answer_permission(self, question_id: str, answer: str) -> bool:
         normalized = str(answer or "").strip().lower()
         with self._lock:
@@ -241,9 +254,12 @@ class LuminaCliBackend:
             return None
         return value if isinstance(value, dict) else None
 
-    def resume_waiting_tasks(self) -> list[dict[str, Any]]:
+    def resume_waiting_tasks(
+        self,
+        records: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         resumed: list[dict[str, Any]] = []
-        for record in self.tasks(limit=2_000):
+        for record in self.all_tasks() if records is None else records:
             spec = record.get("spec")
             if (
                 record.get("status") != "waiting_client"
@@ -296,6 +312,21 @@ class LuminaCliBackend:
         return [item for item in value if isinstance(item, dict)] if isinstance(
             value, list
         ) else []
+
+    def all_tasks(self) -> list[dict[str, Any]]:
+        """Read the complete legacy task list without a fixed record cap.
+
+        Newer daemons can push a complete projection through task events.  The
+        v2 compatibility RPC only accepts a limit, so increase it until the
+        daemon proves that the result is complete.
+        """
+
+        limit = 512
+        while True:
+            records = self.tasks(limit=limit)
+            if len(records) < limit:
+                return records
+            limit *= 2
 
     def capability_status(self) -> dict[str, object]:
         files = lumina_cli_runtime_files()
@@ -386,9 +417,80 @@ class LuminaCliBackend:
                     else LUMINA_CLI_VERSION
                 ),
                 "capabilities": capabilities,
+                "extensions": self.extension_catalog(),
             }
         )
         return status
+
+    def extension_catalog(self) -> dict[str, object]:
+        try:
+            raw_records = self._client.request("extension.list")
+            raw_runtime = self._client.request("extension.runtime")
+        except LuminaCliRpcError as exc:
+            return {
+                "supported": False,
+                "verified": False,
+                "reason": str(exc),
+                "items": [],
+            }
+        records = raw_records if isinstance(raw_records, list) else []
+        runtime = raw_runtime if isinstance(raw_runtime, dict) else {}
+        items: list[dict[str, object]] = []
+        for raw in records:
+            if not isinstance(raw, dict):
+                continue
+            manifest = raw.get("manifest")
+            data = manifest if isinstance(manifest, dict) else {}
+            capabilities = _string_list(data.get("capabilities"))
+            resources = data.get("resources")
+            resource_map = resources if isinstance(resources, dict) else {}
+            valid = bool(
+                data.get("apiVersion") == "lumina.extension.v1"
+                and str(data.get("id") or "").strip()
+                and str(data.get("name") or "").strip()
+                and str(data.get("version") or "").strip()
+                and str(data.get("entry") or "").strip()
+            )
+            items.append(
+                {
+                    "id": str(raw.get("id") or ""),
+                    "extension_id": str(data.get("id") or ""),
+                    "name": str(data.get("name") or data.get("id") or ""),
+                    "version": str(data.get("version") or ""),
+                    "status": str(raw.get("status") or ""),
+                    "source": str(raw.get("source") or ""),
+                    "api_version": str(data.get("apiVersion") or ""),
+                    "capabilities": capabilities,
+                    "resources": {
+                        name: _string_list(resource_map.get(name))
+                        for name in ("skills", "prompts", "themes")
+                    },
+                    "manifest_valid": valid,
+                }
+            )
+        entries = _string_list(runtime.get("entries"))
+        runtime_resources = runtime.get("resources")
+        runtime_resource_map = (
+            runtime_resources if isinstance(runtime_resources, dict) else {}
+        )
+        enabled_count = sum(item.get("status") == "enabled" for item in items)
+        verified = bool(
+            all(bool(item.get("manifest_valid")) for item in items)
+            and enabled_count == len(entries)
+        )
+        return {
+            "supported": True,
+            "verified": verified,
+            "items": items,
+            "total": len(items),
+            "enabled": enabled_count,
+            "staged": sum(item.get("status") == "staged" for item in items),
+            "runtime_entries": len(entries),
+            "runtime_resources": {
+                name: len(_string_list(runtime_resource_map.get(name)))
+                for name in ("skills", "prompts", "themes")
+            },
+        }
 
     def account_status(self) -> AgentAccountStatus:
         return AgentAccountStatus(

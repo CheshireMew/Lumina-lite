@@ -29,6 +29,8 @@ class DesktopTaskRunner:
         self._callbacks: dict[str, Callable[[object], None]] = {}
         self._lock = threading.RLock()
         self._shutdown_requested = False
+        self._pool = QThreadPool()
+        self._pool.setMaxThreadCount(max(2, min(8, QThreadPool.globalInstance().maxThreadCount())))
 
     def is_running(self, token: str) -> bool:
         with self._lock:
@@ -54,7 +56,7 @@ class DesktopTaskRunner:
             self._callbacks[token] = callback
         try:
             task.signals.completed.connect(self._handle_completed)
-            QThreadPool.globalInstance().start(task)
+            self._pool.start(task)
         except Exception:
             with self._lock:
                 if self._tasks.get(token) is task:
@@ -67,7 +69,7 @@ class DesktopTaskRunner:
             self._shutdown_requested = True
 
     def wait_for_done(self, timeout_ms: int) -> bool:
-        return QThreadPool.globalInstance().waitForDone(timeout_ms)
+        return self._pool.waitForDone(timeout_ms)
 
     def _handle_completed(self, token: str, result: object, error: str) -> None:
         with self._lock:

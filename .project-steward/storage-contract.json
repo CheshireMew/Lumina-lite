@@ -1,0 +1,60 @@
+{
+  "protocol": "project-steward-production-storage-contract",
+  "version": 2,
+  "project_id": "lumina-lite",
+  "policy": {
+    "unknown_peak": "block",
+    "outside_owned_roots": "block",
+    "over_budget": "block",
+    "cleanup_without_authorization": "report-only"
+  },
+  "producers": [
+    {
+      "id": "windows-package-build",
+      "root_source": {
+        "kind": "project-relative",
+        "value": "archive/builds, dist_lite, build_lite, .pyinstaller-cache, outputs/storage/build-runs"
+      },
+      "artifact_classes": [
+        "deliverable",
+        "cache",
+        "temporary",
+        "evidence"
+      ],
+      "peak_estimate": {
+        "source": "The larger of the configured one-build estimate and the current active build-output bytes.",
+        "unknown_behavior": "block"
+      },
+      "budget": {
+        "maximum_managed_bytes_source": "LUMINA_LITE_BUILD_MAX_MANAGED_BYTES or the checked-in 4 GiB default.",
+        "minimum_free_bytes_source": "LUMINA_LITE_BUILD_MIN_FREE_BYTES or the checked-in 5 GiB default.",
+        "registered_roots_inventory_source": "lumina_lite/tooling/build_storage.py:registered_roots_inventory",
+        "filesystem_allocated_bytes_source": "lumina_lite/tooling/build_storage.py:filesystem_allocated_bytes",
+        "managed_object_identity_source": "lumina_lite/tooling/build_storage.py:managed_object_identity"
+      },
+      "reuse": {
+        "required": false
+      },
+      "lifecycle": {
+        "preflight": "Measure every registered root with logical, filesystem-allocated, and identity-deduplicated bytes; write a small run manifest and reject before moving old outputs or starting PyInstaller when measurement, capacity, headroom, ownership, or retention fails.",
+        "finalization": "Record completed or failed status, per-class totals, object-set changes, and the real registered-root inventory immediately before the bounded terminal-manifest commit.",
+        "interruption": "The next preflight marks abandoned running manifests interrupted and records the then-observable registered-root inventory; no file is automatically deleted."
+      },
+      "implementation_files": [
+        "lumina_lite/tooling/build_storage.py",
+        "scripts/build_lite.ps1"
+      ],
+      "test_files": [
+        "tests/runtime_test_release.py"
+      ],
+      "enforcement": {
+        "file": "scripts/build_lite.ps1",
+        "tokens": [
+          "lumina_lite.tooling.build_storage",
+          "preflight",
+          "finalize"
+        ]
+      }
+    }
+  ]
+}

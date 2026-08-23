@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -37,7 +38,11 @@ from lumina_lite.config.ai_connections import (
     resolve_cli_provider_config,
     resolve_profile,
 )
-from lumina_lite.config.defaults import DEFAULT_CONFIG
+from lumina_lite.config.defaults import (
+    DEFAULT_CONFIG,
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+)
 from lumina_lite.config.loader import load_config
 from lumina_lite.config.models import (
     AgentSection,
@@ -102,6 +107,55 @@ def request_and_wait_for_runtime_shutdown(
     )
 
 
+def override_test_cli_process(
+    runtime: AgentRuntimeService,
+    command: list[str],
+    *,
+    create_workspace: bool = True,
+) -> None:
+    """Install a real child-process command with an explicit UTF-8 boundary."""
+    if create_workspace:
+        runtime.workspace_root.mkdir(parents=True, exist_ok=True)
+    normalized = list(command)
+    try:
+        uses_test_python = bool(normalized) and (
+            Path(normalized[0]).resolve() == Path(sys.executable).resolve()
+        )
+    except OSError:
+        uses_test_python = False
+    if uses_test_python and "utf8" not in normalized[1:4]:
+        normalized[1:1] = ["-X", "utf8"]
+    runtime._backend._command = lambda: list(normalized)  # type: ignore[method-assign]
+    if hasattr(runtime._backend, "_inspect_isolation"):
+        runtime._backend._inspect_isolation = lambda _executable: {  # type: ignore[method-assign]
+            "available": True,
+            "reason_code": "",
+            "detail": "",
+        }
+
+
+def stub_lumina_cli_runtime_available(monkeypatch) -> None:
+    """Make only the bundled-runtime presence precondition deterministic."""
+    import lumina_lite.companion.agent_backend_lumina as backend_module
+
+    monkeypatch.setattr(
+        backend_module,
+        "lumina_cli_command",
+        lambda: ("fake-lumina.exe",),
+    )
+    monkeypatch.setattr(
+        backend_module,
+        "lumina_cli_runtime_files",
+        lambda: {
+            "command": "fake-lumina.exe",
+            "cli_entry": "fake-lumina.exe",
+            "agent_host": "fake-lumina-agent.exe",
+            "sandbox_helper": "fake-lumina-sandbox.ps1",
+            "expected_version": backend_module.LUMINA_CLI_VERSION,
+        },
+    )
+
+
 def _pack(user_message: str):
     from lumina_lite.companion.context_pack import ContextPack
 
@@ -128,6 +182,9 @@ class FakeTTSProvider:
         return None
 
 class FakeSTTProvider:
+    unavailable_reason = ""
+    model_ready = True
+
     provider_id = "fake_stt"
     available = True
 
@@ -170,6 +227,9 @@ class BlockingTTSProvider:
             self._stop_event.set()
 
 class NoopLLMRequestLifecycle:
+    context_window_tokens = DEFAULT_CONTEXT_WINDOW_TOKENS
+    max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS
+
     def start(self) -> None:
         return None
 

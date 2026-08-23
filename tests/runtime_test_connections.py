@@ -5,9 +5,96 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+
+
+def test_ollama_preset_discovers_models_and_reuses_real_chat_probe() -> None:
+    from lumina_lite.config.ai_connections import (
+        get_provider_definition,
+        resolve_chat_connection,
+    )
+    from lumina_lite.config.connection_test import test_openai_chat_connection
+    from lumina_lite.config.models import AiSection, ModelProviderProfile
+    from lumina_lite.config.ollama import discover_ollama_models
+
+    envelope = _valid_conversation_envelope()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            assert self.path == "/api/tags"
+            payload = json.dumps(
+                {"models": [{"name": "qwen3:8b"}, {"model": "gemma3:4b"}]}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self) -> None:  # noqa: N802
+            assert self.path == "/v1/chat/completions"
+            size = int(self.headers.get("Content-Length") or 0)
+            request = json.loads(self.rfile.read(size).decode("utf-8"))
+            assert request["model"] == "qwen3:8b"
+            assert request["stream"] is False
+            payload = json.dumps(
+                {
+                    "choices": [
+                        {"message": {"role": "assistant", "content": envelope}}
+                    ]
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, _format: str, *args: object) -> None:
+            del args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        endpoint = f"http://127.0.0.1:{port}/v1/chat/completions"
+        discovered = discover_ollama_models(endpoint)
+        assert discovered == {
+            "ok": True,
+            "endpoint": f"http://127.0.0.1:{port}/api/tags",
+            "models": ["qwen3:8b", "gemma3:4b"],
+            "reason": "",
+        }
+        definition = get_provider_definition("ollama")
+        assert definition is not None
+        assert definition.chat_requires_api_key is False
+        profile = ModelProviderProfile(
+            profile_id="ollama-local",
+            name="Ollama local",
+            provider_id="ollama",
+            chat_endpoint=endpoint,
+            chat_model="qwen3:8b",
+        )
+        connection = resolve_chat_connection(
+            AiSection(chat_profile_id=profile.profile_id, profiles=(profile,)),
+            environment={},
+        )
+        assert connection.available is True
+        assert connection.api_key == ""
+        result = test_openai_chat_connection(
+            connection=connection,
+            timeout_seconds=2,
+        )
+        assert result.ok is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def _valid_conversation_envelope() -> str:
@@ -140,6 +227,7 @@ def test_model_credentials_are_resolved_once_and_bound_to_one_profile(
     environment = {
         LLM_API_KEY_ENV: "profile-first-environment-key",
         LLM_API_KEY_PROFILE_ENV: first.profile_id,
+        "LUMINA_LITE_ALLOW_TEST_PROVIDER": "1",
     }
     ai = AiSection(
         chat_profile_id=first.profile_id,
@@ -460,93 +548,31 @@ def test_execution_profiles_are_matched_to_each_cli_wire_protocol() -> None:
     assert grok_responses.config.api == "openai-responses"
 
 
-def test_builtin_pollinations_uses_the_anonymous_openai_endpoint_without_a_fake_key() -> None:
-    import threading
-    from dataclasses import replace
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
+def test_fresh_config_has_no_chat_connection_and_does_not_consume_an_environment_key() -> None:
     from lumina_lite.config.ai_connections import (
         LLM_API_KEY_ENV,
         LLM_API_KEY_PROFILE_ENV,
         resolve_chat_connection,
     )
-    from lumina_lite.config.connection_test import test_openai_chat_connection
     from lumina_lite.config.models import AiSection, AppConfig
     from lumina_lite.providers.registry import ProviderRegistry
-
-    captured: dict[str, object] = {}
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            captured["path"] = self.path
-            captured["headers"] = dict(self.headers)
-            captured["payload"] = json.loads(self.rfile.read(length))
-            response = json.dumps(
-                {
-                    "choices": [
-                        {
-                            "message": {
-                                "content": _valid_conversation_envelope(),
-                            }
-                        }
-                    ],
-                    "user_tier": "anonymous",
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(response)))
-            self.end_headers()
-            self.wfile.write(response)
-
-        def log_message(self, _format: str, *_args: object) -> None:
-            return None
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    server_thread.start()
     environment = {
-        LLM_API_KEY_ENV: "must-never-reach-a-builtin",
-        LLM_API_KEY_PROFILE_ENV: "builtin:pollinations",
+        LLM_API_KEY_ENV: "must-not-be-consumed-without-a-selected-profile",
+        LLM_API_KEY_PROFILE_ENV: "profile_that_does_not_exist",
     }
     connection = resolve_chat_connection(AiSection(), environment=environment)
     registry = ProviderRegistry(AppConfig(), environment=environment)
-    local_connection = replace(
-        connection,
-        endpoint=f"http://127.0.0.1:{server.server_port}/openai",
-    )
-    try:
-        result = test_openai_chat_connection(connection=local_connection)
-    finally:
-        server.shutdown()
-        server.server_close()
-        server_thread.join(timeout=2)
 
-    assert connection.profile_id == "builtin:pollinations"
-    assert connection.available is True
-    assert connection.endpoint == "https://text.pollinations.ai/openai"
-    assert connection.model == "openai"
+    assert connection.profile_id == ""
+    assert connection.available is False
+    assert connection.reason_code == "not_configured"
     assert connection.api_key == ""
     assert connection.credential_source == "none"
-    assert registry.capability_status()["llm"]["available"] is True
-    assert registry.llm.api_key == ""
-    assert result.ok is True
-    assert captured["path"] == "/openai"
-    headers = {
-        str(key).lower(): str(value)
-        for key, value in dict(captured["headers"]).items()
-    }
-    assert "authorization" not in headers
-    payload = dict(captured["payload"])
-    assert payload["model"] == "openai"
-    assert payload["stream"] is False
-    assert payload["response_format"] == {"type": "json_object"}
-    assert payload["max_tokens"] == connection.max_output_tokens
-    messages = list(payload["messages"])
-    assert messages[0]["role"] == "system"
-    assert messages[-1]["role"] == "user"
+    status = registry.capability_status()["llm"]
+    assert status["provider"] == "unavailable"
+    assert status["configured_provider"] == ""
+    assert status["available"] is False
+    assert status["reason_code"] == "not_configured"
 
 
 def test_connection_probe_rejects_incomplete_http_endpoint_before_provider_start() -> None:
@@ -3024,7 +3050,7 @@ from pathlib import Path
 from PySide6.QtCore import QThreadPool
 from PySide6.QtWidgets import QApplication
 import lumina_lite.desktop.qml_bridge as bridge_module
-import lumina_lite.desktop.qml_settings_bridge as settings_bridge_module
+import lumina_lite.desktop.connection_verification_controller as verification_module
 from lumina_lite.config.connection_test import ConnectionTestResult
 from lumina_lite.config.models import AppConfig,AppSection
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
@@ -3050,10 +3076,10 @@ def slow_work(connection):
     def run(): time.sleep(.35); return ConnectionTestResult(True,endpoint=connection.endpoint,status_code=200)
     return run
 
-settings_bridge_module.connection_test_work=slow_work
+verification_module.connection_test_work=slow_work
 app=QApplication.instance() or QApplication([]);runtime=FakeRuntime();playback=AvatarPlaybackController();bridge=bridge_module.QmlBridge(runtime=runtime,playback=playback)
-results=[];bridge.settings.connectionTestFinished.connect(lambda ok,msg:results.append((ok,msg)))
-start=time.perf_counter();bridge.settings.testProvider({"chat_endpoint":"https://example.test/v1/chat/completions","chat_model":"test"});assert time.perf_counter()-start<.15
+results=[];bridge.connections.connectionTestFinished.connect(lambda ok,msg:results.append((ok,msg)))
+start=time.perf_counter();bridge.connections.testProvider({"chat_endpoint":"https://example.test/v1/chat/completions","chat_model":"test"});assert time.perf_counter()-start<.15
 deadline=time.time()+3
 while not results and time.time()<deadline: app.processEvents();time.sleep(.01)
 assert results and results[0][0] and "https://example.test/v1/chat/completions" in results[0][1]
@@ -3070,25 +3096,94 @@ print("async-qml-connection-test-ok")
 
 def test_agent_settings_show_only_fields_used_by_the_selected_engine() -> None:
     root = Path(__file__).resolve().parents[1]
-    qml = (root / "lumina_lite/desktop/qml/views/SettingsView.qml").read_text(encoding="utf-8")
-    routing = (root / "lumina_lite/desktop/qml/views/ConnectionsView.qml").read_text(encoding="utf-8")
+    views = root / "lumina_lite/desktop/qml/views"
+    qml = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (views / "SettingsView.qml", views / "SettingsAgentPage.qml")
+    )
+    routing = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (
+            views / "ConnectionsView.qml",
+            views / "ConnectionsRoutingPanel.qml",
+        )
+    )
     assert "agentEngine" not in qml
     assert "cliExecutable" not in qml
-    assert "model: snapshot.agent.permission_options || []" in qml
+    assert "model: controller.snapshot.agent.permission_options || []" in qml
     assert 'objectName: "agentPermissionExplanation"' in qml
-    assert "root.selectedPermissionOption().detail" in qml
+    assert "controller.selectedPermissionOption().detail" in qml
     assert 'snapshot.agent.cli_id === "claude_code"' not in qml
     assert "id: executionCli" in routing
     assert "id: authMode" in routing
     assert "id: executionAssignment" in routing
     assert "id: installDialog" in routing
-    assert "bridge.settings.installCli(root.pendingInstallCli)" in routing
+    assert "bridge.connections.installCli(root.pendingInstallCli)" in routing
 
 
 def test_connection_editor_uses_the_scroll_view_as_its_layout_boundary() -> None:
     root = Path(__file__).resolve().parents[1]
-    qml = (root / "lumina_lite/desktop/qml/views/ConnectionsView.qml").read_text(encoding="utf-8")
+    views = root / "lumina_lite/desktop/qml/views"
+    qml = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (
+            views / "ConnectionsProfileEditor.qml",
+            views / "ConnectionsRoutingPanel.qml",
+        )
+    )
     assert "id: editorScroll" in qml
     assert "width: editorScroll.availableWidth" in qml
     assert "id: chatAssignment" in qml
     assert "id: executionAssignment" in qml
+
+
+def test_unverified_chat_connection_is_not_a_runtime_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from lumina_lite.config.ai_connections import resolve_chat_connection
+    from lumina_lite.config.chat_availability import ALLOW_TEST_PROVIDER_ENV
+    from lumina_lite.config.connection_fingerprint import chat_connection_fingerprint
+    from lumina_lite.config.models import AiSection, AppConfig, ModelProviderProfile
+    from lumina_lite.providers.registry import ProviderRegistry
+
+    monkeypatch.delenv(ALLOW_TEST_PROVIDER_ENV, raising=False)
+    profile = ModelProviderProfile(
+        profile_id="profile_verified_gate",
+        provider_id="openai_compatible",
+        name="Verified gate",
+        chat_endpoint="https://example.invalid/v1/chat/completions",
+        chat_model="test-model",
+        api_key="test-key",
+    )
+    config = AppConfig(
+        ai=AiSection(
+            chat_profile_id=profile.profile_id,
+            profiles=(profile,),
+        )
+    )
+
+    unverified = ProviderRegistry(config)
+    assert unverified.capability_status()["llm"] == {
+        "provider": "unavailable",
+        "configured_provider": profile.profile_id,
+        "available": False,
+        "reason": "The selected chat connection has not passed its current connection test.",
+        "reason_code": "connection_not_verified",
+        "configured": True,
+        "verified": False,
+    }
+
+    fingerprint = chat_connection_fingerprint(resolve_chat_connection(config.ai))
+    verified_config = replace(
+        config,
+        ai=replace(
+            config.ai,
+            chat_verified_fingerprint=fingerprint,
+            chat_verification_revision=1,
+        ),
+    )
+    verified = ProviderRegistry(verified_config)
+    assert verified.capability_status()["llm"]["available"] is True
+    assert verified.capability_status()["llm"]["verified"] is True

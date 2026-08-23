@@ -1,20 +1,28 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QMetaObject, QObject, QRect, QSize, QTimer, QUrl
-from PySide6.QtGui import QGuiApplication, QImage, QWindow
+from PySide6.QtGui import QGuiApplication, QImage, QScreen, QWindow
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 from PySide6.QtQuickControls2 import QQuickStyle
+from shiboken6 import isValid
 
 from lumina_lite.avatar.registry import AvatarResolution
-from lumina_lite.companion.events import RuntimeEvent
-from lumina_lite.companion.runtime import CompanionRuntime
+from lumina_lite.companion.events import EventType, RuntimeEvent
+from lumina_lite.companion.runtime_contracts import DesktopRuntimePort
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
+from lumina_lite.desktop.control_window_state import (
+    ControlWindowState,
+    ControlWindowStateStore,
+)
 from lumina_lite.desktop.qml_bridge import QmlBridge
 from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
+
+logger = logging.getLogger("lumina_lite.desktop.control_window")
 
 
 class QmlControlWindow(QObject):
@@ -40,18 +48,33 @@ class QmlControlWindow(QObject):
     def __init__(
         self,
         *,
-        runtime: CompanionRuntime,
+        runtime: DesktopRuntimePort,
         playback: AvatarPlaybackController,
         avatar_resolution: AvatarResolution | None = None,
         can_hide_to_tray: Callable[[], bool] | None = None,
-        quit_application: Callable[[], None] | None = None,
+        request_application_quit: Callable[[], None] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
+        self._runtime = runtime
         self._reload_pending = False
         self._shutting_down = False
+        self._restoring_window_state = False
+        self._normal_geometry: QRect | None = None
+        self._restore_maximized = False
+        self._window_state_store = ControlWindowStateStore(
+            runtime.config.app.data_dir / "control_window_state.json"
+        )
+        self._window_state_save_timer = QTimer(self)
+        self._window_state_save_timer.setSingleShot(True)
+        self._window_state_save_timer.setInterval(250)
+        self._window_state_save_timer.timeout.connect(
+            self._flush_window_state
+        )
         self._can_hide_to_tray = can_hide_to_tray or (lambda: False)
-        self._quit_application = quit_application or self._default_quit
+        self._request_application_quit = (
+            request_application_quit or self._missing_quit_coordinator
+        )
         self.bridge = QmlBridge(
             runtime=runtime,
             playback=playback,
@@ -63,7 +86,8 @@ class QmlControlWindow(QObject):
         self.bridge.system_bridge.languageChanged.connect(self._schedule_qml_reload)
         self.engine, self.window = self._create_qml_window()
         self.window.setTitle(runtime.config.app.name)
-        self._fit_initial_size_to_screen()
+        self._restore_initial_window_state()
+        self._bind_window_state_tracking(self.window)
 
     def _create_qml_window(self) -> tuple[QQmlApplicationEngine, QQuickWindow]:
         engine = QQmlApplicationEngine(self)
@@ -88,16 +112,19 @@ class QmlControlWindow(QObject):
             return
         old_engine = self.engine
         old_window = self.window
-        geometry = old_window.geometry()
+        geometry = QRect(self._normal_geometry or old_window.geometry())
         visibility = old_window.visibility()
         was_visible = old_window.isVisible()
         ui_state = self._capture_ui_state(old_window)
+        self._restoring_window_state = True
         new_engine, new_window = self._create_qml_window()
         new_window.setTitle(self.bridge.system_bridge.app_name)
         self._apply_screen_constrained_geometry(new_window, preferred=geometry)
         old_window.hide()
         self.engine = new_engine
         self.window = new_window
+        self._normal_geometry = QRect(new_window.geometry())
+        self._bind_window_state_tracking(new_window)
         self._restore_ui_state(new_window, ui_state)
         if was_visible:
             if visibility == QWindow.Visibility.Maximized:
@@ -108,6 +135,8 @@ class QmlControlWindow(QObject):
                 new_window.showFullScreen()
             else:
                 new_window.show()
+        self._restoring_window_state = False
+        self._schedule_window_state_save()
         old_engine.deleteLater()
 
     def _capture_ui_state(self, window: QQuickWindow) -> dict[str, object]:
@@ -201,8 +230,21 @@ class QmlControlWindow(QObject):
         for name, value in properties.items():
             item.setProperty(str(name), value)
 
-    def _fit_initial_size_to_screen(self) -> None:
-        self._apply_screen_constrained_geometry(self.window)
+    def _restore_initial_window_state(self) -> None:
+        state = self._window_state_store.load()
+        preferred = (
+            QRect(state.x, state.y, state.width, state.height)
+            if state is not None
+            else None
+        )
+        self._restoring_window_state = True
+        self._apply_screen_constrained_geometry(
+            self.window,
+            preferred=preferred,
+        )
+        self._normal_geometry = QRect(self.window.geometry())
+        self._restore_maximized = bool(state and state.maximized)
+        self._restoring_window_state = False
 
     @staticmethod
     def _apply_screen_constrained_geometry(
@@ -210,7 +252,10 @@ class QmlControlWindow(QObject):
         *,
         preferred: QRect | None = None,
     ) -> None:
-        screen = window.screen() or QGuiApplication.primaryScreen()
+        screen = screen_for_window_geometry(
+            preferred,
+            fallback=window.screen() or QGuiApplication.primaryScreen(),
+        )
         if screen is None:
             return
         available = screen.availableGeometry()
@@ -232,17 +277,98 @@ class QmlControlWindow(QObject):
             if self._can_hide_to_tray():
                 self.window.hide()
             else:
-                self._quit_application()
+                self._request_application_quit()
         elif action == "minimize":
             self.window.showMinimized()
         elif action == "maximize":
             if self.window.visibility() == QWindow.Visibility.Maximized:
+                self._restore_maximized = False
                 self.window.showNormal()
             else:
-                self.window.showMaximized()
+                self._show_maximized_preserving_geometry()
+
+    def _bind_window_state_tracking(self, window: QQuickWindow) -> None:
+        for signal in (
+            window.xChanged,
+            window.yChanged,
+            window.widthChanged,
+            window.heightChanged,
+            window.visibilityChanged,
+        ):
+            signal.connect(
+                lambda *_args, target=window: self._handle_window_state_changed(
+                    target
+                )
+            )
+
+    def _handle_window_state_changed(self, window: QQuickWindow) -> None:
+        if (
+            self._shutting_down
+            or self._restoring_window_state
+            or window is not self.window
+        ):
+            return
+        visibility = window.visibility()
+        if visibility == QWindow.Visibility.Windowed:
+            geometry = window.geometry()
+            if geometry.width() > 0 and geometry.height() > 0:
+                self._normal_geometry = QRect(geometry)
+            self._restore_maximized = False
+        elif visibility == QWindow.Visibility.Maximized:
+            self._restore_maximized = True
+        self._schedule_window_state_save()
+
+    def _show_maximized_preserving_geometry(self) -> None:
+        if self.window.visibility() == QWindow.Visibility.Windowed:
+            self._normal_geometry = QRect(self.window.geometry())
+        self._restore_maximized = True
+        self._restoring_window_state = True
+        self.window.showMaximized()
+        QTimer.singleShot(0, self._finish_window_state_transition)
+
+    def _finish_window_state_transition(self) -> None:
+        self._restoring_window_state = False
+        self._schedule_window_state_save()
+
+    def _schedule_window_state_save(self) -> None:
+        if not self._shutting_down and isValid(self._window_state_save_timer):
+            self._window_state_save_timer.start()
+
+    def _flush_window_state(self) -> None:
+        geometry = self._normal_geometry or self.window.geometry()
+        if geometry.width() <= 0 or geometry.height() <= 0:
+            return
+        try:
+            self._window_state_store.save(
+                ControlWindowState(
+                    x=geometry.x(),
+                    y=geometry.y(),
+                    width=geometry.width(),
+                    height=geometry.height(),
+                    maximized=self._restore_maximized,
+                )
+            )
+        except (OSError, TypeError, ValueError):
+            logger.exception(
+                "CONTROL WINDOW STATE SAVE FAILED | path=%s",
+                self._window_state_store.path,
+            )
+
+    def _set_window_state_data_dir(self, data_dir: Path) -> None:
+        next_store = ControlWindowStateStore(
+            data_dir / "control_window_state.json"
+        )
+        if next_store.path == self._window_state_store.path:
+            return
+        self._flush_window_state()
+        self._window_state_store = next_store
+        self._schedule_window_state_save()
 
     def show(self) -> None:
-        self.window.show()
+        if self._restore_maximized:
+            self._show_maximized_preserving_geometry()
+        else:
+            self.window.show()
 
     def exercise_overlays_for_smoke(self, duration_ms: int) -> None:
         if duration_ms <= 0:
@@ -274,8 +400,11 @@ class QmlControlWindow(QObject):
     def isMinimized(self) -> bool:
         return self.window.visibility() == QWindow.Visibility.Minimized
 
-    def showNormal(self) -> None:
-        self.window.showNormal()
+    def restore_from_minimized(self) -> None:
+        if self._restore_maximized:
+            self._show_maximized_preserving_geometry()
+        else:
+            self.window.showNormal()
 
     def isVisible(self) -> bool:
         return self.window.isVisible()
@@ -284,12 +413,21 @@ class QmlControlWindow(QObject):
         return self.window.grabWindow()
 
     def post_event(self, event: RuntimeEvent) -> None:
+        if event.type is EventType.CONFIG_CHANGED:
+            sections = event.payload.get("sections", ())
+            if isinstance(sections, (list, tuple, set)) and "app" in sections:
+                self._set_window_state_data_dir(
+                    self._runtime.config.app.data_dir
+                )
         self.bridge.post_event(event)
 
     def request_shutdown(self) -> None:
         if self._shutting_down:
             return
         self._shutting_down = True
+        if isValid(self._window_state_save_timer):
+            self._window_state_save_timer.stop()
+        self._flush_window_state()
         self.bridge.request_shutdown()
         self.window.hide()
 
@@ -304,10 +442,8 @@ class QmlControlWindow(QObject):
         return report
 
     @staticmethod
-    def _default_quit() -> None:
-        app = QGuiApplication.instance()
-        if app is not None:
-            app.quit()
+    def _missing_quit_coordinator() -> None:
+        raise RuntimeError("QmlControlWindow requires an application quit coordinator.")
 
 
 def initial_window_geometry(available: QRect) -> QRect:
@@ -338,6 +474,24 @@ def constrain_window_geometry(preferred: QRect, available: QRect) -> QRect:
         width,
         height,
     )
+
+
+def screen_for_window_geometry(
+    preferred: QRect | None,
+    *,
+    fallback: QScreen | None,
+) -> QScreen | None:
+    if preferred is None:
+        return fallback
+    best_screen: QScreen | None = None
+    best_area = 0
+    for screen in QGuiApplication.screens():
+        intersection = preferred.intersected(screen.availableGeometry())
+        area = max(0, intersection.width()) * max(0, intersection.height())
+        if area > best_area:
+            best_screen = screen
+            best_area = area
+    return best_screen or fallback
 
 
 def _to_python_variant(value: object) -> object:

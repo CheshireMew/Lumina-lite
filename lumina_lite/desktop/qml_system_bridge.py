@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 
-from lumina_lite.companion.runtime import CompanionRuntime
+from lumina_lite.companion.runtime_contracts import SystemRuntimePort
 from lumina_lite.desktop.i18n import Translator, translator
 from lumina_lite.desktop.task_runner import DesktopTaskRunner
 from lumina_lite.diagnostics import create_diagnostic_bundle, log_file_path
@@ -83,7 +83,7 @@ class QmlSystemBridge(QObject):
     def __init__(
         self,
         *,
-        runtime: CompanionRuntime,
+        runtime: SystemRuntimePort,
         task_runner: DesktopTaskRunner,
         parent: QObject | None = None,
     ) -> None:

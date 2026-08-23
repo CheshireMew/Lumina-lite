@@ -1,0 +1,148 @@
+name: Lumina Lite Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      lumina_cli_bundle_url:
+        description: HTTPS URL of the canonical Lumina CLI Windows bundle ZIP
+        required: true
+        type: string
+      lumina_cli_bundle_sha256:
+        description: SHA-256 of the canonical Lumina CLI Windows bundle ZIP
+        required: true
+        type: string
+      prerelease:
+        description: Publish as a prerelease
+        required: true
+        default: true
+        type: boolean
+
+concurrency:
+  group: lumina-lite-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Verify, package, and publish Windows release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+      QT_QPA_PLATFORM: offscreen
+      LUMINA_CLI_ARCHIVE_URL: ${{ inputs.lumina_cli_bundle_url || vars.LUMINA_CLI_BUNDLE_URL }}
+      LUMINA_CLI_ARCHIVE_SHA256: ${{ inputs.lumina_cli_bundle_sha256 || vars.LUMINA_CLI_BUNDLE_SHA256 }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements-lite.txt
+            requirements-build.txt
+            requirements-dev.txt
+      - name: Validate release identity and immutable inputs
+        shell: pwsh
+        run: |
+          $appVersion = python -c "from lumina_lite import __version__; print(__version__)"
+          $cliVersion = python -c "from lumina_lite.companion.lumina_cli_protocol import LUMINA_CLI_RUNTIME_VERSION; print(LUMINA_CLI_RUNTIME_VERSION)"
+          $releaseTag = "v$appVersion"
+          if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_NAME -ne $releaseTag) {
+            throw "Tag $($env:GITHUB_REF_NAME) does not match application version $appVersion."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:LUMINA_CLI_ARCHIVE_URL)) {
+            throw "Set the LUMINA_CLI_BUNDLE_URL repository variable for tag releases."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:LUMINA_CLI_ARCHIVE_SHA256)) {
+            throw "Set the LUMINA_CLI_BUNDLE_SHA256 repository variable for tag releases."
+          }
+          git fetch origin main --tags --force
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Public releases must point to a commit already contained in main."
+          }
+          $existingTag = git rev-parse --verify --quiet "refs/tags/$releaseTag"
+          if ($LASTEXITCODE -eq 0 -and $existingTag.Trim() -ne $env:GITHUB_SHA) {
+            throw "Tag $releaseTag already points to another commit."
+          }
+          "APP_VERSION=$appVersion" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "LUMINA_CLI_VERSION=$cliVersion" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=$releaseTag" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Prepare the canonical Lite environment
+        shell: pwsh
+        run: ./scripts/setup_lite_env.ps1
+      - name: Run the complete static quality gate
+        shell: pwsh
+        run: ./.venv-lite/Scripts/python.exe -m lumina_lite.tooling.quality_gate
+      - name: Run the complete product test suite
+        shell: pwsh
+        run: ./.venv-lite/Scripts/python.exe -m pytest tests/test_lumina_lite_runtime.py -q
+      - name: Acquire and verify the pinned Lumina CLI runtime
+        shell: pwsh
+        run: |
+          $bundleRoot = ./scripts/acquire_lumina_cli_bundle.ps1 `
+            -ArchiveUrl $env:LUMINA_CLI_ARCHIVE_URL `
+            -ExpectedSha256 $env:LUMINA_CLI_ARCHIVE_SHA256
+          "LUMINA_CLI_BUNDLE_ROOT=$bundleRoot" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build and smoke-test through the canonical entrypoint
+        shell: pwsh
+        run: ./scripts/build_lite.ps1
+      - name: Create versioned release archive and checksum
+        shell: pwsh
+        run: |
+          $releaseRoot = Join-Path $env:RUNNER_TEMP "lumina-lite-release"
+          New-Item -ItemType Directory -Force -Path $releaseRoot | Out-Null
+          $archiveName = "LuminaLite-$($env:APP_VERSION)-windows-x64.zip"
+          $archivePath = Join-Path $releaseRoot $archiveName
+          Compress-Archive -LiteralPath dist_lite/LuminaLite -DestinationPath $archivePath
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash.ToLowerInvariant()
+          $checksumPath = "$archivePath.sha256"
+          [IO.File]::WriteAllText(
+            $checksumPath,
+            "$digest  $archiveName`n",
+            [Text.UTF8Encoding]::new($false)
+          )
+          "RELEASE_ARCHIVE=$archivePath" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_CHECKSUM=$checksumPath" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Publish immutable GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $notesPath = Join-Path $env:RUNNER_TEMP "lumina-lite-release-notes.md"
+          $notes = @"
+          Windows x64 build of Lumina Lite $($env:APP_VERSION).
+
+          This archive was built from commit $($env:GITHUB_SHA) after the complete quality gate,
+          product test suite, packaged smoke test, and Lumina CLI $($env:LUMINA_CLI_VERSION)
+          runtime verification passed. The pinned runtime archive SHA-256 was
+          $($env:LUMINA_CLI_ARCHIVE_SHA256.ToLowerInvariant()).
+
+          Lumina Lite code is GPL-3.0-or-later. Character and media assets have separate terms;
+          read LICENSE, LICENSING.md, ASSET-LICENSE.md, THIRD_PARTY_NOTICES.md, and the generated
+          THIRD_PARTY_INVENTORY.json inside the archive before redistribution.
+          "@
+          [IO.File]::WriteAllText($notesPath, $notes, [Text.UTF8Encoding]::new($false))
+          $arguments = @(
+            "release", "create", $env:RELEASE_TAG,
+            $env:RELEASE_ARCHIVE,
+            $env:RELEASE_CHECKSUM,
+            "--target", $env:GITHUB_SHA,
+            "--title", "Lumina Lite $($env:APP_VERSION)",
+            "--notes-file", $notesPath
+          )
+          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -and $env:REQUESTED_PRERELEASE -eq "true") {
+            $arguments += "--prerelease"
+          }
+          gh @arguments

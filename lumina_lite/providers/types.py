@@ -43,6 +43,14 @@ class STTProvider(Protocol):
     provider_id: str
 
     @property
+    def unavailable_reason(self) -> str:
+        ...
+
+    @property
+    def model_ready(self) -> bool:
+        ...
+
+    @property
     def available(self) -> bool:
         ...
 

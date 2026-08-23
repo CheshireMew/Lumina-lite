@@ -38,6 +38,12 @@ Lite 主线不做 Vision 和 embedding。视觉、多模态理解、向量库和
 - 把记忆、偏好、任务结果稳定沉淀到 Markdown，而不是引入数据库或向量索引。
 - 把桌面体验、人物帧、可选语音输入输出和 PyInstaller 打包流程做稳，不恢复旧架构兼容层。
 
+## 下载、源码与许可
+
+Windows 正式包统一发布在 [GitHub Releases](https://github.com/CheshireMew/Lumina-lite/releases)。如果页面中还没有带版本号的 ZIP 和对应 `.sha256` 文件，就表示项目尚未发布可供普通用户安装的正式版本；源码仓库里的开发启动和打包命令不等同于正式发布。
+
+Lumina Lite 自有代码采用 GPL-3.0-or-later。夜希的人物设计、名称、视觉形象和动作帧不在 GPL 授权范围内，第三方库与随包运行时也分别遵循各自条款。下载、修改或再分发前请同时阅读 [LICENSE](LICENSE)、[LICENSING.md](LICENSING.md)、[ASSET-LICENSE.md](ASSET-LICENSE.md) 和 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。Windows 正式包还会按实际安装的依赖生成 `THIRD_PARTY_INVENTORY.json`，并在 `third-party-licenses/` 中附带对应许可文本。
+
 ## 当前状态
 
 已落地的新基座：
@@ -93,9 +99,7 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_lite_env.ps1
 
 ## 配置 LLM
 
-内置 Pollinations 连接只代表“免费、匿名、无需 API Key”的默认聊天能力，不会被改成需要登录或密钥的同名服务。Lumina 当前使用 Pollinations 仍可匿名调用的文本接口；如果这条匿名入口以后不可用，应用会在能力状态和界面里明确显示不可用，不会静默切换到需要密钥、登录或付费的接口。
-
-要使用远程聊天，请在“神经链接”里新增 OpenAI 兼容连接并绑定为聊天连接。密钥可以保存在该连接中；也可以用环境变量注入，但必须同时绑定准确的 `profile_id`，避免把一个服务商的密钥误发给另一个服务商：
+Lumina Lite 不内置默认云端聊天服务。首次启动时聊天连接为空，文本聊天会明确显示为尚未配置。请先在“神经链接”里新增 OpenAI 兼容连接、绑定为聊天连接并完成真实连接测试。密钥可以保存在该连接中；也可以用环境变量注入，但必须同时绑定准确的 `profile_id`，避免把一个服务商的密钥误发给另一个服务商：
 
 ```powershell
 $env:LUMINA_LITE_LLM_PROFILE_ID="保存连接时生成的 profile_id"
@@ -144,7 +148,7 @@ Agent 能力必须进入同一个 `CompanionRuntime`，不能新增第二套聊�
 
 Lumina Lite 默认运行在陪伴模式。陪伴模式只负责对话、记忆和语音交互，不读写用户项目文件，不执行本地命令，也不尝试替用户修改文件。
 
-任务模式必须由用户明确开启。开启后，用户仍然从同一个聊天入口输入需求。`RoleHarness` 的一次结构化调用返回 `ConversationTurnEnvelope`，同时区分普通聊天、澄清、本地任务和已有任务控制，并生成本轮唯一角色台词。只有 `route = task` 才创建新任务，`route = task_control` 负责查询进度、取消、排队追加任务或回答当前授权问题。
+任务模式必须由用户明确开启。开启后，用户仍然从同一个聊天入口输入需求。`RoleHarness` 的一次结构化调用返回 `ConversationTurnEnvelope`，同时区分普通聊天、澄清、本地任务和已有任务控制，并生成本轮唯一角色台词。只有 `route = task` 才创建新任务，`route = task_control` 负责查询进度、取消、原地修订 Lumina CLI 任务、排队追加任务或回答当前授权问题。
 
 这个判断不依赖本地关键词路由。Envelope 内的 `TaskBrief` 包含目标、完整说明、相关上下文、约束和预期产物。回复显示并写入历史后，聊天回合立即结束，`AgentTaskManager` 在独立后台线程中把纯 `TaskBrief` 交给所选执行 CLI，因此长任务期间仍可继续聊天。CLI 完成后，真实结果以有界 Runtime facts 返回 `RoleHarness`，生成第二次异步角色回复。角色身份、性格和关系状态不会进入 CLI，CLI 计划和调试事件也不会插入聊天正文。
 
@@ -160,7 +164,9 @@ Agent CLI 可用性通过 `CompanionRuntime.capability_snapshot()["agent"]` 暴�
 
 聊天输入支持少量产品级 slash 命令：`/chat` 切回陪伴模式，`/agent` 或 `/task` 切到任务模式，`/permission plan|edit|auto` 切换 CLI 权限模式，`/help` 查看命令。任务型快捷命令是 `/read`、`/write`、`/list`、`/delete`、`/move`，都进入同一个 `CompanionRuntime`。读取可以访问授权文件夹外的参考文件；创建、修改、移动、删除和命令执行只能留在授权文件夹内。
 
-Agent 生命周期由 `AgentTaskManager` 统一管理，执行事实由唯一 `AgentRuntimeService` 返回，失败分类和下一步建议只基于真实结果生成；Markdown 对话历史会保留首次接单回复和异步完成回复。第三方 CLI 的依赖缺失、配置缺失和 CLI 错误会进入第二次自然回复；用户主动取消则由任务控制回复和任务状态卡确认，不再伪造完成回复。
+Agent 生命周期由 `AgentTaskManager` 统一管理，执行事实由唯一 `AgentRuntimeService` 返回，失败分类和下一步建议只基于真实结果生成；JSONL 对话历史会保留首次接单回复和异步完成回复。第三方 CLI 的依赖缺失、配置缺失和 CLI 错误会进入第二次自然回复；用户主动取消则由任务控制回复和任务状态卡确认，不再伪造完成回复。
+
+任务卡可以打开完整详情：三阶段真实执行合同、当前阶段、授权工作区与权限策略、输入来源、验证回执和工作区产物都来自同一任务记录。Lumina CLI 扩展状态由 daemon 的 `extension.list` / `extension.runtime` 核验；Lite 不另建扩展安装器。聊天连接另提供 Ollama 免密预设，可探测本地服务并发现模型，随后仍走现有 OpenAI-compatible 连接测试；Lite 不负责下载或管理模型。
 
 这条规则是产品边界，不是安全营销。它的目的很简单：用户平时得到的是普通聊天体验；需要 AI 做事时，用户能清楚知道 AI 可以动哪里、不能动哪里。
 
@@ -242,7 +248,7 @@ path = "memory"
 stt_model_dir = "models/sense-voice"
 
 [ai]
-chat_profile_id = "builtin:pollinations"
+chat_profile_id = ""
 execution_profile_id = ""
 ```
 
@@ -301,10 +307,24 @@ npm start
 powershell -ExecutionPolicy Bypass -File scripts\test_lite.ps1
 ```
 
+仓库守卫会检查所有本地可达 Git 历史，而不只检查当前提交：单个 blob 不得超过
+10 MiB，缓存、虚拟环境和构建输出不得进入历史；它还会检查当前树，阻止已经退役的
+`automation/`、`example/`、`public/`、`python_backend/` 与
+`voiceprint_profiles/` 重新成为活动入口。需要在推送前单独复查时：
+
+```powershell
+.\.venv-lite\Scripts\python.exe -m lumina_lite.tooling.repository_guard --all-history
+.\.venv-lite\Scripts\python.exe -m lumina_lite.tooling.repository_guard
+```
+
+如果该命令报告旧历史违规，必须先审查并重写对应历史；不能通过放宽阈值或只检查
+`HEAD` 来掩盖问题。
+
 ## 打包
 
 打包只接受已经生成的 Lumina CLI `0.2.0` Windows 运行包。运行包目录必须直接包含
-`lumina.exe`、`lumina-agent.exe` 和 `lumina-sandbox.ps1`，不再从开发源码目录或
+`lumina.exe`、`lumina-agent.exe`、`lumina-sandbox.ps1`、`LICENSE` 和
+`THIRD_PARTY_NOTICES.md`，不再从开发源码目录或
 系统 `PATH` 猜测运行时：
 
 ```powershell
@@ -313,10 +333,9 @@ powershell -ExecutionPolicy Bypass -File scripts\verify_lumina_cli_runtime.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build_lite.ps1
 ```
 
-CI 的打包任务仅通过手动运行工作流启动，并要求同时提供运行包的 HTTPS 下载地址
-和 SHA-256。下载、校验、解压和运行时验证统一由
-`scripts/acquire_lumina_cli_bundle.ps1` 完成；普通 push 和 pull request 只运行
-跨平台质量与产品测试。
+普通 push 和 pull request 只在 Windows 上运行 Python 3.10/3.12 质量检查、产品测试和桌面 smoke test，不生成可被误认作正式版本的安装包。公开发布由 `.github/workflows/release.yml` 独占：版本号只取自 `lumina_lite/__init__.py`，发布标签必须是同版本的 `vX.Y.Z`，目标提交必须已经进入 `main`。工作流随后读取固定的 Lumina CLI HTTPS 运行包和 SHA-256，完成下载校验、完整质量门禁、全量测试、正式打包与包内 smoke test，最后生成带版本号的 ZIP、SHA-256 文件和 GitHub Release。
+
+推送版本标签时，仓库需要预先配置 `LUMINA_CLI_BUNDLE_URL` 与 `LUMINA_CLI_BUNDLE_SHA256` 两个 Actions 变量。需要在标签产生前演练或发布预览版时，也可以手动运行 Release 工作流并填写同样的 URL、SHA-256 和 prerelease 选项。两条入口进入同一个发布 job，不再由 CI 维护另一套打包实现。
 
 兼容构建入口也已切到 Lite：
 
@@ -331,7 +350,7 @@ npm run build
 dist_lite/LuminaLite/LuminaLite.exe
 ```
 
-构建脚本会在校验 Qt 运行时边界后自动启动一次打包产物 smoke test。需要手动复查时：
+构建开始前会统一枚举 `archive/builds`、活动构建目录、PyInstaller 缓存和 `outputs/storage/build-runs`，分别记录逻辑长度、Windows 文件系统实际分配体积和按文件身份去重后的受管对象体积，再检查 4 GiB 预算、5 GiB 最低磁盘余量与最多三份历史构建。每次预检和成功、失败或中断终态都会写入运行清单；清理预览会区分候选归属体积与能够证明独占的可回收体积，未经授权只报告、不自动删除。构建脚本还会生成第三方许可清单、校验 Qt 运行时边界，并自动启动一次打包产物 smoke test。需要手动复查时：
 
 ```powershell
 $env:LUMINA_LITE_CONFIG_PATH=(Resolve-Path .\build_lite\packaged-smoke\lumina-lite.toml)

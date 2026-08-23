@@ -19,7 +19,16 @@ from lumina_lite.companion.agent_results import (
     AgentTaskResult,
     interrupted_task_result,
 )
-from lumina_lite.companion.agent_task_manager import AgentTaskManager, AgentTaskWork
+from lumina_lite.companion.agent_runtime import AgentRuntimeService
+from lumina_lite.companion.agent_task_contract import (
+    AgentTaskAdoptionContext,
+    AgentTaskManagerPort,
+    AgentTaskWork,
+    build_task_plan,
+    task_plan_revision,
+    task_sources,
+)
+from lumina_lite.companion.agent_task_manager import AgentTaskManager
 from lumina_lite.companion.agent_task_store import AgentTaskStore, same_workspace
 from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.conversation_publisher import ConversationPublisher
@@ -43,6 +52,7 @@ from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
 from lumina_lite.companion.speech_pipeline import tts_style_for_affect
 from lumina_lite.companion.speech_runtime import SpeechRuntime
 from lumina_lite.companion.task_brief import TaskBrief
+from lumina_lite.companion.task_page import AgentTaskPage
 from lumina_lite.companion.turn_support import (
     TaskResultDisplaySummary,
     build_task_result_display_summary,
@@ -101,30 +111,75 @@ class BackgroundAgentCoordinator:
         self._context_factory = context_factory
         self._schedule_conversation_curation = schedule_conversation_curation
         self._conversation = conversation
-        self._tasks: AgentTaskManager | LuminaCliTaskManager
-        agent_runtime = services().agent_runtime
+        self._task_store = task_store
+        self._task_manager_lock = threading.RLock()
+        self._tasks: AgentTaskManagerPort
+        self._tasks = self.prepare_task_manager(services().agent_runtime)
+        self.activate_task_manager(self._tasks)
+
+    def prepare_task_manager(
+        self,
+        agent_runtime: AgentRuntimeService,
+    ) -> AgentTaskManagerPort:
         if agent_runtime.owns_task_truth:
             backend = agent_runtime.backend
             if not isinstance(backend, LuminaCliBackend):
                 raise TypeError(
                     "Agent backend claims task ownership without a Lumina CLI client."
                 )
-            tasks = LuminaCliTaskManager(
-                events=events,
+            return LuminaCliTaskManager(
+                events=self._events,
                 backend=backend,
             )
-            self._tasks = tasks
-            backend.resume_waiting_tasks()
-            self._adopt_lumina_cli_tasks(backend, tasks)
-        else:
-            self._tasks = AgentTaskManager(
-                events=events,
-                cancel_active_execution=self._cancel_active_execution,
-                store=task_store,
+        return AgentTaskManager(
+            events=self._events,
+            cancel_active_execution=self._cancel_active_execution,
+            store=self._task_store,
+        )
+
+    def activate_task_manager(
+        self,
+        manager: AgentTaskManagerPort,
+    ) -> None:
+        manager.activate_projection(
+            lambda context, records: self._adopt_projected_tasks(
+                context,
+                manager,
+                records,
             )
+        )
+
+    def replace_task_manager(
+        self,
+        manager: AgentTaskManagerPort,
+    ) -> AgentTaskManagerPort:
+        with self._task_manager_lock:
+            previous = self._tasks
+            self._tasks = manager
+        try:
+            self.activate_task_manager(manager)
+        except Exception:
+            with self._task_manager_lock:
+                if self._tasks is manager:
+                    self._tasks = previous
+            raise
+        return previous
+
+    def dispose_task_manager(
+        self,
+        manager: AgentTaskManagerPort,
+    ) -> None:
+        manager.request_shutdown()
+
+    def can_reconfigure(self) -> bool:
+        with self._task_manager_lock:
+            manager = self._tasks
+        return manager.can_reconfigure()
 
     def request_shutdown(self) -> None:
-        self._tasks.request_shutdown()
+        with self._task_manager_lock:
+            manager = self._tasks
+        manager.request_shutdown()
 
     def wait_for_shutdown(self, deadline: ShutdownDeadline) -> ShutdownReport:
         return self._tasks.wait_for_shutdown(deadline)
@@ -137,7 +192,7 @@ class BackgroundAgentCoordinator:
         *,
         page: int = 1,
         page_size: int = 50,
-    ) -> dict[str, object]:
+    ) -> AgentTaskPage:
         return self._tasks.task_history(
             workspace_root=self._workspace_root(),
             page=page,
@@ -199,6 +254,13 @@ class BackgroundAgentCoordinator:
             workspace_root=self._workspace_root(),
         )
 
+    def revise(self, task_id: str, instruction: str) -> bool:
+        return self._tasks.revise(
+            task_id,
+            instruction=instruction,
+            workspace_root=self._workspace_root(),
+        )
+
     def wait_for_idle(self, timeout: float | None = None) -> bool:
         return self._tasks.wait_for_idle(timeout)
 
@@ -228,9 +290,7 @@ class BackgroundAgentCoordinator:
     def _cancel_active_execution(self) -> bool:
         services = self._services()
         agent_cancelled = services.agent_runtime.cancel()
-        stop_llm = getattr(services.providers.llm, "stop", None)
-        if callable(stop_llm):
-            stop_llm()
+        services.providers.llm.stop()
         return agent_cancelled
 
     def start_task(
@@ -320,6 +380,9 @@ class BackgroundAgentCoordinator:
             )
             if not accepted:
                 reply = "这个授权问题已经失效了。"
+        elif control.action == "revise":
+            if not self.revise(task_id, control.revision_instruction):
+                reply = "这个任务现在不能修订；只有 Lumina CLI 中排队或运行的任务可以原地修订。"
         elif control.action == "follow_up":
             follow_up = control.follow_up_task
             if follow_up is not None and snapshot is not None:
@@ -393,16 +456,23 @@ class BackgroundAgentCoordinator:
             workspace_root=workspace_root,
             cli_id=agent_runtime.engine,
             permission_mode=agent_runtime.permission_mode,
+            plan=build_task_plan(
+                task_brief.to_dict(),
+                cli_id=agent_runtime.engine,
+                permission_mode=agent_runtime.permission_mode,
+            ),
+            sources=tuple(task_sources(task_brief.to_dict())),
         )
         return request, work
 
-    def _adopt_lumina_cli_tasks(
+    def _adopt_projected_tasks(
         self,
-        backend: LuminaCliBackend,
-        tasks: LuminaCliTaskManager,
+        context: AgentTaskAdoptionContext,
+        tasks: AgentTaskManagerPort,
+        records: list[dict[str, Any]],
     ) -> None:
-        client_id = backend.client.client_id
-        for record in backend.tasks(limit=2_000):
+        client_id = context.client_id
+        for record in records:
             task_id = str(record.get("id") or "")
             spec = record.get("spec")
             if not task_id or not isinstance(spec, dict):
@@ -436,13 +506,15 @@ class BackgroundAgentCoordinator:
                 origin_turn_id=str(metadata.get("originTurnId") or ""),
                 workspace_root=workspace_root,
             )
+            task_brief_payload = task_brief.to_dict()
+            plan_revision, _ = task_plan_revision(task_brief_payload)
             work = AgentTaskWork(
                 task_id=task_id,
                 goal=task_brief.goal,
                 runner=partial(
                     self._execute_existing,
                     request,
-                    backend,
+                    context.run_existing,
                 ),
                 on_finished=partial(
                     self._finish,
@@ -450,10 +522,22 @@ class BackgroundAgentCoordinator:
                 ),
                 retry_of=str(metadata.get("retryOf") or ""),
                 origin_turn_id=request.origin_turn_id,
-                task_brief=task_brief.to_dict(),
+                task_brief=task_brief_payload,
                 workspace_root=workspace_root,
-                cli_id=backend.engine,
-                permission_mode=backend.permission_mode,
+                cli_id=context.engine,
+                permission_mode=context.permission_mode,
+                plan=build_task_plan(
+                    task_brief_payload,
+                    cli_id=context.engine,
+                    permission_mode=context.permission_mode,
+                    revision=plan_revision,
+                    review_source=(
+                        "user_revision"
+                        if plan_revision > 1
+                        else "explicit_task_request"
+                    ),
+                ),
+                sources=tuple(task_sources(task_brief_payload)),
             )
             tasks.adopt(work)
 
@@ -518,7 +602,7 @@ class BackgroundAgentCoordinator:
     def _execute_existing(
         self,
         request: BackgroundAgentRequest,
-        backend: LuminaCliBackend,
+        run_existing: Callable[[AgentExecutionRequest], AgentTaskResult],
     ) -> AgentTaskResult:
         with observability_scope(
             trace_id=new_trace_id("trace_agent_resume"),
@@ -528,8 +612,7 @@ class BackgroundAgentCoordinator:
             task_id=request.task_id,
             operation="agent_task_resume",
         ):
-            execution_token = backend.prepare_execution()
-            return backend.wait_existing(
+            return run_existing(
                 AgentExecutionRequest(
                     goal=request.task_brief.goal,
                     task_id=request.task_id,
@@ -537,8 +620,7 @@ class BackgroundAgentCoordinator:
                     task_brief=request.task_brief.to_dict(),
                     origin_turn_id=request.origin_turn_id,
                     parent_trace_id=request.parent_trace_id,
-                ),
-                execution_token=execution_token,
+                )
             )
 
     def _finish(

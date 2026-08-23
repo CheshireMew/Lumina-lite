@@ -264,7 +264,7 @@ def test_runtime_retries_empty_deepseek_json_and_publishes_recovered_reply(
         event_bus=events,
         recent_turn_limit=20,
     )
-    memory.record_turn(
+    memory.turns.record_completed(
         context=CompanionContext(  # noqa: F405
             user_id="tester",
             user_name="Tester",

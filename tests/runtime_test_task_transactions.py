@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -37,11 +38,12 @@ def _task_record(
         "finalizing",
     }
     return {
+        "schema_version": 2,
         "task_id": task_id,
         "goal": task_id,
         "workspace_root": str(workspace_root),
         "status": status,
-        "stage": status,
+        "phase_code": status,
         "timestamps": {
             "created_at": timestamp,
             "started_at": timestamp if started else "",
@@ -49,6 +51,159 @@ def _task_record(
             "finished_at": timestamp if terminal else "",
         },
     }
+
+
+def test_task_plan_contract_distinguishes_queue_execution_and_revision() -> None:
+    from lumina_lite.companion.agent_task_contract import (
+        build_task_plan,
+        plan_for_phase,
+    )
+
+    plan = build_task_plan(
+        {"expected_outputs": ["observable.txt"]},
+        cli_id="lumina_cli",
+        permission_mode="accept_edits",
+    )
+    queued = plan_for_phase(plan, "queued")
+    assert queued["status"] == "pending"
+    assert [step["status"] for step in queued["steps"]] == [
+        "completed",
+        "pending",
+        "pending",
+    ]
+
+    running = plan_for_phase(
+        queued,
+        "running",
+        revision=2,
+        revision_instruction="把结果改到 reports 目录",
+    )
+    assert running["revision"] == 2
+    assert running["review"]["status"] == "revised"
+    assert running["review"]["source"] == "user_revision"
+    assert running["review"]["instruction"] == "把结果改到 reports 目录"
+    assert running["review"]["updated_at"]
+    assert [step["status"] for step in running["steps"]] == [
+        "completed",
+        "running",
+        "pending",
+    ]
+
+    verified = plan_for_phase(running, "verified", execution_ok=True)
+    assert verified["status"] == "completed"
+    assert [step["status"] for step in verified["steps"]] == [
+        "completed",
+        "completed",
+        "completed",
+    ]
+
+
+def test_real_agent_result_persists_plan_sources_verification_and_artifacts(
+    tmp_path: Path,
+) -> None:
+    from lumina_lite.companion.agent_models import AgentExecutionRequest
+    from lumina_lite.companion.agent_runtime import AgentRuntimeService
+    from lumina_lite.companion.agent_task_contract import (
+        build_task_plan,
+        task_sources,
+    )
+    from lumina_lite.companion.agent_task_manager import (
+        AgentTaskManager,
+        AgentTaskWork,
+    )
+    from lumina_lite.companion.agent_task_store import AgentTaskStore
+    from lumina_lite.desktop.i18n import translator
+    from lumina_lite.desktop.presentation import agent_task_detail_text
+
+    workspace = tmp_path / "workspace"
+    task_id = "task_observable_contract"
+    brief = {
+        "goal": "创建可观察结果",
+        "instructions": "在授权工作区创建 observable.txt。",
+        "relevant_context": [
+            {"source": "current_message", "content": "创建 observable.txt"}
+        ],
+        "constraints": [],
+        "expected_outputs": ["observable.txt"],
+        "missing_inputs": [],
+    }
+    events = EventBus()  # noqa: F405
+    runtime = AgentRuntimeService(
+        cli_id="claude_code",
+        events=events,
+        workspace_root=workspace,
+        state_root=tmp_path / "agent-state",
+        allow_shell=False,
+        command_timeout_seconds=10,
+    )
+    override_test_cli_process(  # noqa: F405
+        runtime,
+        [
+            sys.executable,
+            "-c",
+            (
+                "from pathlib import Path; import json, sys; "
+                "sys.stdin.read(); "
+                "Path('observable.txt').write_text('visible', encoding='utf-8'); "
+                "outcome={'status':'completed','summary':'observable result',"
+                "'checks':[{'kind':'path_exists','status':'verified',"
+                "'summary':'observable.txt exists','path':'observable.txt'}]}; "
+                "print(json.dumps({'type':'result','subtype':'success',"
+                "'result':json.dumps(outcome)}))"
+            ),
+        ],
+    )
+    store_root = tmp_path / "tasks"
+    manager = AgentTaskManager(
+        events=events,
+        cancel_active_execution=runtime.cancel,
+        store=AgentTaskStore(store_root),
+    )
+    plan = build_task_plan(
+        brief,
+        cli_id=runtime.engine,
+        permission_mode=runtime.permission_mode,
+    )
+    manager.submit(
+        AgentTaskWork(
+            task_id=task_id,
+            goal=str(brief["goal"]),
+            runner=lambda: runtime.run(
+                AgentExecutionRequest(
+                    task_id=task_id,
+                    goal=str(brief["goal"]),
+                    task_brief=brief,
+                )
+            ),
+            on_finished=lambda _result: None,
+            task_brief=brief,
+            workspace_root=str(workspace),
+            cli_id=runtime.engine,
+            permission_mode=runtime.permission_mode,
+            plan=plan,
+            sources=tuple(task_sources(brief)),
+        )
+    )
+
+    assert manager.wait_for_idle(timeout=10)
+    detail = AgentTaskStore(store_root).get(task_id)
+    assert detail is not None
+    assert detail["status"] == "completed"
+    assert [step["status"] for step in detail["plan"]["steps"]] == [
+        "completed",
+        "completed",
+        "completed",
+    ]
+    assert detail["sources"][0]["reference"] == "current_message"
+    assert detail["verification"][0]["status"] == "verified"
+    assert detail["artifacts"][0]["relative_path"] == "observable.txt"
+    rendered = agent_task_detail_text(detail, translator("zh-CN"))
+    assert "执行计划 · 第 1 版" in rendered
+    assert "验证回执" in rendered
+    assert "observable.txt" in rendered
+    assert workspace.joinpath("observable.txt").read_text(encoding="utf-8") == "visible"
+    report = _request_and_wait_for_manager_shutdown(manager)
+    assert report.ok
 
 
 def test_task_record_truth_survives_audit_append_failure(
@@ -152,7 +307,7 @@ def test_task_heartbeat_updates_truth_without_growing_lifecycle_audit(
         workspace_root=tmp_path,
         status="running",
     )
-    record["stage"] = "executing"
+    record["detail"] = "executing"
     store.save(record)
     for index in range(20):
         record["detail"] = f"heartbeat {index}"
@@ -1446,3 +1601,87 @@ def test_concurrent_reservations_cannot_exceed_pending_queue_capacity(
         assert page["total"] == MAX_PENDING_AGENT_TASKS
     finally:
         assert _request_and_wait_for_manager_shutdown(manager).ok
+def test_lumina_task_projection_is_cached_and_returns_complete_page_contract(
+    tmp_path: Path,
+) -> None:
+    from typing import Any, cast
+
+    from lumina_lite.companion.agent_backend_lumina import LuminaCliBackend
+    from lumina_lite.companion.events import EventBus
+    from lumina_lite.companion.lumina_cli_task_manager import LuminaCliTaskManager
+    from lumina_lite.shutdown import ShutdownDeadline
+
+    class Client:
+        client_id = "lite-test-client"
+
+        def add_notification_listener(self, listener):
+            self.listener = listener
+            return lambda: None
+
+    class Backend:
+        engine = "lumina_cli"
+        permission_mode = "plan"
+
+        def __init__(self) -> None:
+            self.client = Client()
+            self.all_tasks_calls = 0
+            self.closed = False
+
+        def all_tasks(self):
+            self.all_tasks_calls += 1
+            return [
+                {
+                    "id": f"task-{index}",
+                    "status": "completed",
+                    "createdAt": f"2026-08-13T00:00:{index:02d}+00:00",
+                    "updatedAt": f"2026-08-13T00:01:{index:02d}+00:00",
+                    "spec": {
+                        "kind": "agent",
+                        "source": "lite",
+                        "clientId": self.client.client_id,
+                        "workspaceRoots": [str(tmp_path)],
+                        "taskBrief": {
+                            "goal": f"goal-{index}",
+                            "instructions": f"instruction-{index}",
+                            "relevantContext": [],
+                            "constraints": [],
+                            "expectedOutputs": [],
+                            "missingInputs": [],
+                        },
+                    },
+                    "result": {"ok": True, "summary": "done"},
+                }
+                for index in range(7)
+            ]
+
+        def resume_waiting_tasks(self, records=None):
+            assert records is not None
+            return []
+
+        def close(self):
+            self.closed = True
+
+    backend = Backend()
+    manager = LuminaCliTaskManager(
+        events=EventBus(),
+        backend=cast(LuminaCliBackend, cast(Any, backend)),
+    )
+    manager.activate_projection(lambda _context, _records: None)
+    assert manager.wait_for_idle(2)
+
+    first = manager.task_history(workspace_root=str(tmp_path), page=1, page_size=3)
+    last = manager.task_history(workspace_root=str(tmp_path), page=3, page_size=3)
+    assert first["total"] == 7
+    assert first["has_previous"] is False
+    assert first["has_next"] is True
+    assert len(first["items"]) == 3
+    assert last["has_previous"] is True
+    assert last["has_next"] is False
+    assert len(last["items"]) == 1
+    assert backend.all_tasks_calls == 1
+
+    manager.request_shutdown()
+    assert manager.wait_for_shutdown(
+        ShutdownDeadline.after_milliseconds(2_000)
+    ).ok
+    assert backend.closed

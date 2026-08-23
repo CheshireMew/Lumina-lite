@@ -3,7 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from lumina_lite.config.defaults import DEFAULT_CONFIG
+from lumina_lite.config.defaults import (
+    DEFAULT_CONFIG,
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MODEL_PROFILE,
+)
 
 
 @dataclass(frozen=True)
@@ -58,15 +63,15 @@ class AgentSection:
 class ModelProviderProfile:
     profile_id: str
     name: str
-    provider_id: str = "custom"
+    provider_id: str = str(DEFAULT_MODEL_PROFILE["provider_id"])
     api_key: str = ""
     chat_endpoint: str = ""
     chat_model: str = ""
-    context_window_tokens: int = 16_384
-    max_output_tokens: int = 2_048
+    context_window_tokens: int = DEFAULT_CONTEXT_WINDOW_TOKENS
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     openai_base_url: str = ""
     anthropic_base_url: str = ""
-    execution_api: str = "openai-completions"
+    execution_api: str = str(DEFAULT_MODEL_PROFILE["execution_api"])
     execution_model: str = ""
     heavy_model: str = ""
     balanced_model: str = ""

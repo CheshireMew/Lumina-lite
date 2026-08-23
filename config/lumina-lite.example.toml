@@ -20,7 +20,7 @@ user_name = "User"
 system_prompt = """"""
 
 [agent]
-# 默认陪伴模式，直接聊天且不做任务判断。改成 "agent" 后，聊天模型结合上下文和实时后台任务状态生成 TurnDecision：task 创建后台任务，task_control 查询、取消、追加或回答授权。
+# 默认陪伴模式，直接聊天且不做任务判断。改成 "agent" 后，聊天模型结合上下文和实时后台任务状态生成 ConversationTurnEnvelope：task 创建后台任务，task_control 查询、取消、追加或回答授权。
 mode = "chat"
 # 任务执行 CLI：lumina_cli / claude_code / codex_cli / grok_build。路径由程序自动检测。
 cli_id = "lumina_cli"
@@ -36,10 +36,10 @@ workspace_root = "agent-workspace"
 command_timeout_seconds = 120
 
 [ai]
-# 内置模板和用户保存的连接由“神经链接”统一管理。内置 Pollinations 只代表
-# 免费、匿名、无需 API Key 的能力；若当前没有可用匿名接口，界面会明确标为
-# 不可用，绝不会静默切换到要求密钥的接口。聊天与执行分别绑定服务商资料。
-chat_profile_id = "builtin:pollinations"
+# 内置模板和用户保存的连接由“神经链接”统一管理。项目不内置默认云端
+# 聊天服务；首次启动时这里为空，用户保存并测试连接后再填写其 profile_id。
+# 聊天与执行分别绑定服务商资料。
+chat_profile_id = ""
 execution_profile_id = ""
 # 用户 API 资料保存为 [[ai.profiles]]；内置预设不会复制进配置文件。
 # 自定义资料还需声明 execution_api：

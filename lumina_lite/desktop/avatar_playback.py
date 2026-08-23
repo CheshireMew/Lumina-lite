@@ -89,6 +89,8 @@ class AvatarPlaybackController(QObject):
         self._desired_paths: set[str] = set()
         self._load_tasks: set[FrameLoadTask] = set()
         self._completion_emitted = False
+        self._decode_pool = QThreadPool()
+        self._decode_pool.setMaxThreadCount(2)
         self._bindings: dict[int, tuple[weakref.ReferenceType[AvatarFrameView], object]] = {}
         self._frame_timer = QTimer(self)
         self._frame_timer.timeout.connect(self._advance_frame)
@@ -121,6 +123,9 @@ class AvatarPlaybackController(QObject):
         self._desired_paths.clear()
         self._decoded_images.clear()
         self._pixmaps.clear()
+
+    def wait_for_done(self, timeout_ms: int) -> bool:
+        return self._decode_pool.waitForDone(max(0, int(timeout_ms)))
 
     def bind_view(self, view: AvatarFrameView, placeholder_factory: PlaceholderFactory) -> None:
         key = id(view)
@@ -264,9 +269,8 @@ class AvatarPlaybackController(QObject):
             if view_pixmap.isNull():
                 view_pixmap = placeholder_factory(self._display_name, self._motion)
             try:
-                transition_to_frame = getattr(view, "transition_to_frame", None)
-                if transition and callable(transition_to_frame):
-                    transition_to_frame(
+                if transition:
+                    view.transition_to_frame(
                         view_pixmap,
                         self._anchor_x,
                         self._anchor_y,
@@ -288,7 +292,7 @@ class AvatarPlaybackController(QObject):
         task.signals.image_ready.connect(self._accept_decoded_image)
         task.signals.finished.connect(self._finish_frame_load)
         self._load_tasks.add(task)
-        QThreadPool.globalInstance().start(task)
+        self._decode_pool.start(task)
 
     def _accept_decoded_image(self, generation: int, frame_path: str, image: QImage) -> None:
         if generation != self._load_generation:

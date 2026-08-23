@@ -16,12 +16,14 @@ class TrayController:
         app: QApplication,
         avatar_window: QWidget,
         show_control_window: Callable[[], None],
+        request_quit: Callable[[], None],
         app_name: str,
         language: str = "zh-CN",
     ) -> None:
         self._app = app
         self._avatar_window = avatar_window
         self._show_control_window = show_control_window
+        self._request_quit = request_quit
         self._app_name = app_name
         self._i18n = translator(language)
         self._tray = QSystemTrayIcon(_app_icon(), app)
@@ -59,7 +61,7 @@ class TrayController:
         menu.addAction(toggle_avatar)
 
         quit_action = QAction(self._i18n.t("tray.quit"), menu)
-        quit_action.triggered.connect(self._app.quit)
+        quit_action.triggered.connect(self._request_quit)
         menu.addAction(quit_action)
 
         return menu

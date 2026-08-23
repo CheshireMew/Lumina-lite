@@ -1,0 +1,323 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import "../Theme.js" as Theme
+import "../components"
+
+ScrollView {
+    id: page
+    required property var controller
+    property alias avatarControl: avatar
+    property alias characterNameField: characterName
+    property alias userNameField: userName
+    property alias systemPromptField: systemPrompt
+    property alias assertivenessSlider: assertiveness
+    property alias warmthSlider: warmth
+    property alias playfulnessSlider: playfulness
+    property alias candorSlider: candor
+    property alias initiativeSlider: initiative
+
+    function load(snapshot) {
+        userName.text = snapshot.companion.userName || ""
+        characterName.text = snapshot.companion.displayName || ""
+        systemPrompt.text = snapshot.companion.systemPrompt || ""
+        const roleState = snapshot.roleState || {}
+        const axes = roleState.character_axes || {}
+        assertiveness.value = Number(axes.assertiveness || 0)
+        warmth.value = Number(axes.warmth || 0)
+        playfulness.value = Number(axes.playfulness || 0)
+        candor.value = Number(axes.candor || 0)
+        initiative.value = Number(axes.initiative || 0)
+    }
+
+    function patch() {
+        const avatarItem = (controller.snapshot.avatars || [])[avatar.currentIndex] || {}
+        return {
+            "companion": {
+                "avatar_id": avatarItem.avatar_id || controller.snapshot.companion.avatarId,
+                "display_name": characterName.text.trim(),
+                "user_name": userName.text.trim(),
+                "system_prompt": systemPrompt.text.trim()
+            }
+        }
+    }
+
+    function roleAxes() {
+        return {
+            "assertiveness": assertiveness.value,
+            "warmth": warmth.value,
+            "playfulness": playfulness.value,
+            "candor": candor.value,
+            "initiative": initiative.value
+        }
+    }
+    clip: true
+    Column {
+        width: page.width - 44
+        spacing: 16
+        SectionTitle { width: parent.width; title: bridge.system.tr("settings.character.title"); subtitle: bridge.system.tr("settings.character.subtitle") }
+        LabeledCombo { id: avatar; width: parent.width; label: bridge.system.tr("settings.character"); model: controller.snapshot.avatars || []; combo.textRole: "display_name"; combo.onActivated: controller.scheduleSave(true) }
+        LabeledField {
+            id: characterName
+            objectName: "characterNameField"
+            width: parent.width
+            label: bridge.system.tr("settings.character_name")
+            placeholderText: controller.selectedAvatarDefaultName()
+            field.maximumLength: controller.textMaximum("companion.display_name")
+            field.onEditingFinished: controller.scheduleSave(false)
+        }
+        LabeledField {
+            id: userName
+            width: parent.width
+            label: bridge.system.tr("settings.user_name")
+            field.maximumLength: controller.textMaximum("companion.user_name")
+            field.onEditingFinished: controller.scheduleSave(false)
+        }
+        FormLabel { text: bridge.system.tr("settings.system_prompt") }
+        BoundedTextArea {
+            id: systemPrompt; width: parent.width; height: 210
+            color: Theme.text; placeholderTextColor: Theme.textFaint; wrapMode: TextArea.Wrap
+            font.family: Theme.font; font.pixelSize: 13; padding: 14
+            characterLimit: controller.textMaximum("companion.system_prompt")
+            background: Rectangle { radius: 14; color: "#0CFFFFFF"; border.width: 1; border.color: systemPrompt.activeFocus ? Theme.accent : Theme.border }
+            onActiveFocusChanged: if (!activeFocus) controller.scheduleSave(false)
+        }
+        Text {
+            width: parent.width
+            horizontalAlignment: Text.AlignRight
+            text: bridge.system.trv(
+                "settings.character_count",
+                {
+                    "count": systemPrompt.text.length,
+                    "limit": systemPrompt.characterLimit
+                }
+            )
+            color: Theme.textFaint
+            font.family: Theme.font
+            font.pixelSize: 11
+        }
+        SectionTitle { width: parent.width; title: bridge.system.tr("settings.personality.title"); subtitle: bridge.system.tr("settings.personality.subtitle") }
+        LabeledSlider { id: assertiveness; width: parent.width; label: bridge.system.tr("settings.personality.assertiveness"); onValueCommitted: controller.saveRoleAxes() }
+        LabeledSlider { id: warmth; width: parent.width; label: bridge.system.tr("settings.personality.warmth"); onValueCommitted: controller.saveRoleAxes() }
+        LabeledSlider { id: playfulness; width: parent.width; label: bridge.system.tr("settings.personality.playfulness"); onValueCommitted: controller.saveRoleAxes() }
+        LabeledSlider { id: candor; width: parent.width; label: bridge.system.tr("settings.personality.candor"); onValueCommitted: controller.saveRoleAxes() }
+        LabeledSlider { id: initiative; width: parent.width; label: bridge.system.tr("settings.personality.initiative"); onValueCommitted: controller.saveRoleAxes() }
+        FormLabel { text: bridge.system.tr("settings.personality.manual") }
+        Text {
+            width: parent.width
+            visible: controller.manualTendencies().length === 0
+            text: bridge.system.tr("settings.personality.manual_empty")
+            color: Theme.textMuted
+            font.family: Theme.font
+            font.pixelSize: 12
+            wrapMode: Text.Wrap
+        }
+        Repeater {
+            model: controller.manualTendencies()
+            delegate: Surface {
+                id: manualTendencyCard
+                required property var modelData
+                width: parent.width
+                height: manualTendencyContent.implicitHeight + 24
+                surfaceColor: Theme.panelSoft
+                Column {
+                    id: manualTendencyContent
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 12
+                    spacing: 8
+                    BoundedTextArea {
+                        id: manualTendencyEditor
+                        width: parent.width
+                        height: Math.max(76, contentHeight + 28)
+                        text: modelData.content || ""
+                        color: Theme.text
+                        placeholderTextColor: Theme.textFaint
+                        wrapMode: TextArea.Wrap
+                        font.family: Theme.font
+                        font.pixelSize: 13
+                        padding: 12
+                        characterLimit: controller.textMaximum(
+                            "role.tendency_content"
+                        )
+                        enabled: !bridge.settings.roleTendencyBusy
+                        background: Rectangle {
+                            radius: 12
+                            color: "#0CFFFFFF"
+                            border.width: 1
+                            border.color: manualTendencyEditor.activeFocus
+                                          ? Theme.accent
+                                          : Theme.border
+                        }
+                        onActiveFocusChanged: {
+                            const content = text.trim()
+                            if (!activeFocus
+                                    && content.length > 0
+                                    && content !== (modelData.content || ""))
+                                bridge.settings.saveRoleTendency(
+                                    modelData.id || "",
+                                    content
+                                )
+                        }
+                    }
+                    Row {
+                        width: parent.width
+                        spacing: 10
+                        Text {
+                            width: parent.width - archiveManualTendency.width - 10
+                            text: bridge.system.trv(
+                                "settings.character_count",
+                                {
+                                    "count": manualTendencyEditor.text.length,
+                                    "limit": manualTendencyEditor.characterLimit
+                                }
+                            )
+                            color: Theme.textFaint
+                            font.family: Theme.font
+                            font.pixelSize: 11
+                        }
+                        PrimaryButton {
+                            id: archiveManualTendency
+                            text: bridge.system.tr(
+                                "settings.personality.archive"
+                            )
+                            danger: true
+                            enabled: !bridge.settings.roleTendencyBusy
+                            onClicked: bridge.settings.archiveRoleTendency(
+                                modelData.id || ""
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        FormLabel {
+            text: bridge.system.tr(
+                "settings.personality.manual_add"
+            )
+        }
+        BoundedTextArea {
+            id: newManualTendency
+            objectName: "newManualTendencyField"
+            width: parent.width
+            height: 96
+            color: Theme.text
+            placeholderText: bridge.system.tr(
+                "settings.personality.manual_placeholder"
+            )
+            placeholderTextColor: Theme.textFaint
+            wrapMode: TextArea.Wrap
+            font.family: Theme.font
+            font.pixelSize: 13
+            padding: 14
+            characterLimit: controller.textMaximum(
+                "role.tendency_content"
+            )
+            enabled: !bridge.settings.roleTendencyBusy
+            background: Rectangle {
+                radius: 14
+                color: "#0CFFFFFF"
+                border.width: 1
+                border.color: newManualTendency.activeFocus
+                              ? Theme.accent
+                              : Theme.border
+            }
+        }
+        Row {
+            width: parent.width
+            spacing: 10
+            Text {
+                width: parent.width - addManualTendency.width - 10
+                text: bridge.system.trv(
+                    "settings.character_count",
+                    {
+                        "count": newManualTendency.text.length,
+                        "limit": newManualTendency.characterLimit
+                    }
+                )
+                color: Theme.textFaint
+                font.family: Theme.font
+                font.pixelSize: 11
+            }
+            PrimaryButton {
+                id: addManualTendency
+                objectName: "addManualTendencyButton"
+                text: bridge.system.tr(
+                    "settings.personality.add"
+                )
+                enabled: !bridge.settings.roleTendencyBusy
+                         && newManualTendency.text.trim().length > 0
+                onClicked: bridge.settings.saveRoleTendency(
+                    "",
+                    newManualTendency.text.trim()
+                )
+            }
+        }
+        FormLabel { text: bridge.system.tr("settings.personality.learned") }
+        Text {
+            width: parent.width
+            visible: controller.learnedTendencies().length === 0
+            text: bridge.system.tr(
+                "settings.personality.learned_empty"
+            )
+            color: Theme.textMuted
+            font.family: Theme.font
+            font.pixelSize: 12
+            wrapMode: Text.Wrap
+        }
+        Repeater {
+            model: controller.learnedTendencies()
+            delegate: RowLayout {
+                required property var modelData
+                width: parent.width
+                TextArea {
+                    id: learnedTendency
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.max(
+                        68,
+                        contentHeight + 24
+                    )
+                    text: modelData.content || ""
+                    readOnly: true
+                    selectByMouse: true
+                    wrapMode: TextArea.Wrap
+                    color: Theme.text
+                    font.family: Theme.font
+                    font.pixelSize: 12
+                    padding: 12
+                    hoverEnabled: true
+                    ToolTip.visible: hovered
+                    ToolTip.text: JSON.stringify(modelData.evidence || [])
+                    background: Rectangle {
+                        radius: 12
+                        color: "#0CFFFFFF"
+                        border.width: 1
+                        border.color: Theme.border
+                    }
+                }
+                PrimaryButton {
+                    text: bridge.system.tr(
+                        "settings.personality.confirm_manual"
+                    )
+                    subtle: true
+                    enabled: !bridge.settings.roleTendencyBusy
+                    onClicked: bridge.settings.confirmRoleTendency(
+                        modelData.content || ""
+                    )
+                    ToolTip.visible: hovered
+                    ToolTip.text: bridge.system.tr(
+                        "settings.personality.confirm_manual_detail"
+                    )
+                    hoverEnabled: true
+                }
+            }
+        }
+        PrimaryButton {
+            text: bridge.system.tr("settings.personality.reset")
+            danger: true
+            onClicked: bridge.settings.resetAutomaticRoleGrowth()
+        }
+        Item { width: 1; height: 72 }
+    }
+}

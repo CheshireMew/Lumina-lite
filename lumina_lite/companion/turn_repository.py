@@ -3,14 +3,14 @@ from __future__ import annotations
 import threading
 
 from lumina_lite.companion.context import CompanionContext
-from lumina_lite.memory.memory_service import MemoryService
+from lumina_lite.memory.turn_service import ConversationTurnService
 
 
 class TurnRepository:
     """Owns the persisted lifecycle of every accepted conversation turn."""
 
-    def __init__(self, memory: MemoryService) -> None:
-        self._memory = memory
+    def __init__(self, turns: ConversationTurnService) -> None:
+        self._turns = turns
         self._lock = threading.RLock()
         self._pending_turn_ids: set[str] = set()
 
@@ -19,7 +19,7 @@ class TurnRepository:
         context: CompanionContext,
         user_message: str,
     ) -> str:
-        turn_id = self._memory.begin_turn(
+        turn_id = self._turns.begin(
             context=context,
             user_message=user_message,
         )
@@ -37,7 +37,7 @@ class TurnRepository:
     ) -> bool:
         if not self.is_pending(context):
             return True
-        completed = self._memory.complete_turn(
+        completed = self._turns.complete(
             context.turn_id,
             assistant_message=assistant_message,
             role_metadata=role_metadata,
@@ -57,7 +57,7 @@ class TurnRepository:
     ) -> bool:
         if not self.is_pending(context):
             return True
-        failed = self._memory.fail_turn(
+        failed = self._turns.fail(
             context.turn_id,
             kind=kind,
             detail=detail,
@@ -71,7 +71,7 @@ class TurnRepository:
     def interrupt(self, context: CompanionContext) -> bool:
         if not self.is_pending(context):
             return True
-        interrupted = self._memory.interrupt_turn(context.turn_id)
+        interrupted = self._turns.interrupt(context.turn_id)
         if interrupted:
             self._mark_terminal(context.turn_id)
         return interrupted

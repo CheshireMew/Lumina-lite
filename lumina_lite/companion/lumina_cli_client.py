@@ -401,11 +401,19 @@ def _windows_pipe_has_data(transport: BinaryIO) -> bool:
     import msvcrt
 
     try:
-        handle = msvcrt.get_osfhandle(transport.fileno())
+        get_osfhandle = getattr(msvcrt, "get_osfhandle", None)
+        if not callable(get_osfhandle):
+            raise OSError("windows_pipe_api_unavailable")
+        handle = get_osfhandle(transport.fileno())
     except (OSError, ValueError) as exc:
         raise OSError("lumina_cli_connection_closed") from exc
     available = ctypes.c_ulong()
-    ok = ctypes.windll.kernel32.PeekNamedPipe(
+    windll = getattr(ctypes, "windll", None)
+    kernel32 = getattr(windll, "kernel32", None)
+    peek_named_pipe = getattr(kernel32, "PeekNamedPipe", None)
+    if not callable(peek_named_pipe):
+        raise OSError("windows_pipe_api_unavailable")
+    ok = peek_named_pipe(
         ctypes.c_void_p(handle),
         None,
         0,

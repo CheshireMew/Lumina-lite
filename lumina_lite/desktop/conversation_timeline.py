@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import Any
 
+from lumina_lite.companion.runtime_contracts import ConversationRuntimePort
 from lumina_lite.desktop import presentation
 from lumina_lite.desktop.i18n import Translator
 from lumina_lite.desktop.message_store import ConversationTranscriptStore
@@ -12,38 +13,13 @@ HISTORY_PAGE_TURNS = 30
 logger = logging.getLogger("lumina_lite.desktop.conversation")
 
 
-class ConversationRuntime(Protocol):
-    def recent_history(
-        self,
-        limit: int,
-        *,
-        before: str | None = None,
-    ) -> list[dict[str, object]]:
-        ...
-
-    def history_dates(self) -> list[str]:
-        ...
-
-    def history_for_date(
-        self,
-        day: str,
-        *,
-        limit: int,
-        before: str | None = None,
-    ) -> dict[str, object]:
-        ...
-
-    def clear_conversation_history(self) -> int:
-        ...
-
-
 class ConversationTimeline:
     """Owns transcript correlation, history pagination, and date browsing."""
 
     def __init__(
         self,
         *,
-        runtime: ConversationRuntime,
+        runtime: ConversationRuntimePort,
         translator: Callable[[], Translator],
         character_name: Callable[[], str],
         turn_running: Callable[[], bool],

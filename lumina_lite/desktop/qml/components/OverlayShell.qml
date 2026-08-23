@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import "../Theme.js" as Theme
 
-Item {
+FocusScope {
     id: root
     property string title: ""
     property string subtitle: ""
@@ -10,6 +10,106 @@ Item {
     property string glyph: "\uE713"
     property alias contentItem: content.data
     signal closeRequested()
+    focus: visible
+    Accessible.role: Accessible.Dialog
+    Accessible.name: title
+    Accessible.description: subtitle
+    Accessible.focusable: true
+    Accessible.focused: activeFocus
+
+    function containsPanelItem(item) {
+        let candidate = item
+        while (candidate) {
+            if (candidate === panel)
+                return true
+            candidate = candidate.parent
+        }
+        return false
+    }
+
+    function containsOtherDialogItem(item) {
+        let candidate = item
+        while (candidate) {
+            if (candidate !== root
+                    && candidate.Accessible
+                    && candidate.Accessible.role === Accessible.Dialog)
+                return true
+            candidate = candidate.parent
+        }
+        return false
+    }
+
+    function focusFirstInPanel(reason) {
+        closeButton.forceActiveFocus(reason)
+    }
+
+    function focusLastInPanel(reason) {
+        let candidate = closeButton
+        let last = closeButton
+        for (let count = 0; count < 512; ++count) {
+            candidate = candidate.nextItemInFocusChain(true)
+            if (!candidate || candidate === closeButton || !containsPanelItem(candidate))
+                break
+            if (candidate.activeFocusOnTab && candidate.visible && candidate.enabled)
+                last = candidate
+        }
+        last.forceActiveFocus(reason)
+    }
+
+    function secureInitialFocus() {
+        if (visible)
+            focusRequestTimer.restart()
+    }
+
+    Component.onCompleted: secureInitialFocus()
+    onVisibleChanged: secureInitialFocus()
+
+    Connections {
+        target: root.Window.window
+        enabled: root.visible && target !== null
+        function onActiveFocusItemChanged() {
+            const activeItem = target ? target.activeFocusItem : null
+            if (!root.containsPanelItem(activeItem)
+                    && !root.containsOtherDialogItem(activeItem))
+                focusRequestTimer.restart()
+        }
+    }
+
+    Timer {
+        id: focusRequestTimer
+        interval: 0
+        repeat: false
+        onTriggered: {
+            if (root.visible)
+                root.focusFirstInPanel(Qt.TabFocusReason)
+        }
+    }
+
+    Keys.priority: Keys.BeforeItem
+    Keys.onPressed: event => {
+        if (event.key === Qt.Key_Escape) {
+            event.accepted = true
+            root.closeRequested()
+            return
+        }
+        if (event.key !== Qt.Key_Tab && event.key !== Qt.Key_Backtab)
+            return
+        const forward = event.key !== Qt.Key_Backtab
+            && !(event.modifiers & Qt.ShiftModifier)
+        const activeItem = root.Window.window
+            ? root.Window.window.activeFocusItem
+            : null
+        const nextItem = activeItem
+            ? activeItem.nextItemInFocusChain(forward)
+            : null
+        if (containsPanelItem(nextItem))
+            return
+        event.accepted = true
+        if (forward)
+            focusFirstInPanel(Qt.TabFocusReason)
+        else
+            focusLastInPanel(Qt.BacktabFocusReason)
+    }
 
     Rectangle {
         anchors.fill: parent
@@ -19,6 +119,7 @@ Item {
 
     Surface {
         id: panel
+        objectName: "overlayPanel"
         elevated: true
         width: Math.min(parent.width - 68, 1060)
         height: Math.min(parent.height - 58, 720)
@@ -82,6 +183,7 @@ Item {
                 }
                 IconButton {
                     id: closeButton
+                    objectName: "overlayCloseButton"
                     anchors.right: parent.right
                     anchors.rightMargin: 20
                     anchors.verticalCenter: parent.verticalCenter

@@ -143,7 +143,7 @@ def test_role_evidence_does_not_treat_assistant_claims_as_facts(tmp_path: Path) 
         event_bus=EventBus(),
         recent_turn_limit=20,
     )
-    memory.record_turn(
+    memory.turns.record_completed(
         context=CompanionContext(
             user_id="tester",
             user_name="Tester",
@@ -174,7 +174,7 @@ def test_role_context_keeps_conversation_and_grounded_memories_in_separate_chann
         content="用户偏好中文直接交流。",
         source="control_window",
     )
-    memory.record_turn(
+    memory.turns.record_completed(
         context=CompanionContext(
             user_id="tester",
             user_name="Tester",
@@ -211,7 +211,7 @@ def test_conversation_curator_does_not_infer_memory_without_operations(tmp_path:
         event_bus=EventBus(),
         recent_turn_limit=20,
     )
-    memory.record_turn(
+    memory.turns.record_completed(
         context=CompanionContext(
             user_id="tester",
             user_name="Tester",
@@ -255,7 +255,7 @@ def test_conversation_curator_rejects_non_list_operation_payloads(
         avatar_id="default",
         session_id="test",
     )
-    memory.record_turn(
+    memory.turns.record_completed(
         context=context,
         user_message="记住真实边界。",
         assistant_message="好。",
@@ -1275,7 +1275,7 @@ def test_conversation_curator_updates_existing_memory_from_batch_evidence(tmp_pa
         source="manual",
     )
     context = CompanionContext("tester", "Tester", "yexi", "session")
-    turn_id = memory.record_turn(
+    turn_id = memory.turns.record_completed(
         context=context,
         user_message="纠正一下，不是通用 Agent，是有记忆、有温度的虚拟伴侣。",
         assistant_message="明白。",
@@ -1322,7 +1322,7 @@ def test_conversation_curator_relationship_change_is_pending_until_confirmed(tmp
         source="manual",
     )
     context = CompanionContext("tester", "Tester", "yexi", "session")
-    turn_id = memory.record_turn(
+    turn_id = memory.turns.record_completed(
         context=context,
         user_message="我们这个项目新的方向改成有记忆、有温度的 AI 虚拟伴侣。",
         assistant_message="我先把这个作为待确认的关系变化记下。",
@@ -1373,7 +1373,7 @@ def test_conversation_curator_rechecks_persisted_items_between_batch_operations(
         recent_turn_limit=20,
     )
     context = CompanionContext("tester", "Tester", "yexi", "session")
-    turn_id = memory.record_turn(
+    turn_id = memory.turns.record_completed(
         context=context,
         user_message="我偏好简洁回答，也希望我们是长期伙伴。",
         assistant_message="我记下了。",
@@ -1699,7 +1699,7 @@ def test_runtime_updates_memory_item_for_memory_panel(tmp_path: Path) -> None:
         avatar_director=AvatarDirector(events),
     )
 
-    turn_id = memory.record_turn(
+    turn_id = memory.turns.record_completed(
         context=CompanionContext("tester", "Tester", "yexi", "session"),
         user_message="我希望默认使用中文。",
         assistant_message="记住了。",
@@ -2466,7 +2466,7 @@ def test_memory_context_pack_keeps_companion_memory_sections_separate(tmp_path: 
         content="共同任务摘要:\n- 完成了什么: 检查项目\n- 结果状态: 已完成",
         source="conversation_curator:test",
     )
-    memory.record_turn(context=context, user_message="今天有点累", assistant_message="先慢一点。")
+    memory.turns.record_completed(context=context, user_message="今天有点累", assistant_message="先慢一点。")
 
     pack = memory.build_memory_context_pack("检查项目")
 
@@ -2589,7 +2589,7 @@ def test_conversation_curator_waits_for_twenty_unprocessed_turns(tmp_path: Path)
     )
     context = CompanionContext("tester", "Tester", "yexi", "session")
     for index in range(19):
-        memory.record_turn(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
+        memory.turns.record_completed(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
     provider = ConversationCuratorLLMProvider(
         ['{"memory_operations":[],"role_observations":[],"tendency_operations":[]}']
     )
@@ -2598,7 +2598,7 @@ def test_conversation_curator_waits_for_twenty_unprocessed_turns(tmp_path: Path)
     assert curator.process_available(context, force=False) == 0
     assert provider.packs == []
 
-    memory.record_turn(context=context, user_message="用户 19", assistant_message="回复 19")
+    memory.turns.record_completed(context=context, user_message="用户 19", assistant_message="回复 19")
 
     assert curator.process_available(context, force=False) == 20
     assert len(provider.packs) == 1
@@ -2618,7 +2618,7 @@ def test_conversation_curator_can_process_partial_batch_only_when_explicitly_for
 
     context = CompanionContext("tester", "Tester", "yexi", "session")
     for index in range(3):
-        memory.record_turn(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
+        memory.turns.record_completed(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
     provider = ConversationCuratorLLMProvider(
         ['{"memory_operations":[],"role_observations":[],"tendency_operations":[]}']
     )
@@ -2649,7 +2649,7 @@ def test_corrupt_conversation_curation_state_is_preserved_until_explicit_reset(
         recent_turn_limit=20,
     )
     context = CompanionContext("tester", "Tester", "yexi", "session")
-    memory.record_turn(
+    memory.turns.record_completed(
         context=context,
         user_message="这条真实对话不能因游标损坏被重复整理。",
         assistant_message="收到。",
@@ -2700,7 +2700,7 @@ def test_missing_curation_cursor_blocks_replay_until_explicit_reset(
         recent_turn_limit=20,
     )
     context = CompanionContext("tester", "Tester", "yexi", "session")
-    memory.record_turn(
+    memory.turns.record_completed(
         context=context,
         user_message="这条旧对话不能被静默重放。",
         assistant_message="收到。",
@@ -2770,7 +2770,7 @@ def test_conversation_curator_hard_budgets_real_large_sources(
             f"手工倾向 {index}：" + "稳定人格说明" * 200
         )
     for index in range(20):
-        memory.record_turn(
+        memory.turns.record_completed(
             context=context,
             user_message=f"真实用户回合 {index}：" + "用户内容" * 800,
             assistant_message=f"真实助手回合 {index}：" + "助手内容" * 800,
@@ -2812,7 +2812,7 @@ def test_task_result_turn_cannot_become_long_term_memory(
         recent_turn_limit=20,
     )
     context = CompanionContext("tester", "Tester", "yexi", "session")
-    turn_id = memory.record_turn(
+    turn_id = memory.turns.record_completed(
         context=context,
         user_message="任务输入里出现的临时文件名 secret-output.txt",
         assistant_message="任务完成，产物是 secret-output.txt。",
@@ -2869,7 +2869,7 @@ def test_runtime_start_does_not_upload_pending_history_without_user_action(
     )
     context = CompanionContext("tester", "Tester", "yexi", "old-session")
     for index in range(3):
-        memory.record_turn(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
+        memory.turns.record_completed(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
     providers = ProviderRegistry(config)
     provider = MemoryBatchRuntimeLLMProvider()
     providers.llm = provider
@@ -3006,7 +3006,7 @@ def test_memory_panel_repairs_corrupt_curation_state_and_replays_real_history(
         "yexi",
         "retained-session",
     )
-    memory.record_turn(
+    memory.turns.record_completed(
         context=context,
         user_message="这条保留的真实对话应在确认恢复后重新整理。",
         assistant_message="收到。",
@@ -3131,7 +3131,7 @@ def test_foreground_turn_preempts_running_memory_curation(tmp_path: Path) -> Non
     )
     context = CompanionContext("tester", "Tester", "yexi", "old-session")
     for index in range(3):
-        memory.record_turn(
+        memory.turns.record_completed(
             context=context,
             user_message=f"用户 {index}",
             assistant_message=f"回复 {index}",
@@ -3183,7 +3183,7 @@ def test_runtime_triggers_memory_curation_when_twentieth_turn_finishes(tmp_path:
     )
     context = CompanionContext("tester", "Tester", "yexi", "old-session")
     for index in range(19):
-        memory.record_turn(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
+        memory.turns.record_completed(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
     providers = ProviderRegistry(config)
     provider = MemoryBatchRuntimeLLMProvider()
     providers.llm = provider
@@ -3221,7 +3221,7 @@ def test_conversation_curator_failure_does_not_advance_cursor(tmp_path: Path) ->
     )
     context = CompanionContext("tester", "Tester", "yexi", "session")
     for index in range(2):
-        memory.record_turn(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
+        memory.turns.record_completed(context=context, user_message=f"用户 {index}", assistant_message=f"回复 {index}")
     curator = _conversation_curator(
         memory,
         ConversationCuratorLLMProvider(["not json"]),
@@ -3247,7 +3247,7 @@ def test_curator_rollback_cannot_overwrite_concurrent_manual_memory_write(
         "session",
         turn_id="turn_transaction_source",
     )
-    memory.record_turn(
+    memory.turns.record_completed(
         context=context,
         user_message="请长期记住我喜欢简洁回答。",
         assistant_message="好。",
@@ -3343,7 +3343,7 @@ def test_conversation_curator_shutdown_cancellation_is_not_logged_as_failure(
     )
     context = CompanionContext("tester", "Tester", "yexi", "session")
     for index in range(2):
-        memory.record_turn(
+        memory.turns.record_completed(
             context=context,
             user_message=f"用户 {index}",
             assistant_message=f"回复 {index}",
@@ -3383,7 +3383,7 @@ def test_conversation_curator_creates_only_llm_planned_memory(tmp_path: Path) ->
         recent_turn_limit=20,
     )
     context = CompanionContext("tester", "Tester", "yexi", "session")
-    turn_id = memory.record_turn(
+    turn_id = memory.turns.record_completed(
         context=context,
         user_message="你刚才太像工单了，没有接住我的状态。",
         assistant_message="收到，我会先接住你，再推进。",
@@ -3416,7 +3416,7 @@ def test_conversation_curator_rejects_assistant_evidence_for_user_fact(tmp_path:
         recent_turn_limit=20,
     )
     context = CompanionContext("tester", "Tester", "yexi", "session")
-    turn_id = memory.record_turn(
+    turn_id = memory.turns.record_completed(
         context=context,
         user_message="今天随便聊聊。",
         assistant_message="你一定很喜欢古典音乐。",
@@ -3516,9 +3516,9 @@ def test_conversation_history_paginates_without_resetting_truth(tmp_path: Path) 
         session_id="session",
     )
 
-    memory.record_turn(context=context, user_message="one", assistant_message="一")
-    memory.record_turn(context=context, user_message="two", assistant_message="二")
-    memory.record_turn(context=context, user_message="three", assistant_message="三")
+    memory.turns.record_completed(context=context, user_message="one", assistant_message="一")
+    memory.turns.record_completed(context=context, user_message="two", assistant_message="二")
+    memory.turns.record_completed(context=context, user_message="three", assistant_message="三")
     recent = memory.list_recent_turns(2)
     earlier = memory.list_recent_turns(2, before=str(recent[0]["time"]))
 
@@ -3531,7 +3531,7 @@ def test_current_turn_terminal_update_reads_only_its_history_day(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import lumina_lite.memory.markdown_history_store as history_module
+    import lumina_lite.memory.conversation_history_store as history_module
 
     history_root = tmp_path / "memory" / "history"
     history_root.mkdir(parents=True)
@@ -3559,7 +3559,7 @@ def test_current_turn_terminal_update_reads_only_its_history_day(
         session_id="session",
         turn_id="turn_current_direct_location",
     )
-    memory.begin_turn(context=context, user_message="current")
+    memory.turns.begin(context=context, user_message="current")
     current_paths = list(
         history_root.glob(
             f"{datetime.now().astimezone().strftime('%Y-%m-%d')}.*.jsonl"
@@ -3576,7 +3576,7 @@ def test_current_turn_terminal_update_reads_only_its_history_day(
 
     monkeypatch.setattr(history_module, "_read_history_file", counted_read)
 
-    assert memory.complete_turn(
+    assert memory.turns.complete(
         context.turn_id,
         assistant_message="completed once",
     )
@@ -3593,8 +3593,8 @@ def test_clear_conversation_history_preserves_long_term_memory(tmp_path: Path) -
         session_id="session",
     )
     memory.create_memory_item(category="preference", content="喜欢安静的回答", source="test")
-    memory.record_turn(context=context, user_message="one", assistant_message="一")
-    memory.record_turn(context=context, user_message="two", assistant_message="二")
+    memory.turns.record_completed(context=context, user_message="one", assistant_message="一")
+    memory.turns.record_completed(context=context, user_message="two", assistant_message="二")
 
     cleared = memory.clear_history()
 
@@ -3808,7 +3808,7 @@ def test_oversized_memory_records_are_isolated_without_blocking_new_records(
         category="profile",
         content="单条损坏不会阻断以后新增的独立记忆。",
     )
-    turn_id = memory.begin_turn(
+    turn_id = memory.turns.begin(
         context=CompanionContext(
             "tester",
             "Tester",
@@ -3819,7 +3819,7 @@ def test_oversized_memory_records_are_isolated_without_blocking_new_records(
         user_message="新的回合仍可追加。",
     )
     assert turn_id == "turn_after_oversized_history"
-    assert memory.complete_turn(turn_id, "新的回合也可完成。")
+    assert memory.turns.complete(turn_id, "新的回合也可完成。")
     store.audit.append({"operation": "after-rotation"})
 
     created_item = memory.memory_item(memory_id)
@@ -4194,14 +4194,14 @@ def test_conversation_history_groups_and_loads_turns_by_local_diary_date(tmp_pat
 def test_conversation_history_uses_monotonic_turn_timestamps(tmp_path: Path, monkeypatch) -> None:
     from datetime import datetime, timezone
 
-    import lumina_lite.memory.memory_service as memory_service_module
+    import lumina_lite.memory.turn_service as turn_service_module
 
     class FrozenDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
             return datetime(2026, 7, 6, 3, 0, 0, tzinfo=timezone.utc)
 
-    monkeypatch.setattr(memory_service_module, "datetime", FrozenDatetime)
+    monkeypatch.setattr(turn_service_module, "datetime", FrozenDatetime)
     memory = MemoryService(
         store=MarkdownMemoryStore(tmp_path / "memory"),
         event_bus=EventBus(),
@@ -4214,9 +4214,9 @@ def test_conversation_history_uses_monotonic_turn_timestamps(tmp_path: Path, mon
         session_id="session",
     )
 
-    memory.record_turn(context=context, user_message="one", assistant_message="一")
-    memory.record_turn(context=context, user_message="two", assistant_message="二")
-    memory.record_turn(context=context, user_message="three", assistant_message="三")
+    memory.turns.record_completed(context=context, user_message="one", assistant_message="一")
+    memory.turns.record_completed(context=context, user_message="two", assistant_message="二")
+    memory.turns.record_completed(context=context, user_message="three", assistant_message="三")
 
     history = memory.list_recent_turns(10)
 
@@ -4240,7 +4240,7 @@ def test_role_context_builder_enforces_token_budget_and_keeps_traceable_turns(tm
         session_id="session",
     )
     for index in range(10):
-        memory.record_turn(
+        memory.turns.record_completed(
             context=context,
             user_message=f"第 {index} 轮用户消息 " + ("琥珀计划 " if index == 0 else "") + "很长的内容" * 60,
             assistant_message=f"第 {index} 轮回复 " + "持续讨论" * 60,

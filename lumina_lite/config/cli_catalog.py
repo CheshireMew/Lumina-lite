@@ -11,6 +11,7 @@ from lumina_lite.config.lumina_cli_runtime import (
     lumina_cli_runtime_available,
     lumina_cli_runtime_files,
 )
+from lumina_lite.config.tool_paths import npm_storage_paths
 from lumina_lite.subprocess_environment import (
     find_external_executable,
     platform_process_command,
@@ -280,8 +281,7 @@ def install_cli(
         return {"ok": False, "cli_id": cli_id, "message": "No automatic installer is available."}
     install_env = dict(os.environ)
     if os.name == "nt" and definition.install_command[0].lower() in {"npm", "npm.cmd"}:
-        npm_prefix = Path("D:/Tools/npm-global")
-        npm_cache = Path("D:/Tools/npm-cache")
+        npm_prefix, npm_cache = npm_storage_paths()
         npm_prefix.mkdir(parents=True, exist_ok=True)
         npm_cache.mkdir(parents=True, exist_ok=True)
         install_env["NPM_CONFIG_PREFIX"] = str(npm_prefix)
@@ -322,6 +322,7 @@ def install_cli(
 
 def _cli_candidate_paths(executable: str) -> tuple[Path, ...]:
     names = _platform_executable_names(executable)
+    npm_prefix, _npm_cache = npm_storage_paths()
     roots: list[Path] = []
     for value in (
         os.environ.get("NPM_CONFIG_PREFIX", ""),
@@ -329,7 +330,7 @@ def _cli_candidate_paths(executable: str) -> tuple[Path, ...]:
         str(Path(os.environ.get("APPDATA", "")) / "npm") if os.environ.get("APPDATA") else "",
         str(Path.home() / ".local" / "bin"),
         str(Path.home() / ".grok" / "bin"),
-        "D:/Tools/npm-global",
+        str(npm_prefix),
     ):
         if value:
             roots.append(Path(value).expanduser())

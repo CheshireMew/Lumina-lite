@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -23,6 +24,7 @@ class EventType(str, Enum):
     AGENT_TASK_PLAN_CREATED = "agent_task_plan_created"
     AGENT_TASK_STARTED = "agent_task_started"
     AGENT_TASK_STATUS_CHANGED = "agent_task_status_changed"
+    AGENT_TASK_PROJECTION_READY = "agent_task_projection_ready"
     ASSISTANT_MESSAGE_DELTA = "assistant_message_delta"
     ASSISTANT_MESSAGE_FINISHED = "assistant_message_finished"
     ASSISTANT_MESSAGE_INTERRUPTED = "assistant_message_interrupted"
@@ -85,7 +87,11 @@ class EventBus:
 
         return unsubscribe
 
-    def publish(self, event_type: EventType, payload: dict[str, Any] | None = None) -> RuntimeEvent:
+    def publish(
+        self,
+        event_type: EventType,
+        payload: Mapping[str, Any] | None = None,
+    ) -> RuntimeEvent:
         if not isinstance(event_type, EventType):
             raise TypeError("event_type must be an EventType")
         # Event payload ownership transfers at publish time.  Keeping the
@@ -93,7 +99,7 @@ class EventBus:
         # an event that subscribers have already observed or retained.
         event = RuntimeEvent(
             type=event_type,
-            payload=deepcopy(payload) if payload is not None else {},
+            payload=deepcopy(dict(payload)) if payload is not None else {},
         )
         with self._lock:
             subscribers = tuple(self._subscribers)

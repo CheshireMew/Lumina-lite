@@ -87,13 +87,11 @@ def print_iteration_status_summary(status: dict[str, object]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Inspect the current Lumina Lite iteration handoff state.")
     parser.add_argument("--output-dir", default="outputs/iteration_checks", help="Iteration artifact directory.")
-    parser.add_argument("--allow-stale", action="store_true", help="Do not require next_task.json to match latest.json.")
     args = parser.parse_args()
 
     status = build_iteration_status(
         output_dir=args.output_dir,
         base_dir=ROOT,
-        require_latest_match=not args.allow_stale,
     )
     status_json, status_markdown = write_iteration_status_report(status, output_dir=args.output_dir)
     print(f"iteration_status_ok={status['ok']}")
