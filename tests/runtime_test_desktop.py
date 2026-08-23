@@ -4622,10 +4622,14 @@ from lumina_lite.config.connection_test import (
 )
 from lumina_lite.config.exceptions import ConfigMutationBlockedError
 from lumina_lite.config.models import AiSection, AgentSection, AppConfig, AppSection, CompanionSection
+from lumina_lite.desktop import settings_controller
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.qml_window import QmlControlWindow
 from lumina_lite.providers.stt.sensevoice import ModelPreparationStatus
 from lumina_lite.shutdown import ShutdownDeadline
+
+settings_controller.list_input_devices = lambda: []
+settings_controller.tts_voice_catalog = lambda _provider_id: []
 
 class FakeRuntime:
     def __init__(self):
@@ -4721,6 +4725,8 @@ class FakeRuntime:
     def stt_model_preparation_status(self): return ModelPreparationStatus(phase="idle")
     def agent_account_status(self):
         return AgentAccountStatus(cli_id="lumina_cli", phase="not_required")
+    def agent_extension_snapshot(self):
+        return {"supported":True,"verified":True,"reason":"","items":[]}
     def turn_cancellation_token(self): return 0
     def submit_user_text(self, text, **kwargs): self.sent_messages.append(text)
     def config_mutation_status(self): return {"blocked":self.config_blocked}
@@ -5339,11 +5345,27 @@ assert surface.wait_for_shutdown(
 QThreadPool.globalInstance().waitForDone(3000)
 print("responsive-qml-desktop-ok")
 '''
+    fake_lumina_cli_root = tmp_path / "fake-lumina-cli"
+    cli_dist = fake_lumina_cli_root / "packages" / "cli" / "dist"
+    agent_dist = (
+        fake_lumina_cli_root / "packages" / "coding-agent" / "dist"
+    )
+    cli_dist.mkdir(parents=True)
+    agent_dist.mkdir(parents=True)
+    (cli_dist / "lumina.exe").write_bytes(b"test executable placeholder")
+    (agent_dist / "lumina-agent.exe").write_bytes(
+        b"test agent host placeholder"
+    )
+    (cli_dist / "lumina-sandbox.ps1").write_text(
+        "# test sandbox placeholder\n",
+        encoding="utf-8",
+    )
     env = {
         **os.environ,
         "QT_QPA_PLATFORM": "offscreen",
         "QML_DISABLE_DISK_CACHE": "1",
         "LUMINA_QML_UI_TEST_ROOT": str(tmp_path),
+        "LUMINA_CLI_DEV_ROOT": str(fake_lumina_cli_root),
     }
     result = subprocess.run(
         [sys.executable, "-"],

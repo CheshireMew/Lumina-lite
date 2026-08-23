@@ -3077,7 +3077,8 @@ def test_runtime_rejects_data_root_changes_instead_of_splitting_persistent_store
 ) -> None:
     runtime, _providers, _events = _build_lifecycle_runtime(tmp_path)
     previous = runtime.config
-    previous_task_storage = runtime._background_agent.storage_diagnostics()
+    previous_services = runtime._services
+    previous_task_manager = runtime._background_agent._tasks
 
     try:
         with pytest.raises(ValueError, match="startup boundary"):
@@ -3087,10 +3088,8 @@ def test_runtime_rejects_data_root_changes_instead_of_splitting_persistent_store
             )
 
         assert runtime.config == previous
-        assert (
-            runtime._background_agent.storage_diagnostics()
-            == previous_task_storage
-        )
+        assert runtime._services is previous_services
+        assert runtime._background_agent._tasks is previous_task_manager
     finally:
         request_and_wait_for_runtime_shutdown(runtime)
 
