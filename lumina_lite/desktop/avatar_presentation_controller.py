@@ -13,8 +13,8 @@ from lumina_lite.atomic_io import atomic_write_bytes, atomic_write_json
 from lumina_lite.avatar.geometry import clamp_unit, float_or_default
 from lumina_lite.avatar.registry import (
     AvatarResolution,
-    resolve_registered_avatar,
-    resolve_startup_avatar,
+    resolve_available_avatar,
+    resolve_startup_available_avatar,
 )
 from lumina_lite.avatar.sprite_player import SpritePlayer, motion_frame_paths
 from lumina_lite.companion.runtime_contracts import AvatarRuntimePort
@@ -64,8 +64,9 @@ class AvatarPresentationController:
         self._tested_motion = ""
         self._avatar_resolution = (
             avatar_resolution
-            or resolve_startup_avatar(
-                runtime.config.companion.avatar_id
+            or resolve_startup_available_avatar(
+                runtime.config.companion.avatar_id,
+                runtime.config.app.data_dir,
             )
         )
         self._view_state_error = ""
@@ -152,8 +153,9 @@ class AvatarPresentationController:
         self._clear_view_state_error()
 
     def activate_configured_avatar(self) -> None:
-        resolution = resolve_registered_avatar(
-            self._runtime.config.companion.avatar_id
+        resolution = resolve_available_avatar(
+            self._runtime.config.companion.avatar_id,
+            self._runtime.config.app.data_dir,
         )
         self._avatar_resolution = resolution
         self._load_initial_source()

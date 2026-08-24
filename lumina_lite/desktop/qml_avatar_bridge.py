@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
+from PySide6.QtWidgets import QFileDialog
 
 from lumina_lite.avatar.registry import AvatarResolution
 from lumina_lite.companion.runtime_contracts import AvatarRuntimePort
@@ -13,12 +14,14 @@ from lumina_lite.desktop.avatar_presentation_controller import (
     AvatarPresentationController,
 )
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
+from lumina_lite.desktop.task_runner import DesktopTaskRunner, DesktopWorkLane
 
 
 class QmlAvatarBridge(QObject):
     frameChanged = Signal()
     metadataChanged = Signal()
     viewStateChanged = Signal()
+    importChanged = Signal()
 
     def __init__(
         self,
@@ -27,13 +30,21 @@ class QmlAvatarBridge(QObject):
         playback: AvatarPlaybackController,
         system: QmlSystemBridge,
         turn_running: Callable[[], bool],
+        task_runner: DesktopTaskRunner | None = None,
         avatar_resolution: AvatarResolution | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._playback = playback
+        self._runtime = runtime
         self._system = system
         self._turn_running = turn_running
+        self._task_runner = task_runner or DesktopTaskRunner(
+            lambda error: system.show_toast(
+                "error", system.i18n.t("common.error"), error
+            )
+        )
+        self._import_preview: dict[str, object] = {}
         self._avatar = AvatarPresentationController(
             runtime=runtime,
             playback=playback,
@@ -187,6 +198,64 @@ class QmlAvatarBridge(QObject):
             requested=resolution.requested_avatar_id,
             reason=reason,
             active=active,
+        )
+
+    @Property("QVariantMap", notify=importChanged)  # type: ignore[arg-type]
+    def avatarImportPreview(self) -> dict[str, object]:
+        return dict(self._import_preview)
+
+    @Property(bool, notify=importChanged)
+    def avatarImportBusy(self) -> bool:
+        return self._task_runner.is_running("avatar-import-preview") or self._task_runner.is_running("avatar-import")
+
+    @Slot(result=bool)
+    def chooseAvatarPackage(self) -> bool:
+        source = QFileDialog.getExistingDirectory(
+            None,
+            self._system.i18n.t("avatar.import.choose"),
+        )
+        if not source or self.avatarImportBusy:
+            return False
+        self._import_preview = {}
+        self.importChanged.emit()
+        self._task_runner.start(
+            "avatar-import-preview",
+            lambda: self._runtime.preview_avatar_import(source),
+            self._finish_import_preview,
+            lane=DesktopWorkLane.IO,
+            settled=self.importChanged.emit,
+        )
+        self.importChanged.emit()
+        return True
+
+    @Slot(result=bool)
+    def confirmAvatarImport(self) -> bool:
+        source = str(self._import_preview.get("source_dir") or "")
+        if not source or self.avatarImportBusy:
+            return False
+        self._task_runner.start(
+            "avatar-import",
+            lambda: self._runtime.import_avatar_package(source),
+            self._finish_avatar_import,
+            lane=DesktopWorkLane.IO,
+            settled=self.importChanged.emit,
+        )
+        self.importChanged.emit()
+        return True
+
+    def _finish_import_preview(self, result: object) -> None:
+        self._import_preview = dict(result) if isinstance(result, dict) else {}
+        self.importChanged.emit()
+
+    def _finish_avatar_import(self, result: object) -> None:
+        payload = dict(result) if isinstance(result, dict) else {}
+        display_name = str(payload.get("display_name") or "")
+        self._import_preview = {}
+        self.importChanged.emit()
+        self._system.show_toast(
+            "success",
+            self._system.i18n.t("avatar.import.title"),
+            self._system.i18n.t("avatar.import.done", name=display_name),
         )
 
     @Slot(str)

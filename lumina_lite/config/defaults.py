@@ -25,6 +25,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "start_avatar_window": False,
         "start_control_window": True,
         "avatar_always_on_top": True,
+        "global_hotkeys_enabled": True,
         "background_image": "",
     },
     "companion": {

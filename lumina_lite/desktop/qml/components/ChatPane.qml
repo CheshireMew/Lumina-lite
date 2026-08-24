@@ -219,9 +219,10 @@ Surface {
         Rectangle {
             id: agentTaskDetailCard
             property var detail: bridge.agent.selectedAgentTaskDetail
+            property var workbench: detail.workbench || ({})
             visible: Boolean(detail && detail.task_id)
             Layout.fillWidth: true
-            Layout.preferredHeight: visible ? (detail.can_revise ? 360 : 300) : 0
+            Layout.preferredHeight: visible ? (detail.can_revise ? 520 : 460) : 0
             color: "#E5121722"
             border.width: 1
             border.color: "#48A99AF8"
@@ -252,16 +253,56 @@ Surface {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
-                    TextArea {
-                        width: parent.width
-                        readOnly: true
-                        selectByMouse: true
-                        wrapMode: TextEdit.Wrap
-                        text: agentTaskDetailCard.detail.detail_text || ""
-                        color: Theme.textMuted
-                        font.family: Theme.font
-                        font.pixelSize: 11
-                        background: null
+                    Column {
+                        width: parent.width - 14
+                        spacing: 9
+                        TextArea {
+                            width: parent.width
+                            height: Math.max(96, Math.min(190, contentHeight + 20))
+                            readOnly: true
+                            selectByMouse: true
+                            wrapMode: TextEdit.Wrap
+                            text: agentTaskDetailCard.detail.detail_text || ""
+                            color: Theme.textMuted
+                            font.family: Theme.font
+                            font.pixelSize: 11
+                            background: null
+                        }
+                        Text {
+                            visible: (agentTaskDetailCard.workbench.artifacts || []).length > 0
+                            text: I18n.tr("main.agent_task.workbench.artifacts")
+                            color: Theme.text
+                            font.family: Theme.font
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                        }
+                        Repeater {
+                            model: agentTaskDetailCard.workbench.artifacts || []
+                            RowLayout {
+                                width: parent.width
+                                spacing: 8
+                                Pill { text:modelData.change_label || ""; accentColor:modelData.change === "deleted" ? Theme.danger : Theme.mint }
+                                Text { Layout.fillWidth:true; text:modelData.relative_path || ""; color:Theme.textMuted; font.family:Theme.monoFont; font.pixelSize:10; elide:Text.ElideMiddle }
+                                PrimaryButton { visible:!!modelData.can_open; text:I18n.tr("main.agent_task.workbench.open"); subtle:true; onClicked:bridge.system.openWorkspaceItem(modelData.relative_path || "") }
+                                PrimaryButton { visible:!!modelData.can_reveal; text:I18n.tr("main.agent_task.workbench.reveal"); subtle:true; onClicked:bridge.system.revealWorkspaceItem(modelData.relative_path || "") }
+                            }
+                        }
+                        Text {
+                            visible: (agentTaskDetailCard.workbench.verification || []).length > 0
+                            text: I18n.tr("main.agent_task.workbench.verification")
+                            color: Theme.text
+                            font.family: Theme.font
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                        }
+                        Repeater {
+                            model: agentTaskDetailCard.workbench.verification || []
+                            RowLayout {
+                                width: parent.width
+                                Text { text:modelData.passed ? "✓" : "!"; color:modelData.passed?Theme.mint:Theme.danger; font.pixelSize:13 }
+                                Text { Layout.fillWidth:true; text:modelData.label || modelData.command || modelData.name || JSON.stringify(modelData); color:Theme.textMuted; font.family:Theme.monoFont; font.pixelSize:10; wrapMode:Text.Wrap }
+                            }
+                        }
                     }
                 }
 

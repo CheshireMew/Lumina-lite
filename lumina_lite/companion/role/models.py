@@ -44,6 +44,9 @@ class DialogueAct(str, Enum):
     TASK_CONTROL = "task_control"
     PERMISSION = "permission"
     TASK_RESULT = "task_result"
+    REMINDER = "reminder"
+    CHECK_IN = "check_in"
+    WEEKLY_REVIEW = "weekly_review"
 
 
 class UserNeed(str, Enum):

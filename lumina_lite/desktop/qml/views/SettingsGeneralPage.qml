@@ -11,6 +11,7 @@ ScrollView {
     property alias dataDirField: dataDir
     property alias backgroundField: background
     property alias alwaysOnTopToggle: alwaysOnTop
+    property alias globalHotkeysToggle: globalHotkeys
     property alias memoryPathField: memoryPath
     property alias recentLimitField: recentLimit
     signal clearHistoryRequested()
@@ -18,6 +19,8 @@ ScrollView {
     function load(snapshot) {
         background.text = snapshot.desktop.backgroundImage || ""
         alwaysOnTop.checked = !!snapshot.desktop.avatarAlwaysOnTop
+        globalHotkeys.checked = snapshot.desktop.globalHotkeysEnabled === undefined
+            ? true : !!snapshot.desktop.globalHotkeysEnabled
         dataDir.text = snapshot.app.dataDir || ""
         memoryPath.text = snapshot.memory.path || ""
         recentLimit.text = String(snapshot.memory.recentTurnLimit)
@@ -28,7 +31,8 @@ ScrollView {
             "app": {"language": language.currentValue || controller.snapshot.app.language},
             "desktop": {
                 "background_image": background.text.trim(),
-                "avatar_always_on_top": alwaysOnTop.checked
+                "avatar_always_on_top": alwaysOnTop.checked,
+                "global_hotkeys_enabled": globalHotkeys.checked
             },
             "memory": {
                 "path": memoryPath.text.trim(),
@@ -174,6 +178,19 @@ ScrollView {
             width: parent.width; spacing: 12
             FormLabel { text: I18n.tr("settings.avatar_always_on_top"); anchors.verticalCenter: parent.verticalCenter }
             Toggle { id: alwaysOnTop; label:I18n.tr("settings.avatar_always_on_top"); onToggled: controller.scheduleSave(true) }
+        }
+        Surface {
+            width: parent.width
+            height: hotkeyContent.implicitHeight + 28
+            surfaceColor: "#461A2230"
+            RowLayout {
+                id: hotkeyContent
+                anchors.fill: parent
+                anchors.margins: 14
+                spacing: 12
+                Toggle { id:globalHotkeys; label:I18n.tr("settings.global_hotkeys"); onToggled:controller.scheduleSave(true) }
+                Text { Layout.fillWidth:true; text:I18n.tr("settings.global_hotkeys.detail"); color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11; wrapMode:Text.Wrap }
+            }
         }
         LabeledField {
             id: memoryPath

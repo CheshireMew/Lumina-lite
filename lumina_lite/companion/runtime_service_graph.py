@@ -4,12 +4,17 @@ from dataclasses import dataclass
 
 from lumina_lite.avatar.registry import (
     AvatarResolution,
-    resolve_registered_avatar,
+    resolve_available_avatar,
 )
 from lumina_lite.companion.agent_runtime import AgentRuntimeService
+from lumina_lite.companion.continuity import ContinuityService, ContinuityStore
 from lumina_lite.companion.role import RoleHarness
 from lumina_lite.companion.role.state_store import RoleStateStore
 from lumina_lite.companion.turn_repository import TurnRepository
+from lumina_lite.companion.workspace_profiles import (
+    WorkspaceProfileService,
+    WorkspaceProfileStore,
+)
 from lumina_lite.config.ai_connections import (
     ResolvedChatConnection,
     resolve_chat_connection,
@@ -33,6 +38,8 @@ class RuntimeServiceGraph:
     turns: TurnRepository
     role_harness: RoleHarness
     conversation_curator: ConversationCurator
+    continuity: ContinuityService
+    workspace_profiles: WorkspaceProfileService
     agent_runtime: AgentRuntimeService
     avatar: AvatarResolution
 
@@ -48,16 +55,21 @@ class RuntimeServiceGraph:
     ) -> RuntimeServiceGraph:
         providers = providers or build_provider_registry(config)
         memory = memory or build_memory_service(config, events)
-        avatar = avatar or resolve_registered_avatar(
-            config.companion.avatar_id
+        avatar = avatar or resolve_available_avatar(
+            config.companion.avatar_id,
+            config.app.data_dir,
         )
         role_state = RoleStateStore(memory.root)
+        workspace_profiles = WorkspaceProfileService(
+            WorkspaceProfileStore(config.app.data_dir)
+        )
         role_harness = build_role_harness(
             config,
             memory,
             providers,
             role_state=role_state,
             avatar_display_name=avatar.display_name,
+            workspace_profiles=workspace_profiles,
         )
         return cls(
             providers=providers,
@@ -69,6 +81,8 @@ class RuntimeServiceGraph:
                 providers,
                 role_state=role_state,
             ),
+            continuity=ContinuityService(ContinuityStore(memory.root)),
+            workspace_profiles=workspace_profiles,
             agent_runtime=build_agent_runtime(config, events),
             avatar=avatar,
         )
@@ -133,6 +147,7 @@ CONFIG_FIELD_RUNTIME_OWNERS: dict[str, tuple[str, ...]] = {
     "desktop.start_avatar_window": ("startup_policy",),
     "desktop.start_control_window": ("startup_policy",),
     "desktop.avatar_always_on_top": ("desktop_shell",),
+    "desktop.global_hotkeys_enabled": ("desktop_shell",),
     "desktop.background_image": ("desktop_shell",),
     "companion.avatar_id": ("avatar", "role_harness"),
     "companion.display_name": ("display_name", "role_harness"),
@@ -361,7 +376,10 @@ def prepare_service_graph_update(
         else current.role_harness.state_store
     )
     next_avatar = (
-        resolve_registered_avatar(next_config.companion.avatar_id)
+        resolve_available_avatar(
+            next_config.companion.avatar_id,
+            next_config.app.data_dir,
+        )
         if changes.avatar
         else current.avatar
     )
@@ -372,6 +390,7 @@ def prepare_service_graph_update(
             next_providers,
             role_state=role_state,
             avatar_display_name=next_avatar.display_name,
+            workspace_profiles=current.workspace_profiles,
         )
         if changes.role_harness
         else current.role_harness
@@ -392,6 +411,12 @@ def prepare_service_graph_update(
             if changes.conversation_curator
             else current.conversation_curator
         ),
+        continuity=(
+            ContinuityService(ContinuityStore(next_memory.root))
+            if changes.memory
+            else current.continuity
+        ),
+        workspace_profiles=current.workspace_profiles,
         agent_runtime=(
             build_agent_runtime(next_config, events)
             if changes.agent_execution
@@ -502,13 +527,25 @@ def build_role_harness(
     *,
     role_state: RoleStateStore | None = None,
     avatar_display_name: str | None = None,
+    workspace_profiles: WorkspaceProfileService | None = None,
 ) -> RoleHarness:
     resolved_display_name = (
         avatar_display_name
         if avatar_display_name is not None
-        else resolve_registered_avatar(
-            config.companion.avatar_id
+        else resolve_available_avatar(
+            config.companion.avatar_id,
+            config.app.data_dir,
         ).display_name
+    )
+    profile_service = workspace_profiles or WorkspaceProfileService(
+        WorkspaceProfileStore(config.app.data_dir)
+    )
+    active_profile = profile_service.find_matching(
+        workspace_root=config.agent.workspace_root,
+        cli_id=config.agent.cli_id,
+        auth_mode=config.agent.auth_mode,
+        permission_mode=config.agent.permission_mode,
+        execution_profile_id=config.ai.execution_profile_id,
     )
     return RoleHarness(
         memory=memory,
@@ -520,6 +557,9 @@ def build_role_harness(
         user_name=config.companion.user_name,
         workspace_root=config.agent.workspace_root,
         identity_notes=config.companion.system_prompt,
+        workspace_profile_description=(
+            active_profile.description if active_profile is not None else ""
+        ),
         state_store=role_state,
     )
 

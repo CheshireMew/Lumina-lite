@@ -55,9 +55,12 @@ Lumina Lite 自有代码采用 GPL-3.0-or-later。夜希的人物设计、名称
 - `RoleStateStore`：角色特质与关系数值的 Markdown 真源，与长期事实记忆分开。
 - `TurnRepository`：只负责把完成回合写入 Markdown 历史。
 - `AvatarWindow`：透明角色窗口基座。
-- `avatar registry`：扫描 `assets/avatars/*/avatar.json`，支持用户切换人物形象。
+- `avatar registry`：合并内置角色与 `data/avatars/` 用户角色包，支持检查、预览和原子导入，不覆盖同名角色。
 - `QmlControlWindow`：Qt Quick/QML 聊天控制台，设置、连接、记忆、历史与回合状态共用同一套主题和组件。
 - `MarkdownMemoryStore`：Markdown 记忆真源。
+- `ContinuityService`：用 `memory/continuity.md` 保存约定、提醒、主动陪伴设置、投递状态和周回顾；主动联系默认关闭，并遵守免打扰时段与每日上限。
+- `WorkspaceProfileService`：用 `data/workspace-profiles.md` 保存常用项目档案，切换时仍只激活一个 Agent 授权目录。
+- `DataPortabilityService`：创建带文件摘要的 ZIP 备份，恢复前展示差异并归档被覆盖的现有文件。
 - `OpenAICompatibleLLMProvider`：由已绑定聊天连接驱动的远程 LLM provider。
 - `none` STT/TTS provider：语音能力关闭时的正式降级边界。
 - `edge` TTS provider：在线 Edge TTS，默认语音输出。
@@ -137,6 +140,21 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_lite_env.ps1
 ```
 
 如果麦克风不是系统默认设备，可以在设置页 `Voice` 里填写设备名；留空时使用系统默认麦克风。
+
+## 同行、历史与桌面操作
+
+左侧“同行”面板集中管理约定与提醒、周回顾、工作区档案、主动陪伴设置以及备份恢复。主动消息会进入同一条对话历史，也可以按设置显示 Windows 托盘通知或朗读；重启后会从持久化投递状态继续，不会重复展示已经完成的投递。
+
+历史面板支持全文搜索，结果可以回到对应的真实回合。桌宠窗口会短暂显示角色回复气泡，双击打开控制台，右键可以切换语音输入或停止朗读。
+
+Windows 全局快捷键默认启用，可在常规设置中关闭：
+
+- `Ctrl+Alt+Space`：打开聊天控制台。
+- `Ctrl+Alt+M`：切换语音输入。
+- `Ctrl+Alt+S`：停止朗读。
+- `Ctrl+Alt+A`：显示或隐藏桌宠。
+
+角色设置页可以选择包含 `avatar.json` 的图片帧角色目录。程序会在导入前检查 manifest、图片边界、帧数与总体积，只复制 manifest 实际引用的资源；导入完成后角色会出现在同一个形象列表中。
 
 ## Agent 能力
 

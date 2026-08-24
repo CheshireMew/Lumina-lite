@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPaintEvent, QPixmap
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QFont, QMouseEvent, QPainter, QPaintEvent, QPixmap
+from PySide6.QtWidgets import QLabel, QMenu, QVBoxLayout, QWidget
 
 from lumina_lite.contracts.events import RuntimeEvent
 from lumina_lite.desktop.avatar_frame_view import AvatarFrameView
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
+from lumina_lite.desktop.i18n import translator
 
 
 class AvatarWindow(QWidget):
@@ -19,8 +20,11 @@ class AvatarWindow(QWidget):
         *,
         always_on_top: bool,
         on_double_click: Callable[[], None] | None = None,
+        on_toggle_voice: Callable[[], None] | None = None,
+        on_stop_speech: Callable[[], None] | None = None,
         playback: AvatarPlaybackController | None = None,
         display_name: str = "Avatar",
+        language: str = "zh-CN",
     ) -> None:
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if always_on_top:
@@ -32,6 +36,9 @@ class AvatarWindow(QWidget):
         self.resize(360, 520)
         self._drag_pos: QPoint | None = None
         self._on_double_click = on_double_click
+        self._on_toggle_voice = on_toggle_voice
+        self._on_stop_speech = on_stop_speech
+        self._i18n = translator(language)
 
         self._frame_view = AvatarFrameView(
             allow_wheel_zoom=True,
@@ -47,6 +54,19 @@ class AvatarWindow(QWidget):
             surface_id=self._PLAYBACK_SURFACE_ID,
         )
         self._playback.metadata_changed.connect(self._handle_playback_metadata)
+        self._speech_bubble = QLabel(self)
+        self._speech_bubble.setWordWrap(True)
+        self._speech_bubble.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._speech_bubble.setStyleSheet(
+            "QLabel { color: #f7f3f7; background: rgba(25, 29, 42, 235); "
+            "border: 1px solid rgba(232, 121, 154, 150); border-radius: 14px; "
+            "padding: 10px 12px; font-family: 'Microsoft YaHei UI'; font-size: 12px; }"
+        )
+        self._speech_bubble.setMaximumWidth(320)
+        self._speech_bubble.hide()
+        self._speech_bubble_timer = QTimer(self)
+        self._speech_bubble_timer.setSingleShot(True)
+        self._speech_bubble_timer.timeout.connect(self._speech_bubble.hide)
 
     def handle_event(self, event: RuntimeEvent) -> None:
         self._playback.handle_event(event)
@@ -63,6 +83,35 @@ class AvatarWindow(QWidget):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
         if was_visible:
             self.show()
+
+    def set_language(self, language: str) -> None:
+        self._i18n = translator(language)
+
+    def show_speech(self, content: str, *, duration_ms: int = 9_000) -> None:
+        text = " ".join(str(content or "").split()).strip()
+        if not text:
+            return
+        if len(text) > 240:
+            text = text[:237].rstrip() + "…"
+        self._speech_bubble.setText(text)
+        self._speech_bubble.setFixedWidth(min(320, max(180, self.width() - 32)))
+        self._speech_bubble.adjustSize()
+        self._position_speech_bubble()
+        self._speech_bubble.raise_()
+        self._speech_bubble.show()
+        self._speech_bubble_timer.start(max(2_000, duration_ms))
+
+    def resizeEvent(self, event) -> None:
+        self._position_speech_bubble()
+        super().resizeEvent(event)
+
+    def _position_speech_bubble(self) -> None:
+        if not hasattr(self, "_speech_bubble"):
+            return
+        self._speech_bubble.move(
+            max(8, (self.width() - self._speech_bubble.width()) // 2),
+            10,
+        )
 
     def showEvent(self, event) -> None:
         self._playback.set_surface_active(self._PLAYBACK_SURFACE_ID, True)
@@ -90,6 +139,21 @@ class AvatarWindow(QWidget):
         if self._on_double_click:
             self._on_double_click()
         event.accept()
+
+    def contextMenuEvent(self, event) -> None:
+        menu = QMenu(self)
+        open_chat = QAction(self._i18n.t("tray.open_chat"), menu)
+        open_chat.triggered.connect(self._on_double_click or (lambda: None))
+        menu.addAction(open_chat)
+        if self._on_toggle_voice is not None:
+            voice = QAction(self._i18n.t("avatar.quick.toggle_voice"), menu)
+            voice.triggered.connect(self._on_toggle_voice)
+            menu.addAction(voice)
+        if self._on_stop_speech is not None:
+            stop = QAction(self._i18n.t("avatar.quick.stop_speech"), menu)
+            stop.triggered.connect(self._on_stop_speech)
+            menu.addAction(stop)
+        menu.exec(event.globalPos())
 
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)

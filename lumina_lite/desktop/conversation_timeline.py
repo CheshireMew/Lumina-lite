@@ -198,6 +198,20 @@ class ConversationTimeline:
             ),
         )
 
+    def show_search_result(self, turn: dict[str, object]) -> None:
+        """Show the exact persisted turn selected from full-text search."""
+
+        if self._shutdown_requested:
+            return
+        self._refresh_generation += 1
+        created_at = str(turn.get("time") or "")
+        self._view_date = created_at[:10] or self._translator().t(
+            "history.search.result"
+        )
+        self._messages.show_archive(self._turn_messages([turn]))
+        self._reset_date_pagination()
+        self._emit_history_changed()
+
     def clear(self) -> bool:
         if (
             self._shutdown_requested

@@ -193,6 +193,7 @@ ApplicationWindow {
             IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE8BD";label:I18n.tr("main.conversation");selected:window.overlay==="";onClicked:window.showPrimaryOverlay("") }
             IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE968";label:I18n.tr("main.ai_connections");selected:window.overlay==="connections";accentColor:Theme.mint;onClicked:window.showPrimaryOverlay("connections") }
             IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE8F1";label:I18n.tr("main.memory");selected:window.overlay==="memory";accentColor:Theme.gold;onClicked:window.showPrimaryOverlay("memory") }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE823";label:I18n.tr("continuity.title");selected:window.overlay==="continuity";accentColor:Theme.mint;onClicked:window.showPrimaryOverlay("continuity") }
             IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D9";label:I18n.tr("main.turn_state");selected:window.overlay==="state";accentColor:Theme.lavender;onClicked:window.showPrimaryOverlay("state") }
             IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D2";label:I18n.tr("main.logs");selected:window.overlay==="logs";accentColor:Theme.mint;onClicked:window.showPrimaryOverlay("logs") }
             Item { width:1;height:8 }
@@ -258,6 +259,7 @@ ApplicationWindow {
             if (window.overlay === "settings") return settingsComponent
             if (window.overlay === "connections") return connectionsComponent
             if (window.overlay === "memory") return memoryComponent
+            if (window.overlay === "continuity") return continuityComponent
             if (window.overlay === "state") return stateComponent
             if (window.overlay === "logs") return logsComponent
             if (window.overlay === "history") return historyComponent
@@ -269,6 +271,7 @@ ApplicationWindow {
     Component { id:settingsComponent; SettingsView { tab:window.settingsTab; onCloseRequested:window.closeOverlay(); onSetupRequested:window.pushOverlay("setup") } }
     Component { id:connectionsComponent; ConnectionsView { onCloseRequested:window.closeOverlay() } }
     Component { id:memoryComponent; MemoryView { onCloseRequested:window.closeOverlay() } }
+    Component { id:continuityComponent; ContinuityView { onCloseRequested:window.closeOverlay() } }
     Component { id:stateComponent; StateView { onCloseRequested:window.closeOverlay() } }
     Component { id:logsComponent; LogView { onCloseRequested:window.closeOverlay() } }
     Component { id:historyComponent; HistoryView { onCloseRequested:window.closeOverlay() } }

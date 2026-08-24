@@ -57,6 +57,41 @@ ScrollView {
         spacing: 16
         SectionTitle { width: parent.width; title: I18n.tr("settings.character.title"); subtitle: I18n.tr("settings.character.subtitle") }
         LabeledCombo { id: avatar; width: parent.width; label: I18n.tr("settings.character"); model: controller.snapshot.avatars || []; combo.textRole: "display_name"; combo.onActivated: controller.scheduleSave(true) }
+        Row {
+            width: parent.width
+            spacing: 10
+            PrimaryButton {
+                text: I18n.tr("avatar.import.action")
+                glyph: "\uE898"
+                subtle: true
+                enabled: !bridge.avatar.avatarImportBusy
+                onClicked: bridge.avatar.chooseAvatarPackage()
+            }
+            Text {
+                width: parent.width - 120
+                anchors.verticalCenter: parent.verticalCenter
+                text: I18n.tr("avatar.import.hint")
+                color: Theme.textMuted
+                font.family: Theme.font
+                font.pixelSize: 11
+                wrapMode: Text.Wrap
+            }
+        }
+        Surface {
+            width: parent.width
+            visible: (bridge.avatar.avatarImportPreview.avatar_id || "").length > 0
+            height: visible ? avatarImportContent.implicitHeight + 28 : 0
+            surfaceColor: "#461A2230"
+            ColumnLayout {
+                id: avatarImportContent
+                anchors.fill: parent
+                anchors.margins: 14
+                spacing: 7
+                Text { Layout.fillWidth:true; text:(bridge.avatar.avatarImportPreview.display_name || "") + " · " + (bridge.avatar.avatarImportPreview.avatar_id || ""); color:Theme.text; font.family:Theme.font; font.pixelSize:14; font.weight:Font.DemiBold }
+                Text { Layout.fillWidth:true; text:I18n.trv("avatar.import.preview", {"motions":bridge.avatar.avatarImportPreview.motion_count || 0,"frames":bridge.avatar.avatarImportPreview.frame_count || 0,"files":bridge.avatar.avatarImportPreview.file_count || 0}); color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11 }
+                PrimaryButton { Layout.alignment:Qt.AlignRight; text:I18n.tr("avatar.import.confirm"); enabled:!bridge.avatar.avatarImportBusy; onClicked:bridge.avatar.confirmAvatarImport() }
+            }
+        }
         LabeledField {
             id: characterName
             objectName: "characterNameField"

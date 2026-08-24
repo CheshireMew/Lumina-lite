@@ -9,7 +9,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from lumina_lite.avatar.avatar_director import AvatarDirector
-from lumina_lite.avatar.registry import resolve_startup_avatar
+from lumina_lite.avatar.registry import resolve_startup_available_avatar
 from lumina_lite.avatar.sprite_player import SpritePlayer
 from lumina_lite.companion.runtime import CompanionRuntime
 from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
@@ -18,6 +18,7 @@ from lumina_lite.contracts.events import EventBus, EventType, RuntimeEvent
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.avatar_window import AvatarWindow
 from lumina_lite.desktop.event_bridge import QtEventBridge
+from lumina_lite.desktop.global_hotkeys import WindowsGlobalHotkeys
 from lumina_lite.desktop.qml_window import QmlControlWindow
 from lumina_lite.desktop.quit_coordinator import ApplicationQuitCoordinator
 from lumina_lite.desktop.tray import TrayController
@@ -54,8 +55,9 @@ class DesktopShell:
         else:
             raise RuntimeError("Lumina Lite requires a QApplication instance.")
         self.events = EventBus()
-        self.avatar_resolution = resolve_startup_avatar(
-            self.config.companion.avatar_id
+        self.avatar_resolution = resolve_startup_available_avatar(
+            self.config.companion.avatar_id,
+            self.config.app.data_dir,
         )
         if self.avatar_resolution.recovered:
             logger.warning(
@@ -116,8 +118,11 @@ class DesktopShell:
         self.avatar_window = AvatarWindow(
             always_on_top=self.config.desktop.avatar_always_on_top,
             on_double_click=self.show_control_window,
+            on_toggle_voice=lambda: self.control_window.bridge.conversation.toggleVoice(),
+            on_stop_speech=lambda: self.control_window.bridge.conversation.stopSpeech(),
             playback=self.avatar_playback,
             display_name=self.avatar_director.display_name,
+            language=self.config.app.language,
         )
         self.tray: TrayController | None = None
         self.control_window = QmlControlWindow(
@@ -139,6 +144,12 @@ class DesktopShell:
             language=self.config.app.language,
         )
         self.tray = tray
+        self.global_hotkeys = WindowsGlobalHotkeys(
+            open_chat=self.show_control_window,
+            toggle_voice=lambda: self.control_window.bridge.conversation.toggleVoice(),
+            stop_speech=lambda: self.control_window.bridge.conversation.stopSpeech(),
+            toggle_avatar=self.toggle_avatar_window,
+        )
         self.app.setQuitOnLastWindowClosed(not tray.available)
         self._shell_event_bridge = QtEventBridge()
         self._shell_event_bridge.event_received.connect(self._handle_runtime_event)
@@ -163,6 +174,7 @@ class DesktopShell:
 
     def run(self) -> int:
         self._show_initial_windows()
+        self._configure_global_hotkeys()
         self.runtime.start()
         smoke_ms = smoke_duration_ms()
         if smoke_ms > 0:
@@ -223,6 +235,9 @@ class DesktopShell:
         # Avatar decoding and desktop work own separate pools and are drained in
         # that order before the runtime services are closed.
         self.avatar_playback.stop()
+        global_hotkeys = getattr(self, "global_hotkeys", None)
+        if global_hotkeys is not None:
+            global_hotkeys.stop()
         self.control_window.request_shutdown()
         self.runtime.prepare_for_shutdown()
 
@@ -252,7 +267,44 @@ class DesktopShell:
         self.control_window.raise_()
         self.control_window.activateWindow()
 
+    def toggle_avatar_window(self) -> None:
+        tray = self.tray
+        if tray is not None:
+            tray.toggle_avatar()
+        elif self.avatar_window.isVisible():
+            self.avatar_window.hide()
+        else:
+            self.avatar_window.show()
+
+    def _configure_global_hotkeys(self) -> None:
+        failed = self.global_hotkeys.configure(
+            self.config.desktop.global_hotkeys_enabled
+        )
+        if not failed:
+            return
+        tr = self.control_window.bridge.system_bridge.i18n
+        self.control_window.bridge.system_bridge.show_toast(
+            "error",
+            tr.t("settings.global_hotkeys.conflict.title"),
+            tr.t(
+                "settings.global_hotkeys.conflict.detail",
+                actions=", ".join(failed),
+            ),
+        )
+
     def _handle_runtime_event(self, event: RuntimeEvent) -> None:
+        if event.type is EventType.ASSISTANT_MESSAGE_FINISHED:
+            self.avatar_window.show_speech(str(event.payload.get("content") or ""))
+            return
+        if event.type is EventType.CONTINUITY_DELIVERY_PRESENTED:
+            if bool(event.payload.get("desktop_notifications")):
+                tray = self.tray
+                if tray is not None:
+                    tray.show_message(
+                        self.avatar_director.display_name,
+                        str(event.payload.get("speech") or ""),
+                    )
+            return
         if event.type is not EventType.CONFIG_CHANGED:
             return
         self.config = self.runtime.config
@@ -277,7 +329,13 @@ class DesktopShell:
             tray.set_app_name(self.config.app.name)
         self.control_window.set_app_name(self.config.app.name)
         self.avatar_window.set_always_on_top(self.config.desktop.avatar_always_on_top)
+        self.avatar_window.set_language(self.config.app.language)
+        self._configure_global_hotkeys()
 
     def _post_shell_event(self, event: RuntimeEvent) -> None:
-        if event.type is EventType.CONFIG_CHANGED:
+        if event.type in {
+            EventType.CONFIG_CHANGED,
+            EventType.ASSISTANT_MESSAGE_FINISHED,
+            EventType.CONTINUITY_DELIVERY_PRESENTED,
+        }:
             self._shell_event_bridge.post(event)

@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from lumina_lite.avatar.registry import resolve_registered_avatar
+from lumina_lite.avatar.registry import resolve_available_avatar
 from lumina_lite.config.ai_connections import (
     EXECUTION_APIS,
     provider_definitions,
@@ -119,9 +119,11 @@ class ConfigService:
             if (
                 next_config.companion.avatar_id
                 != self._config.companion.avatar_id
+                or next_config.app.data_dir != self._config.app.data_dir
             ):
-                resolve_registered_avatar(
-                    next_config.companion.avatar_id
+                resolve_available_avatar(
+                    next_config.companion.avatar_id,
+                    next_config.app.data_dir,
                 )
             if self._path is not None:
                 _validate_workspace_boundary(next_config, config_path=self._path)

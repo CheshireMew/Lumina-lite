@@ -29,9 +29,15 @@ class EventType(str, Enum):
     ASSISTANT_MESSAGE_INTERRUPTED = "assistant_message_interrupted"
     ASSISTANT_MESSAGE_STARTED = "assistant_message_started"
     AVATAR_MOTION_REQUESTED = "avatar_motion_requested"
+    AVATAR_PACKAGE_IMPORTED = "avatar_package_imported"
     ROLE_TURN_DECIDED = "role_turn_decided"
     CONFIG_CHANGED = "config_changed"
     CONFIG_RECOVERY_NOTICE = "config_recovery_notice"
+    CONTINUITY_CHANGED = "continuity_changed"
+    CONTINUITY_DELIVERY_DUE = "continuity_delivery_due"
+    CONTINUITY_DELIVERY_PRESENTED = "continuity_delivery_presented"
+    DATA_BACKUP_CREATED = "data_backup_created"
+    DATA_RESTORE_COMPLETED = "data_restore_completed"
     CONTEXT_PACK_BUILT = "context_pack_built"
     MEMORY_INDEX_REBUILT = "memory_index_rebuilt"
     MEMORY_ITEM_ARCHIVED = "memory_item_archived"
@@ -54,6 +60,7 @@ class EventType(str, Enum):
     TURN_STARTED = "turn_started"
     TURN_STATUS = "turn_status"
     USER_MESSAGE_RECORDED = "user_message_recorded"
+    WORKSPACE_PROFILES_CHANGED = "workspace_profiles_changed"
 
 
 class TurnStatusMessageCode(str, Enum):

@@ -43,10 +43,16 @@ EXPECTED_EVENT_TYPES = {
     "assistant_message_interrupted",
     "assistant_message_started",
     "avatar_motion_requested",
+    "avatar_package_imported",
     "role_turn_decided",
     "config_changed",
     "config_recovery_notice",
+    "continuity_changed",
+    "continuity_delivery_due",
+    "continuity_delivery_presented",
     "context_pack_built",
+    "data_backup_created",
+    "data_restore_completed",
     "memory_index_rebuilt",
     "memory_item_archived",
     "memory_item_confirmed",
@@ -68,6 +74,7 @@ EXPECTED_EVENT_TYPES = {
     "turn_started",
     "turn_status",
     "user_message_recorded",
+    "workspace_profiles_changed",
 }
 
 

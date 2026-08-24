@@ -13,8 +13,6 @@ Dialog {
     padding: 0
     modal: true
     closePolicy: Popup.CloseOnEscape
-    Accessible.name: title
-    Accessible.description: message
 
     background: Rectangle {
         radius: Theme.radiusLarge
@@ -49,6 +47,9 @@ Dialog {
 
     contentItem: Item {
         implicitHeight: 86
+        Accessible.role: Accessible.Dialog
+        Accessible.name: root.title
+        Accessible.description: root.message
         Text {
             anchors.fill: parent
             anchors.margins: 22

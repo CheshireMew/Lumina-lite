@@ -73,6 +73,7 @@ setup_completed = {_toml_bool(config.app.setup_completed)}
 start_avatar_window = {_toml_bool(config.desktop.start_avatar_window)}
 start_control_window = {_toml_bool(config.desktop.start_control_window)}
 avatar_always_on_top = {_toml_bool(config.desktop.avatar_always_on_top)}
+global_hotkeys_enabled = {_toml_bool(config.desktop.global_hotkeys_enabled)}
 background_image = {_toml_string(config.desktop.background_image)}
 
 [companion]

@@ -248,6 +248,15 @@ class RuntimeMemoryController:
         with self._service_graph_lock:
             return self._services().memory.list_recent_turns(limit, before=before)
 
+    def search_history(
+        self,
+        query: str,
+        *,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        with self._service_graph_lock:
+            return self._services().memory.search_history_turns(query, limit)
+
     def history_dates(self) -> list[str]:
         with self._service_graph_lock:
             return self._services().memory.history_dates()

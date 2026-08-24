@@ -13,7 +13,8 @@ from lumina_lite.contracts.providers import LLMProvider
 class LLMRequestClass(IntEnum):
     FOREGROUND = 0
     TASK_RESULT = 1
-    CURATION = 2
+    CONTINUITY = 2
+    CURATION = 3
 
 
 class LLMRequestCancelled(RuntimeError):

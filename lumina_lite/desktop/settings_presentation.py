@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Any
 
-from lumina_lite.avatar.registry import list_avatar_options
+from lumina_lite.avatar.registry import list_available_avatars
 from lumina_lite.companion.role.state_store import (
     MAX_ROLE_TENDENCY_CONTENT_CHARACTERS,
 )
@@ -14,15 +14,15 @@ from lumina_lite.config.value_boundaries import (
     numeric_boundary_for,
     text_boundary_for,
 )
+from lumina_lite.contracts.speech import (
+    SUPPORTED_VAD_FRAME_DURATIONS_MS,
+    max_speech_frames,
+)
 from lumina_lite.desktop.cli_catalog_service import CliCatalogService
 from lumina_lite.desktop.config_recovery import config_recovery_location, config_recovery_text
 from lumina_lite.desktop.connection_service import ConnectionService
 from lumina_lite.desktop.i18n import Translator
 from lumina_lite.diagnostics import log_file_path
-from lumina_lite.contracts.speech import (
-    SUPPORTED_VAD_FRAME_DURATIONS_MS,
-    max_speech_frames,
-)
 
 
 def build_settings_snapshot(
@@ -71,6 +71,7 @@ def build_settings_snapshot(
         "desktop": {
             "backgroundImage": config.desktop.background_image,
             "avatarAlwaysOnTop": config.desktop.avatar_always_on_top,
+            "globalHotkeysEnabled": config.desktop.global_hotkeys_enabled,
         },
         "companion": {
             "avatarId": config.companion.avatar_id,
@@ -98,7 +99,7 @@ def build_settings_snapshot(
         },
         "avatars": [
             asdict(item) | {"manifest_path": str(item.manifest_path)}
-            for item in list_avatar_options()
+            for item in list_available_avatars(config.app.data_dir)
         ],
         "ttsVoices": settings_voice_options(
             tts_voice_catalog,

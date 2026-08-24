@@ -31,7 +31,13 @@ _ROUTE_ACTS = {
     TurnRoute.TASK: frozenset({DialogueAct.TASK_ACK}),
     TurnRoute.TASK_CONTROL: frozenset({DialogueAct.TASK_CONTROL}),
     TurnRoute.RUNTIME_EVENT: frozenset(
-        {DialogueAct.PERMISSION, DialogueAct.TASK_RESULT}
+        {
+            DialogueAct.PERMISSION,
+            DialogueAct.TASK_RESULT,
+            DialogueAct.REMINDER,
+            DialogueAct.CHECK_IN,
+            DialogueAct.WEEKLY_REVIEW,
+        }
     ),
 }
 
@@ -183,7 +189,13 @@ def validate_turn_contract(
         has_recall_source = bool(envelope.evidence_refs or envelope.conversation_refs)
         if not has_recall_source and not envelope.grounding.uncertain_points:
             raise TurnEnvelopeError("recall_requires_source_or_uncertainty")
-    if envelope.dialogue_act in {DialogueAct.PERMISSION, DialogueAct.TASK_RESULT}:
+    if envelope.dialogue_act in {
+        DialogueAct.PERMISSION,
+        DialogueAct.TASK_RESULT,
+        DialogueAct.REMINDER,
+        DialogueAct.CHECK_IN,
+        DialogueAct.WEEKLY_REVIEW,
+    }:
         if not envelope.runtime_refs:
             raise TurnEnvelopeError("runtime_event_requires_runtime_source")
     if envelope.route is TurnRoute.TASK_CONTROL and not envelope.runtime_refs:
@@ -192,6 +204,9 @@ def validate_turn_contract(
         DialogueAct.TASK_ACK: (UserNeed.ACTION, ResponseMode.ACKNOWLEDGE),
         DialogueAct.CLARIFY: (UserNeed.ACTION, ResponseMode.CLARIFY),
         DialogueAct.TASK_RESULT: (UserNeed.ACTION, ResponseMode.ANSWER),
+        DialogueAct.REMINDER: (UserNeed.ACTION, ResponseMode.ACKNOWLEDGE),
+        DialogueAct.CHECK_IN: (UserNeed.CONNECTION, ResponseMode.ENGAGE),
+        DialogueAct.WEEKLY_REVIEW: (UserNeed.DISCUSSION, ResponseMode.ANSWER),
     }
     expected = fixed_combinations.get(envelope.dialogue_act)
     if expected is not None and (

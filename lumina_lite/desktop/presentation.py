@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 from lumina_lite.desktop.config_recovery import format_config_recovery_text
 from lumina_lite.desktop.i18n import Translator
@@ -437,6 +438,107 @@ def agent_task_detail_text(payload: dict[str, object], tr: Translator) -> str:
         ),
     )
     return "\n".join(lines).strip()
+
+
+def agent_task_workbench(
+    payload: dict[str, object],
+    tr: Translator,
+) -> dict[str, object]:
+    """Build a structured workbench without inventing task evidence."""
+
+    raw_workspace_root = str(payload.get("workspace_root") or "").strip()
+    workspace_root = Path(raw_workspace_root).expanduser()
+    raw_artifacts = payload.get("artifacts")
+    artifacts: list[dict[str, object]] = []
+    for raw in raw_artifacts if isinstance(raw_artifacts, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        relative = str(raw.get("relative_path") or raw.get("path") or "").strip()
+        absolute = ""
+        exists = False
+        if relative and raw_workspace_root:
+            root = workspace_root.resolve()
+            candidate: Path | None = (root / relative).resolve()
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                candidate = None
+            if candidate is not None:
+                absolute = str(candidate)
+                exists = candidate.exists()
+        change = str(raw.get("change") or "modified")
+        change_key = (
+            change if change in {"created", "modified", "deleted"} else "modified"
+        )
+        artifacts.append(
+            {
+                **dict(raw),
+                "relative_path": relative,
+                "absolute_path": absolute,
+                "exists_now": exists,
+                "can_open": bool(absolute and exists),
+                "can_reveal": bool(
+                    absolute and (exists or Path(absolute).parent.is_dir())
+                ),
+                "change_label": tr.t(
+                    f"main.agent_task.artifact.{change_key}"
+                ),
+            }
+        )
+    raw_verification = payload.get("verification")
+    verification: list[dict[str, object]] = []
+    for raw in raw_verification if isinstance(raw_verification, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        status_value = str(raw.get("status") or "").strip().lower()
+        passed = status_value in {
+            "ok",
+            "passed",
+            "success",
+            "completed",
+            "verified",
+        }
+        verification.append({**dict(raw), "passed": passed})
+    raw_plan = payload.get("plan")
+    plan = raw_plan if isinstance(raw_plan, dict) else {}
+    raw_steps = plan.get("steps")
+    steps = (
+        [dict(item) for item in raw_steps if isinstance(item, dict)]
+        if isinstance(raw_steps, list)
+        else []
+    )
+    status_value = str(payload.get("status") or "")
+    return {
+        "task_id": str(payload.get("task_id") or ""),
+        "goal": str(payload.get("goal") or tr.t("main.agent_task.title")),
+        "status": status_value,
+        "status_label": str(payload.get("status_label") or status_value),
+        "stage_label": str(payload.get("stage_label") or ""),
+        "workspace_root": str(payload.get("workspace_root") or ""),
+        "steps": steps,
+        "artifacts": artifacts,
+        "verification": verification,
+        "artifact_count": len(artifacts),
+        "failed_check_count": sum(
+            1 for item in verification if not bool(item["passed"])
+        ),
+        "can_cancel": status_value
+        in {
+            "queued",
+            "running",
+            "waiting_approval",
+            "waiting_client",
+            "canceling",
+        },
+        "can_retry": status_value in {"interrupted", "failed", "blocked"},
+        "result_summary": str(
+            payload.get("result_summary")
+            or payload.get("display_summary")
+            or payload.get("detail")
+            or ""
+        ),
+        "error": str(payload.get("error") or ""),
+    }
 
 
 def _append_receipt_section(

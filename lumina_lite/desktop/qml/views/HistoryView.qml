@@ -15,9 +15,41 @@ OverlayShell {
         Item {
             anchors.fill: parent
             anchors.margins: 20
+            ColumnLayout {
+                anchors.fill: parent
+                spacing: 14
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    TextField {
+                        id: searchField
+                        Layout.fillWidth: true
+                        placeholderText: I18n.tr("history.search.placeholder")
+                        selectByMouse: true
+                        onAccepted: bridge.conversation.searchHistory(text)
+                    }
+                    PrimaryButton {
+                        text: I18n.tr("history.search.action")
+                        glyph: "\uE721"
+                        onClicked: bridge.conversation.searchHistory(searchField.text)
+                    }
+                    PrimaryButton {
+                        visible: searchField.text.length > 0
+                        text: I18n.tr("history.search.clear")
+                        subtle: true
+                        onClicked: {
+                            searchField.clear()
+                            bridge.conversation.searchHistory("")
+                        }
+                    }
+                }
+                Item {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
             GridView {
                 id: dates
                 anchors.fill: parent
+                visible: bridge.conversation.historySearchQuery.length === 0
                 cellWidth: Math.max(170, width / Math.max(1, Math.floor(width / 190)))
                 cellHeight: 96
                 clip: true
@@ -42,12 +74,50 @@ OverlayShell {
                 ScrollBar.vertical: ScrollBar { policy:ScrollBar.AsNeeded }
             }
             Text {
-                visible: bridge.conversation.historyDates.length === 0
+                visible: dates.visible && bridge.conversation.historyDates.length === 0
                 anchors.centerIn: parent
                 text: I18n.tr("history.dialog.unavailable")
                 color: Theme.textMuted
                 font.family: Theme.font
                 font.pixelSize: 14
+            }
+                    ListView {
+                        id: searchResults
+                        anchors.fill: parent
+                        visible: !dates.visible
+                        spacing: 10
+                        clip: true
+                        model: bridge.conversation.historySearchResults
+                        delegate: Button {
+                            id: resultButton
+                            width: searchResults.width
+                            height: resultContent.implicitHeight + 26
+                            hoverEnabled: true
+                            contentItem: Column {
+                                id: resultContent
+                                width: parent.width
+                                spacing: 5
+                                Text { width:parent.width; text:modelData.time || ""; color:Theme.accent; font.family:Theme.font; font.pixelSize:11; elide:Text.ElideRight }
+                                Text { width:parent.width; text:modelData.user_message || ""; color:Theme.text; font.family:Theme.font; font.pixelSize:13; font.weight:Font.DemiBold; elide:Text.ElideRight }
+                                Text { width:parent.width; text:modelData.assistant_message || ""; color:Theme.textMuted; font.family:Theme.font; font.pixelSize:12; maximumLineCount:2; elide:Text.ElideRight; wrapMode:Text.Wrap }
+                            }
+                            background: Rectangle { radius:14; color:resultButton.hovered?"#18FFFFFF":"#0DFFFFFF"; border.width:1; border.color:resultButton.hovered?"#45E8799A":Theme.border }
+                            onClicked: {
+                                if (bridge.conversation.openHistorySearchResult(modelData.id || ""))
+                                    root.closeRequested()
+                            }
+                        }
+                        ScrollBar.vertical: ScrollBar { policy:ScrollBar.AsNeeded }
+                    }
+                    Text {
+                        visible: !dates.visible && bridge.conversation.historySearchResults.length === 0
+                        anchors.centerIn: parent
+                        text: I18n.tr("history.search.empty")
+                        color: Theme.textMuted
+                        font.family: Theme.font
+                        font.pixelSize: 14
+                    }
+                }
             }
         }
     ]

@@ -8,9 +8,11 @@ from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
 from lumina_lite.avatar.avatar_director import AvatarDirector
+from lumina_lite.avatar.importer import AvatarPackageImporter
 from lumina_lite.companion.agent_account import AgentAccountStatus
 from lumina_lite.companion.agent_task_store import AgentTaskStore
 from lumina_lite.companion.background_agent import BackgroundAgentCoordinator
+from lumina_lite.companion.continuity_runtime import ContinuityRuntimeController
 from lumina_lite.companion.conversation_publisher import ConversationPublisher
 from lumina_lite.companion.foreground_turn import ForegroundTurnCoordinator
 from lumina_lite.companion.foreground_turn_session import ForegroundTurnSession
@@ -46,6 +48,7 @@ from lumina_lite.contracts.events import (
     publish_runtime_error,
 )
 from lumina_lite.contracts.speech import ModelPreparationStatus
+from lumina_lite.data_portability import DataPortabilityService
 from lumina_lite.diagnostics import log_runtime_event
 from lumina_lite.observability import (
     current_observability_context,
@@ -187,6 +190,20 @@ class CompanionRuntime:
             cancellation_token=self.turn_cancellation_token,
             turn_cancelled=self._turn_cancelled,
         )
+        self._continuity = ContinuityRuntimeController(
+            services=lambda: self._services,
+            events=event_bus,
+            avatar=avatar_director,
+            context_factory=self._context,
+            queue_speech=lambda text, style: self._speech.queue_speech(
+                text,
+                self._speech.current_tts_generation(),
+                style,
+            ),
+            turn_active=self._turn_active.is_set,
+            shutdown_event=self._shutdown_event,
+            session_id=self._session_id,
+        )
 
     def start(self) -> None:
         recovered_turn_ids = self._services.memory.recovered_turn_ids
@@ -202,6 +219,7 @@ class CompanionRuntime:
         self._publish_storage_notices_if_needed()
         self._publish_config_recovery_notice_if_needed()
         self._avatar.set_state("idle")
+        self._continuity.start()
 
     def submit_user_text(
         self,
@@ -277,6 +295,7 @@ class CompanionRuntime:
         self._stop_all_llm()
         self.cancel_stt_model_preparation()
         self.cancel_agent_account_login()
+        self._continuity.request_shutdown()
         self._background_agent.request_shutdown()
         with self._service_graph_lock:
             self._services.agent_runtime.cancel()
@@ -294,12 +313,14 @@ class CompanionRuntime:
         self._stop_all_llm()
         self.cancel_stt_model_preparation()
         self.cancel_agent_account_login()
+        self._continuity.request_shutdown()
         self._background_agent.request_shutdown()
         with self._service_graph_lock:
             self._services.agent_runtime.cancel()
         self._speech.cancel_audio()
 
     def wait_for_shutdown(self, deadline: ShutdownDeadline) -> ShutdownReport:
+        continuity_report = self._continuity.wait_for_shutdown(deadline)
         agent_report = self._background_agent.wait_for_shutdown(deadline)
         speech_report = self._speech.wait_for_shutdown(deadline)
         curation_report = self._runtime_memory.wait_for_shutdown(deadline)
@@ -307,6 +328,7 @@ class CompanionRuntime:
             agent_report,
             speech_report,
             curation_report,
+            continuity_report,
         )
 
     def _context(self) -> CompanionContext:
@@ -388,6 +410,14 @@ class CompanionRuntime:
         before: str | None = None,
     ) -> list[dict[str, object]]:
         return self._runtime_memory.recent_history(limit, before=before)
+
+    def search_history(
+        self,
+        query: str,
+        *,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        return self._runtime_memory.search_history(query, limit=limit)
 
     def history_dates(self) -> list[str]:
         return self._runtime_memory.history_dates()
@@ -510,6 +540,305 @@ class CompanionRuntime:
 
     def rebuild_memory_index(self) -> int:
         return self._runtime_memory.rebuild_memory_index()
+
+    def preview_avatar_import(self, source_dir: str) -> dict[str, object]:
+        importer = AvatarPackageImporter(self.config.app.data_dir)
+        return importer.inspect(source_dir).as_dict()
+
+    def import_avatar_package(self, source_dir: str) -> dict[str, object]:
+        importer = AvatarPackageImporter(self.config.app.data_dir)
+        result = importer.import_package(source_dir).as_dict()
+        self._events.publish(EventType.AVATAR_PACKAGE_IMPORTED, result)
+        return result
+
+    def continuity_snapshot(self) -> dict[str, object]:
+        with self._service_graph_lock:
+            return self._services.continuity.snapshot()
+
+    def update_continuity_settings(
+        self,
+        changes: dict[str, object],
+    ) -> dict[str, object]:
+        with self._service_graph_lock:
+            settings = self._services.continuity.update_settings(**changes)
+        self._events.publish(
+            EventType.CONTINUITY_CHANGED,
+            {"kind": "settings", "settings": settings.to_dict()},
+        )
+        return settings.to_dict()
+
+    def create_commitment(
+        self,
+        *,
+        title: str,
+        notes: str = "",
+        due_at: str = "",
+        remind_at: str = "",
+        recurrence: str = "none",
+        source_turn_id: str = "",
+        workspace_scope_key: str = "global",
+    ) -> dict[str, object]:
+        with self._service_graph_lock:
+            item = self._services.continuity.create_commitment(
+                title=title,
+                notes=notes,
+                due_at=due_at,
+                remind_at=remind_at,
+                recurrence=recurrence,  # type: ignore[arg-type]
+                source_turn_id=source_turn_id,
+                workspace_scope_key=workspace_scope_key,
+            )
+        payload = item.to_dict()
+        self._events.publish(
+            EventType.CONTINUITY_CHANGED,
+            {"kind": "commitment_created", "commitment": payload},
+        )
+        return payload
+
+    def update_commitment(
+        self,
+        commitment_id: str,
+        changes: dict[str, object],
+    ) -> dict[str, object]:
+        allowed = {"title", "notes", "due_at", "remind_at", "recurrence"}
+        if set(changes) - allowed:
+            raise ValueError("unknown_commitment_field")
+        with self._service_graph_lock:
+            item = self._services.continuity.update_commitment(
+                commitment_id,
+                **changes,  # type: ignore[arg-type]
+            )
+        payload = item.to_dict()
+        self._events.publish(
+            EventType.CONTINUITY_CHANGED,
+            {"kind": "commitment_updated", "commitment": payload},
+        )
+        return payload
+
+    def set_commitment_status(
+        self,
+        commitment_id: str,
+        status: str,
+    ) -> dict[str, object]:
+        with self._service_graph_lock:
+            item = self._services.continuity.set_commitment_status(
+                commitment_id,
+                status,  # type: ignore[arg-type]
+            )
+        payload = item.to_dict()
+        self._events.publish(
+            EventType.CONTINUITY_CHANGED,
+            {"kind": "commitment_status", "commitment": payload},
+        )
+        return payload
+
+    def set_continuity_review_status(
+        self,
+        review_id: str,
+        status: str,
+    ) -> dict[str, object]:
+        with self._service_graph_lock:
+            item = self._services.continuity.set_review_status(
+                review_id,
+                status,  # type: ignore[arg-type]
+            )
+        payload = item.to_dict()
+        self._events.publish(
+            EventType.CONTINUITY_CHANGED,
+            {"kind": "review_status", "review": payload},
+        )
+        return payload
+
+    def workspace_profiles_snapshot(self) -> dict[str, object]:
+        with self._service_graph_lock:
+            service = self._services.workspace_profiles
+            config = self._config_service.config
+            profiles = service.list_profiles(include_archived=True)
+        active = service.find_matching(
+            workspace_root=config.agent.workspace_root,
+            cli_id=config.agent.cli_id,
+            auth_mode=config.agent.auth_mode,
+            permission_mode=config.agent.permission_mode,
+            execution_profile_id=config.ai.execution_profile_id,
+        )
+        return {
+            "active_profile_id": active.profile_id if active is not None else "",
+            "profiles": [
+                {
+                    **item.to_dict(),
+                    "active": active is not None and item.profile_id == active.profile_id,
+                    "workspace_exists": Path(item.workspace_root).is_dir(),
+                }
+                for item in profiles
+            ],
+        }
+
+    def create_workspace_profile(
+        self,
+        values: dict[str, object],
+    ) -> dict[str, object]:
+        config = self.config
+        with self._service_graph_lock:
+            item = self._services.workspace_profiles.create(
+                name=str(values.get("name") or ""),
+                workspace_root=(
+                    str(values.get("workspace_root") or "")
+                    or config.agent.workspace_root
+                ),
+                cli_id=str(values.get("cli_id") or config.agent.cli_id),
+                auth_mode=str(values.get("auth_mode") or config.agent.auth_mode),
+                permission_mode=str(
+                    values.get("permission_mode")
+                    or config.agent.permission_mode
+                ),
+                execution_profile_id=str(
+                    values.get("execution_profile_id")
+                    if "execution_profile_id" in values
+                    else config.ai.execution_profile_id
+                ),
+                description=str(values.get("description") or ""),
+            )
+            config = self._config_service.config
+            if item.matches(
+                workspace_root=config.agent.workspace_root,
+                cli_id=config.agent.cli_id,
+                auth_mode=config.agent.auth_mode,
+                permission_mode=config.agent.permission_mode,
+                execution_profile_id=config.ai.execution_profile_id,
+            ):
+                self._services.role_harness.set_workspace_profile_description(
+                    item.description
+                )
+        payload = item.to_dict()
+        self._events.publish(
+            EventType.WORKSPACE_PROFILES_CHANGED,
+            {"kind": "created", "profile": payload},
+        )
+        return payload
+
+    def create_data_backup(
+        self,
+        destination: str = "",
+        *,
+        include_credentials: bool = False,
+    ) -> dict[str, object]:
+        if self._turn_active.is_set() or self._background_agent.active_snapshots():
+            raise RuntimeError("data_backup_requires_idle_runtime")
+        if not self._turn_lock.acquire(blocking=False):
+            raise RuntimeError("data_backup_requires_idle_runtime")
+        try:
+            self._runtime_memory.pause_for_foreground_turn()
+            service = self._data_portability_service()
+            result = service.create_backup(
+                destination=(destination or None),
+                include_credentials=include_credentials,
+            )
+        finally:
+            self._turn_lock.release()
+            self._runtime_memory.schedule_curation()
+        self._events.publish(EventType.DATA_BACKUP_CREATED, result)
+        return result
+
+    def preview_data_restore(self, backup_path: str) -> dict[str, object]:
+        return self._data_portability_service().preview_restore(backup_path)
+
+    def restore_data_backup(
+        self,
+        backup_path: str,
+        *,
+        expected_manifest_digest: str,
+    ) -> dict[str, object]:
+        if self._turn_active.is_set() or self._background_agent.active_snapshots():
+            raise RuntimeError("data_restore_requires_idle_runtime")
+        if not self._turn_lock.acquire(blocking=False):
+            raise RuntimeError("data_restore_requires_idle_runtime")
+        try:
+            self.prepare_for_shutdown()
+            self._runtime_memory.request_shutdown()
+            self._speech.request_shutdown()
+            result = self._data_portability_service().restore(
+                backup_path,
+                expected_manifest_digest=expected_manifest_digest,
+            )
+        finally:
+            self._turn_lock.release()
+        self._events.publish(EventType.DATA_RESTORE_COMPLETED, result)
+        return result
+
+    def _data_portability_service(self) -> DataPortabilityService:
+        config = self.config
+        return DataPortabilityService(
+            data_root=config.app.data_dir,
+            config_path=self.config_path,
+            config=config,
+        )
+
+    def update_workspace_profile(
+        self,
+        profile_id: str,
+        changes: dict[str, object],
+    ) -> dict[str, object]:
+        with self._service_graph_lock:
+            item = self._services.workspace_profiles.update(
+                profile_id,
+                **changes,
+            )
+            config = self._config_service.config
+            if item.matches(
+                workspace_root=config.agent.workspace_root,
+                cli_id=config.agent.cli_id,
+                auth_mode=config.agent.auth_mode,
+                permission_mode=config.agent.permission_mode,
+                execution_profile_id=config.ai.execution_profile_id,
+            ):
+                self._services.role_harness.set_workspace_profile_description(
+                    item.description
+                )
+        payload = item.to_dict()
+        self._events.publish(
+            EventType.WORKSPACE_PROFILES_CHANGED,
+            {"kind": "updated", "profile": payload},
+        )
+        return payload
+
+    def archive_workspace_profile(self, profile_id: str) -> dict[str, object]:
+        snapshot = self.workspace_profiles_snapshot()
+        if snapshot.get("active_profile_id") == profile_id:
+            raise RuntimeError("active_workspace_profile_cannot_be_archived")
+        with self._service_graph_lock:
+            item = self._services.workspace_profiles.archive(profile_id)
+        payload = item.to_dict()
+        self._events.publish(
+            EventType.WORKSPACE_PROFILES_CHANGED,
+            {"kind": "archived", "profile": payload},
+        )
+        return payload
+
+    def activate_workspace_profile(self, profile_id: str) -> dict[str, object]:
+        with self._service_graph_lock:
+            item = self._services.workspace_profiles.get(profile_id)
+        if item.archived:
+            raise ValueError("archived_workspace_profile_cannot_be_activated")
+        self.apply_config_patch(
+            {
+                "agent": {
+                    "workspace_root": item.workspace_root,
+                    "cli_id": item.cli_id,
+                    "auth_mode": item.auth_mode,
+                    "permission_mode": item.permission_mode,
+                },
+                "ai": {
+                    "execution_profile_id": item.execution_profile_id,
+                },
+            },
+            persist=True,
+        )
+        payload = item.to_dict()
+        self._events.publish(
+            EventType.WORKSPACE_PROFILES_CHANGED,
+            {"kind": "activated", "profile": payload},
+        )
+        return payload
 
     def capability_snapshot(self) -> CapabilitySnapshot:
         with self._service_graph_lock:

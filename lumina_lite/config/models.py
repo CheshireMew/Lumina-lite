@@ -24,6 +24,7 @@ class DesktopSection:
     start_avatar_window: bool = bool(DEFAULT_CONFIG["desktop"]["start_avatar_window"])
     start_control_window: bool = bool(DEFAULT_CONFIG["desktop"]["start_control_window"])
     avatar_always_on_top: bool = bool(DEFAULT_CONFIG["desktop"]["avatar_always_on_top"])
+    global_hotkeys_enabled: bool = bool(DEFAULT_CONFIG["desktop"]["global_hotkeys_enabled"])
     background_image: str = str(DEFAULT_CONFIG["desktop"]["background_image"])
 
 

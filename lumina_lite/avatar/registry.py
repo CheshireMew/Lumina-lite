@@ -106,6 +106,90 @@ def list_avatar_options(root: str | Path | None = None) -> list[AvatarOption]:
     )
 
 
+def user_avatar_root(data_root: str | Path) -> Path:
+    """Return the durable registry reserved for user-imported avatar packages."""
+
+    return Path(data_root).expanduser().resolve() / "avatars"
+
+
+def list_available_avatars(data_root: str | Path) -> list[AvatarOption]:
+    """List user-imported and bundled avatars as one collision-free registry."""
+
+    options: dict[str, AvatarOption] = {}
+    for root in (user_avatar_root(data_root), _avatars_root(None)):
+        for option in list_avatar_options(root):
+            options.setdefault(option.avatar_id, option)
+    return sorted(
+        options.values(),
+        key=lambda option: (
+            option.avatar_id != DEFAULT_AVATAR_ID,
+            option.avatar_id,
+        ),
+    )
+
+
+def resolve_available_avatar(
+    avatar_id: str,
+    data_root: str | Path,
+) -> AvatarResolution:
+    """Resolve one avatar from the user registry, then the bundled registry."""
+
+    errors: list[AvatarResolutionError] = []
+    for root in (user_avatar_root(data_root), _avatars_root(None)):
+        try:
+            return resolve_registered_avatar(avatar_id, root)
+        except AvatarResolutionError as exc:
+            errors.append(exc)
+    meaningful = next(
+        (error for error in errors if error.reason_code != "not_registered"),
+        errors[-1],
+    )
+    raise AvatarResolutionError(
+        avatar_id,
+        meaningful.reason_code,
+        meaningful.detail,
+    ) from meaningful
+
+
+def resolve_startup_available_avatar(
+    avatar_id: str,
+    data_root: str | Path,
+) -> AvatarResolution:
+    """Resolve startup avatar across both registries with a safe fallback."""
+
+    try:
+        return resolve_available_avatar(avatar_id, data_root)
+    except AvatarResolutionError as requested_error:
+        for candidate in list_available_avatars(data_root):
+            if candidate.avatar_id == avatar_id:
+                continue
+            try:
+                fallback = resolve_available_avatar(candidate.avatar_id, data_root)
+            except AvatarResolutionError:
+                continue
+            return AvatarResolution(
+                requested_avatar_id=avatar_id,
+                active_avatar_id=fallback.active_avatar_id,
+                display_name=fallback.display_name,
+                manifest_path=fallback.manifest_path,
+                manifest=fallback.manifest,
+                recovery_reason=requested_error.reason_code,
+                recovery_detail=requested_error.detail,
+            )
+        return AvatarResolution(
+            requested_avatar_id=avatar_id,
+            active_avatar_id="",
+            display_name="Lumina",
+            manifest_path=None,
+            manifest=None,
+            recovery_reason=requested_error.reason_code,
+            recovery_detail=(
+                f"{requested_error.detail}; no registered avatar has a "
+                "renderable asset"
+            ),
+        )
+
+
 def resolve_registered_avatar(
     avatar_id: str,
     root: str | Path | None = None,

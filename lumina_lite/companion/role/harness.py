@@ -77,6 +77,7 @@ class RoleHarness:
         user_name: str = "",
         workspace_root: str | Path | None = None,
         identity_notes: str = "",
+        workspace_profile_description: str = "",
         state_store: RoleStateStore | None = None,
     ) -> None:
         self._memory = memory
@@ -84,6 +85,7 @@ class RoleHarness:
         self._display_name = display_name.strip()
         self._user_name = user_name.strip()
         self._identity_notes = identity_notes.strip().replace("{$name}", self._display_name)
+        self._workspace_profile_description = workspace_profile_description.strip()
         self._workspace_root = workspace_root
         self._workspace_scope_key = workspace_scope_key(workspace_root)
         self._evidence = RoleEvidenceCompiler(
@@ -120,6 +122,11 @@ class RoleHarness:
                 **self._memory.task_execution_context_sources(
                     workspace_root=self._workspace_root,
                 ),
+                **(
+                    {"workspace_profile": self._workspace_profile_description}
+                    if self._workspace_profile_description
+                    else {}
+                ),
             }
         conversation_sources = _conversation_sources(conversation)
         runtime = dict(runtime_facts or {})
@@ -155,6 +162,11 @@ class RoleHarness:
                 and item.status is TendencyStatus.ACTIVE
             ],
             "state_scale": ROLE_STATE_SCALE,
+            "workspace_profile": (
+                {"description": self._workspace_profile_description}
+                if self._workspace_profile_description
+                else {}
+            ),
             "sources": {
                 "current_message": {
                     "id": "current_message",
@@ -223,7 +235,15 @@ class RoleHarness:
             request_class = (
                 LLMRequestClass.TASK_RESULT
                 if forced_act is DialogueAct.TASK_RESULT
-                else LLMRequestClass.FOREGROUND
+                else (
+                    LLMRequestClass.CONTINUITY
+                    if forced_act in {
+                        DialogueAct.REMINDER,
+                        DialogueAct.CHECK_IN,
+                        DialogueAct.WEEKLY_REVIEW,
+                    }
+                    else LLMRequestClass.FOREGROUND
+                )
             )
             with self._providers.llm_scheduler.request(
                 request_class,
@@ -309,6 +329,9 @@ class RoleHarness:
             )
 
         return envelope
+
+    def set_workspace_profile_description(self, value: str) -> None:
+        self._workspace_profile_description = str(value or "").strip()
 
 
 def _conversation_sources(

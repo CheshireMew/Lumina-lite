@@ -8,10 +8,11 @@ setup_completed = false
 start_avatar_window = false
 start_control_window = true
 avatar_always_on_top = true
+global_hotkeys_enabled = true
 background_image = ""
 
 [companion]
-# 默认人物。可选项来自 lumina_lite/assets/avatars/*/avatar.json。
+# 默认人物。可选项来自内置 assets/avatars 或 data/avatars 下导入的角色包。
 avatar_id = "yexi"
 # 留空时使用角色资源自带名称；填写后作为界面、对话与桌宠窗口中的角色名。
 display_name = ""

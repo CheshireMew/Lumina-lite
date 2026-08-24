@@ -31,6 +31,7 @@ class QmlConversationBridge(QObject):
     messagesChanged = Signal()
     uiChanged = Signal()
     historyChanged = Signal()
+    historySearchChanged = Signal()
     composerInsertRequested = Signal(str)
 
     def __init__(
@@ -46,6 +47,7 @@ class QmlConversationBridge(QObject):
         super().__init__(parent)
         self._runtime = runtime
         self._system = system
+        self._task_runner = task_runner
         self._character_name = character_name
         self._agent_mode = agent_mode
         self._session = ConversationSessionModel(system.i18n.t("common.ready"))
@@ -67,6 +69,9 @@ class QmlConversationBridge(QObject):
             emit_messages_changed=self.messagesChanged.emit,
             emit_history_changed=self.historyChanged.emit,
         )
+        self._history_search_results: list[dict[str, object]] = []
+        self._history_search_query = ""
+        self._history_search_generation = 0
         self._voice_input = VoiceInputController(
             runtime=runtime,
             translator=lambda: system.i18n,
@@ -178,6 +183,14 @@ class QmlConversationBridge(QObject):
     def historyDates(self) -> list[str]:
         return self._timeline.history_dates
 
+    @Property("QVariantList", notify=historySearchChanged)  # type: ignore[arg-type]
+    def historySearchResults(self) -> list[dict[str, object]]:
+        return [dict(item) for item in self._history_search_results]
+
+    @Property(str, notify=historySearchChanged)
+    def historySearchQuery(self) -> str:
+        return self._history_search_query
+
     @Slot(str, result=bool)
     def sendMessage(self, text: str) -> bool:
         return self._start_message_turn(text, parent_trace_id="")
@@ -258,6 +271,59 @@ class QmlConversationBridge(QObject):
     @Slot()
     def showLatestHistory(self) -> None:
         self._timeline.load_latest()
+
+    @Slot(str)
+    def searchHistory(self, query: str) -> None:
+        normalized = query.strip()
+        self._history_search_generation += 1
+        generation = self._history_search_generation
+        self._history_search_query = normalized
+        if not normalized:
+            self._history_search_results = []
+            self.historySearchChanged.emit()
+            return
+        token = f"history-search:{generation}"
+        self._task_runner.start(
+            token,
+            lambda: self._runtime.search_history(normalized, limit=50),
+            lambda result, expected=normalized, expected_generation=generation: self._finish_history_search(
+                expected_generation, expected, result
+            ),
+            lane=DesktopWorkLane.IO,
+        )
+
+    @Slot(str, result=bool)
+    def openHistorySearchResult(self, turn_id: str) -> bool:
+        selected = next(
+            (
+                item
+                for item in self._history_search_results
+                if str(item.get("id") or "") == turn_id
+            ),
+            None,
+        )
+        if selected is None:
+            return False
+        self._timeline.show_search_result(selected)
+        return True
+
+    def _finish_history_search(
+        self,
+        expected_generation: int,
+        expected: str,
+        result: object,
+    ) -> None:
+        if (
+            expected_generation != self._history_search_generation
+            or expected != self._history_search_query
+        ):
+            return
+        self._history_search_results = (
+            [dict(item) for item in result if isinstance(item, dict)]
+            if isinstance(result, list)
+            else []
+        )
+        self.historySearchChanged.emit()
 
     @Slot(result=bool)
     def clearConversationHistory(self) -> bool:

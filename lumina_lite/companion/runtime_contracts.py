@@ -108,6 +108,14 @@ class ConversationRuntimePort(RuntimeConfigPort, Protocol):
     ) -> list[dict[str, object]]:
         ...
 
+    def search_history(
+        self,
+        query: str,
+        *,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        ...
+
     def history_dates(self) -> list[str]:
         ...
 
@@ -270,6 +278,75 @@ class MemoryRuntimePort(Protocol):
         ...
 
 
+class ContinuityRuntimePort(Protocol):
+    def continuity_snapshot(self) -> dict[str, object]:
+        ...
+
+    def update_continuity_settings(
+        self,
+        changes: dict[str, object],
+    ) -> dict[str, object]:
+        ...
+
+    def create_commitment(
+        self,
+        *,
+        title: str,
+        notes: str = "",
+        due_at: str = "",
+        remind_at: str = "",
+        recurrence: str = "none",
+        source_turn_id: str = "",
+        workspace_scope_key: str = "global",
+    ) -> dict[str, object]:
+        ...
+
+    def update_commitment(
+        self,
+        commitment_id: str,
+        changes: dict[str, object],
+    ) -> dict[str, object]:
+        ...
+
+    def set_commitment_status(
+        self,
+        commitment_id: str,
+        status: str,
+    ) -> dict[str, object]:
+        ...
+
+    def set_continuity_review_status(
+        self,
+        review_id: str,
+        status: str,
+    ) -> dict[str, object]:
+        ...
+
+
+class WorkspaceProfileRuntimePort(Protocol):
+    def workspace_profiles_snapshot(self) -> dict[str, object]:
+        ...
+
+    def create_workspace_profile(
+        self,
+        values: dict[str, object],
+    ) -> dict[str, object]:
+        ...
+
+    def update_workspace_profile(
+        self,
+        profile_id: str,
+        changes: dict[str, object],
+    ) -> dict[str, object]:
+        ...
+
+    def archive_workspace_profile(self, profile_id: str) -> dict[str, object]:
+        ...
+
+    def activate_workspace_profile(self, profile_id: str) -> dict[str, object]:
+        ...
+
+
 class SpeechRuntimePort(RuntimeConfigPort, Protocol):
     def stt_cancellation_token(self) -> int:
         ...
@@ -312,6 +389,12 @@ class SpeechRuntimePort(RuntimeConfigPort, Protocol):
 
 
 class AvatarRuntimePort(RuntimeConfigPort, Protocol):
+    def preview_avatar_import(self, source_dir: str) -> dict[str, object]:
+        ...
+
+    def import_avatar_package(self, source_dir: str) -> dict[str, object]:
+        ...
+
     def play_avatar_motion(
         self,
         motion: str,
@@ -348,6 +431,25 @@ class SystemRuntimePort(RuntimeConfigPort, Protocol):
     def diagnostic_snapshot(self) -> RuntimeDiagnosticSnapshot:
         ...
 
+    def create_data_backup(
+        self,
+        destination: str = "",
+        *,
+        include_credentials: bool = False,
+    ) -> dict[str, object]:
+        ...
+
+    def preview_data_restore(self, backup_path: str) -> dict[str, object]:
+        ...
+
+    def restore_data_backup(
+        self,
+        backup_path: str,
+        *,
+        expected_manifest_digest: str,
+    ) -> dict[str, object]:
+        ...
+
 
 class SettingsRuntimePort(
     ConfigurationRuntimePort,
@@ -365,6 +467,8 @@ class DesktopRuntimePort(
     ConfigurationRuntimePort,
     RoleRuntimePort,
     MemoryRuntimePort,
+    ContinuityRuntimePort,
+    WorkspaceProfileRuntimePort,
     SpeechRuntimePort,
     AvatarRuntimePort,
     SystemRuntimePort,

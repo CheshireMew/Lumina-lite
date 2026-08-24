@@ -6,6 +6,18 @@ TASK_ACK_SPEECH = "好，我去处理，完成后告诉你。"
 TASK_RESULT_EVENT_MESSAGE = (
     "后台任务已经执行结束。这是运行时事件，不是用户的新请求；请依据 runtime_facts 报告本次执行结果。"
 )
+REMINDER_EVENT_MESSAGE = (
+    "一个已经确认的提醒现在到期。这是运行时事件，不是用户的新请求；"
+    "请依据 runtime_facts 自然提醒，不要虚构时间或事项。"
+)
+CHECK_IN_EVENT_MESSAGE = (
+    "现在满足用户允许的主动联系条件。这是运行时事件，不是用户的新请求；"
+    "请用简短自然的方式问候，不能假装知道用户当前正在做什么。"
+)
+WEEKLY_REVIEW_EVENT_MESSAGE = (
+    "用户允许的周期回顾现在到期。这是运行时事件，不是用户的新请求；"
+    "请只依据 runtime_facts 总结这一周期，并自然提到仍需继续的事情。"
+)
 
 
 CONVERSATION_TURN_KERNEL = (
@@ -56,7 +68,8 @@ ROLE_STATE_SCALE = {
 TURN_ENVELOPE_SCHEMA = {
     "route": "conversation|clarify|task|task_control|runtime_event",
     "dialogue_act": (
-        "respond|recall|repair|clarify|task_ack|task_control|permission|task_result"
+        "respond|recall|repair|clarify|task_ack|task_control|permission|task_result|"
+        "reminder|check_in|weekly_review"
     ),
     "user_need": (
         "connection|information|listening|comfort|celebration|discussion|opinion|action|repair"
@@ -114,6 +127,12 @@ def turn_contract(
             runtime_contract["speech_guidance"] = (
                 "用适合直接朗读的自然语言概括结果；文件名、路径和产物详情由运行时单独展示"
             )
+        elif forced_act is DialogueAct.REMINDER:
+            runtime_contract["speech_guidance"] = "直接说明已确认事项到期，保持简短，不添加不存在的要求"
+        elif forced_act is DialogueAct.CHECK_IN:
+            runtime_contract["speech_guidance"] = "只做轻量问候，不推断用户状态，不制造必须回复的压力"
+        elif forced_act is DialogueAct.WEEKLY_REVIEW:
+            runtime_contract["speech_guidance"] = "按来源概括本周期进展、共同经历和未完成事项"
         return runtime_contract
 
     output_examples = {"conversation": _conversation_output_example()}
@@ -222,6 +241,36 @@ def _runtime_event_output_example(
             user_need="action",
             response_mode="answer",
             speech="已经处理好了，详细结果在下方。",
+            source_ref=runtime_source_id,
+            source_kind="runtime",
+        )
+    if forced_act is DialogueAct.REMINDER:
+        return _base_output_example(
+            route="runtime_event",
+            dialogue_act="reminder",
+            user_need="action",
+            response_mode="acknowledge",
+            speech="你之前记下的事情到时间了，要现在处理吗？",
+            source_ref=runtime_source_id,
+            source_kind="runtime",
+        )
+    if forced_act is DialogueAct.CHECK_IN:
+        return _base_output_example(
+            route="runtime_event",
+            dialogue_act="check_in",
+            user_need="connection",
+            response_mode="engage",
+            speech="有阵子没聊了。你今天过得怎么样？",
+            source_ref=runtime_source_id,
+            source_kind="runtime",
+        )
+    if forced_act is DialogueAct.WEEKLY_REVIEW:
+        return _base_output_example(
+            route="runtime_event",
+            dialogue_act="weekly_review",
+            user_need="discussion",
+            response_mode="answer",
+            speech="这周我们推进了几件事，也还有一件要继续。我把回顾整理好了。",
             source_ref=runtime_source_id,
             source_kind="runtime",
         )

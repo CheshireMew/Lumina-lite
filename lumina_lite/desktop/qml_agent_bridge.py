@@ -116,6 +116,10 @@ class QmlAgentBridge(QObject):
             item,
             self._system.i18n,
         )
+        item["workbench"] = presentation.agent_task_workbench(
+            item,
+            self._system.i18n,
+        )
         return item
 
     @Property(str, notify=turnStateChanged)

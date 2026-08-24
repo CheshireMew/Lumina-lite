@@ -35,6 +35,7 @@ class QmlControlWindow(QObject):
         "state",
         "logs",
         "history",
+        "continuity",
         "setup",
         "",
     )
@@ -170,17 +171,16 @@ class QmlControlWindow(QObject):
             )
 
     def _handle_window_state_changed(self, window: QQuickWindow) -> None:
-        if window is self.window:
-            self._playback.set_surface_active(
-                self._PLAYBACK_SURFACE_ID,
-                self._window_drives_playback(window),
-            )
         if (
             self._shutting_down
             or self._restoring_window_state
             or window is not self.window
         ):
             return
+        self._playback.set_surface_active(
+            self._PLAYBACK_SURFACE_ID,
+            self._window_drives_playback(window),
+        )
         visibility = window.visibility()
         if visibility == QWindow.Visibility.Windowed:
             geometry = window.geometry()

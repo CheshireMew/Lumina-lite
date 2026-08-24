@@ -282,6 +282,42 @@ class QmlSystemBridge(QObject):
             return bool(QDesktopServices.openUrl(QUrl(link)))
         return False
 
+    @Slot(str, result=bool)
+    def openWorkspaceItem(self, relative_path: str) -> bool:
+        target = self._workspace_item(relative_path)
+        if target is None or not target.exists():
+            return False
+        return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))))
+
+    @Slot(str, result=bool)
+    def revealWorkspaceItem(self, relative_path: str) -> bool:
+        target = self._workspace_item(relative_path)
+        if target is None:
+            return False
+        if target.exists():
+            import subprocess
+
+            try:
+                subprocess.Popen(
+                    ["explorer.exe", "/select,", str(target)],
+                    close_fds=True,
+                )
+                return True
+            except OSError:
+                return False
+        parent = target.parent
+        return bool(
+            parent.is_dir()
+            and QDesktopServices.openUrl(QUrl.fromLocalFile(str(parent)))
+        )
+
+    def _workspace_item(self, relative_path: str) -> Path | None:
+        root = Path(self._runtime.config.agent.workspace_root).resolve()
+        candidate = (root / str(relative_path or "")).resolve()
+        if candidate == root or root not in candidate.parents:
+            return None
+        return candidate
+
     @Slot(result=bool)
     def openLogFolder(self) -> bool:
         folder = log_file_path(self._runtime.config.app.data_dir).parent

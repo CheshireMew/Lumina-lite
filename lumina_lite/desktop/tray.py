@@ -49,6 +49,17 @@ class TrayController:
         self._app_name = app_name
         self._tray.setToolTip(app_name)
 
+    def show_message(self, title: str, message: str) -> bool:
+        if not self.available or not message.strip():
+            return False
+        self._tray.showMessage(
+            title or self._app_name,
+            message,
+            QSystemTrayIcon.MessageIcon.Information,
+            8_000,
+        )
+        return True
+
     def _build_menu(self) -> QMenu:
         menu = QMenu()
 
@@ -78,6 +89,9 @@ class TrayController:
             self._avatar_window.hide()
         else:
             self._avatar_window.show()
+
+    def toggle_avatar(self) -> None:
+        self._toggle_avatar()
 
 
 def _app_icon() -> QIcon:

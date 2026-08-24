@@ -11,6 +11,7 @@ from lumina_lite.desktop.qml_agent_bridge import QmlAgentBridge
 from lumina_lite.desktop.qml_avatar_bridge import QmlAvatarBridge
 from lumina_lite.desktop.qml_configuration_bridge import QmlConfigurationBridge
 from lumina_lite.desktop.qml_connections_bridge import QmlConnectionsBridge
+from lumina_lite.desktop.qml_continuity_bridge import QmlContinuityBridge
 from lumina_lite.desktop.qml_conversation_bridge import QmlConversationBridge
 from lumina_lite.desktop.qml_memory_bridge import QmlMemoryBridge
 from lumina_lite.desktop.qml_settings_bridge import QmlSettingsBridge
@@ -120,6 +121,7 @@ class QmlBridge(QObject):
             playback=playback,
             system=self._system,
             turn_running=lambda: self._conversation.turn_running,
+            task_runner=self._task_runner,
             avatar_resolution=avatar_resolution,
             parent=self,
         )
@@ -132,6 +134,12 @@ class QmlBridge(QObject):
             parent=self,
         )
         self._memory = QmlMemoryBridge(
+            runtime=runtime,
+            system=self._system,
+            task_runner=self._task_runner,
+            parent=self,
+        )
+        self._continuity = QmlContinuityBridge(
             runtime=runtime,
             system=self._system,
             task_runner=self._task_runner,
@@ -185,6 +193,10 @@ class QmlBridge(QObject):
     def avatar(self) -> QmlAvatarBridge:
         return self._avatar
 
+    @Property(QObject, constant=True)
+    def continuity(self) -> QmlContinuityBridge:
+        return self._continuity
+
     def post_event(self, event: RuntimeEvent) -> None:
         if event.type in _RUNTIME_ONLY_EVENT_TYPES:
             return
@@ -203,10 +215,13 @@ class QmlBridge(QObject):
             }
             self._apply_config_changed(sections)
             return
+        if event.type is EventType.AVATAR_PACKAGE_IMPORTED:
+            self._settings.notify_options_changed()
         self._agent.handle_event(event)
         self._avatar.handle_event(event)
         self._conversation.handle_event(event)
         self._memory.handle_event(event)
+        self._continuity.handle_event(event)
 
     def request_shutdown(self) -> None:
         if self._shutdown_requested:
@@ -260,6 +275,7 @@ class QmlBridge(QObject):
         self._avatar.handle_config_changed(sections)
         self._conversation.handle_config_changed(sections)
         self._memory.handle_config_changed(sections)
+        self._continuity.handle_config_changed(sections)
 
     def _emit_options_changed(self) -> None:
         self._settings.notify_options_changed()
