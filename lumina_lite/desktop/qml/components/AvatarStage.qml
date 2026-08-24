@@ -1,10 +1,13 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Window
 import "../Theme.js" as Theme
 
 Surface {
     id: root
     signal requestSettings()
+    signal requestAgentSettings()
+    signal requestConnections()
     elevated: true
     clip: true
     property real avatarScale: 1.0
@@ -16,6 +19,31 @@ Surface {
     property string pendingSource: ""
     property var outgoingFrame: null
     property var incomingFrame: null
+
+    function surfaceActive() {
+        const owner = root.Window.window
+        return owner && owner.visibility !== Window.Hidden
+                     && owner.visibility !== Window.Minimized
+    }
+
+    function releaseFrames() {
+        motionCrossfade.stop()
+        frameA.source = ""
+        frameB.source = ""
+        frameA.opacity = 0
+        frameB.opacity = 0
+        pendingSource = ""
+        outgoingFrame = null
+        incomingFrame = null
+        hasPresentedFrame = false
+    }
+
+    function syncSurfaceLifecycle() {
+        if (surfaceActive())
+            queueFrame(bridge.avatar.avatarSource, bridge.avatar.avatarMotion)
+        else
+            releaseFrames()
+    }
 
     function queueFrame(source, motion) {
         const value = source ? source.toString() : ""
@@ -63,13 +91,21 @@ Surface {
         avatarScale = state.scale || 1.0
         avatarX = state.offset_x || 0
         avatarY = state.offset_y || 0
-        queueFrame(bridge.avatar.avatarSource, bridge.avatar.avatarMotion)
+        syncSurfaceLifecycle()
     }
 
     Connections {
         target: bridge.avatar
+        enabled: root.surfaceActive()
         function onFrameChanged() {
             root.queueFrame(bridge.avatar.avatarSource, bridge.avatar.avatarMotion)
+        }
+    }
+
+    Connections {
+        target: root.Window.window
+        function onVisibilityChanged() {
+            root.syncSurfaceLifecycle()
         }
     }
 
@@ -132,7 +168,7 @@ Surface {
             property string requestedMotion: ""
             anchors.fill: parent
             asynchronous: true
-            cache: true
+            cache: false
             fillMode: Image.PreserveAspectFit
             smooth: true
             mipmap: true
@@ -145,7 +181,7 @@ Surface {
             property string requestedMotion: ""
             anchors.fill: parent
             asynchronous: true
-            cache: true
+            cache: false
             fillMode: Image.PreserveAspectFit
             smooth: true
             mipmap: true
@@ -226,7 +262,7 @@ Surface {
                 anchors.verticalCenter: parent.verticalCenter
             }
             Text {
-                text: bridge.avatar.avatarMotion + " · " + bridge.conversation.statusText
+                text: bridge.avatar.avatarMotionLabel + " · " + bridge.conversation.statusText
                 color: Theme.textMuted
                 font.family: Theme.font
                 font.pixelSize: 11
@@ -235,18 +271,42 @@ Surface {
     }
 
     PrimaryButton {
+        id: modeToggleButton
         objectName: "modeToggleButton"
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.margins: 18
-        text: bridge.agent.agentMode ? bridge.system.tr("main.mode.agent") : bridge.system.tr("main.mode.chat")
+        text: bridge.agent.agentMode && !bridge.setup.taskModeReady
+              ? I18n.tr("main.mode.agent.not_ready")
+              : (bridge.agent.agentMode ? I18n.tr("main.mode.agent") : I18n.tr("main.mode.chat"))
         subtle: !bridge.agent.agentMode
         enabled: !bridge.conversation.turnRunning
         implicitHeight: 34
         implicitWidth: Math.max(104, contentItem.implicitWidth + 28)
         onClicked: bridge.agent.toggleTaskMode()
         ToolTip.visible: hovered
-        ToolTip.text: bridge.agent.agentMode ? bridge.system.tr("main.mode.agent.tooltip") : bridge.system.tr("main.mode.chat.tooltip")
+        ToolTip.text: bridge.agent.agentMode && !bridge.setup.taskModeReady
+                      ? I18n.tr("main.mode.agent.not_ready.tooltip")
+                      : (bridge.agent.agentMode ? I18n.tr("main.mode.agent.tooltip") : I18n.tr("main.mode.chat.tooltip"))
+    }
+
+    PrimaryButton {
+        objectName: "taskModeRemediationButton"
+        anchors.right: parent.right
+        anchors.top: modeToggleButton.bottom
+        anchors.rightMargin: 18
+        anchors.topMargin: 8
+        visible: bridge.agent.agentMode && !bridge.setup.taskModeReady
+        text: bridge.setup.taskModeRemediation === "connections"
+              ? I18n.tr("main.mode.agent.fix_connections")
+              : I18n.tr("main.mode.agent.fix_settings")
+        subtle: true
+        onClicked: {
+            if (bridge.setup.taskModeRemediation === "connections")
+                root.requestConnections()
+            else
+                root.requestAgentSettings()
+        }
     }
 
     Surface {
@@ -283,7 +343,7 @@ Surface {
             }
             PrimaryButton {
                 objectName: "openAvatarRecoverySettingsButton"
-                text: bridge.system.tr(
+                text: I18n.tr(
                     "main.avatar_selection_recovery.open_settings"
                 )
                 onClicked: root.requestSettings()
@@ -324,7 +384,7 @@ Surface {
             PrimaryButton {
                 objectName: "recoverAvatarViewButton"
                 visible: bridge.avatar.avatarViewRecoveryRequired
-                text: bridge.system.tr("main.avatar_view_state.recover")
+                text: I18n.tr("main.avatar_view_state.recover")
                 danger: true
                 onClicked: bridge.avatar.recoverAvatarViewState(
                     root.avatarX,

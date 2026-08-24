@@ -11,10 +11,10 @@ from PySide6.QtWidgets import QApplication
 from lumina_lite.avatar.avatar_director import AvatarDirector
 from lumina_lite.avatar.registry import resolve_startup_avatar
 from lumina_lite.avatar.sprite_player import SpritePlayer
-from lumina_lite.companion.events import EventBus, EventType, RuntimeEvent
 from lumina_lite.companion.runtime import CompanionRuntime
 from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
 from lumina_lite.config.service import ConfigService
+from lumina_lite.contracts.events import EventBus, EventType, RuntimeEvent
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.avatar_window import AvatarWindow
 from lumina_lite.desktop.event_bridge import QtEventBridge
@@ -144,7 +144,7 @@ class DesktopShell:
         self._shell_event_bridge.event_received.connect(self._handle_runtime_event)
         self.events.subscribe(self.avatar_playback.post_event)
         self.events.subscribe(self.control_window.post_event)
-        self.events.subscribe(self._shell_event_bridge.post)
+        self.events.subscribe(self._post_shell_event)
         self._shutdown_report: ShutdownReport | None = None
         self._shutdown_requested = False
         self._quit_coordinator = ApplicationQuitCoordinator(
@@ -277,3 +277,7 @@ class DesktopShell:
             tray.set_app_name(self.config.app.name)
         self.control_window.set_app_name(self.config.app.name)
         self.avatar_window.set_always_on_top(self.config.desktop.avatar_always_on_top)
+
+    def _post_shell_event(self, event: RuntimeEvent) -> None:
+        if event.type is EventType.CONFIG_CHANGED:
+            self._shell_event_bridge.post(event)

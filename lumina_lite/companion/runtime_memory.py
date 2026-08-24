@@ -8,12 +8,12 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
-from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.role.state_store import (
     character_state_markdown,
     relationship_state_markdown,
 )
 from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
+from lumina_lite.contracts.context import CompanionContext
 from lumina_lite.memory.conversation_curation_state import (
     CorruptConversationCurationStateError,
 )
@@ -44,7 +44,7 @@ class RuntimeMemoryController:
         session_id: str,
         turn_lock: threading.RLock,
         service_graph_lock: Any,
-        stop_llm: Callable[[], None],
+        cancel_curation_llm: Callable[[], object],
         foreground_turn_active: Callable[[], bool],
         background_tasks_active: Callable[[], bool],
         task_resume_hint: Callable[[], str],
@@ -55,7 +55,7 @@ class RuntimeMemoryController:
         self._session_id = session_id
         self._turn_lock = turn_lock
         self._service_graph_lock = service_graph_lock
-        self._stop_llm = stop_llm
+        self._cancel_curation_llm = cancel_curation_llm
         self._foreground_turn_active = foreground_turn_active
         self._background_tasks_active = background_tasks_active
         self._task_resume_hint = task_resume_hint
@@ -125,7 +125,7 @@ class RuntimeMemoryController:
         if thread is None or not thread.is_alive():
             return
         self._curation_cancel_event.set()
-        self._stop_llm()
+        self._cancel_curation_llm()
         self.stop_curation(require_stopped=True)
 
     def schedule_curation(self, *, force: bool = False) -> None:
@@ -229,7 +229,7 @@ class RuntimeMemoryController:
                     .storage_corruption_status()
                 ):
                     return ""
-            self._stop_llm()
+            self._cancel_curation_llm()
             self.stop_curation(require_stopped=True)
             with self._service_graph_lock:
                 curator = self._services().conversation_curator
@@ -280,7 +280,7 @@ class RuntimeMemoryController:
                 "Conversation history cannot be cleared while a turn is running."
             )
         try:
-            self._stop_llm()
+            self._cancel_curation_llm()
             self.stop_curation(require_stopped=True)
             with self._service_graph_lock:
                 services = self._services()

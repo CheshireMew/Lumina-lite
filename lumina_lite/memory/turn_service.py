@@ -4,8 +4,8 @@ import threading
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
-from lumina_lite.companion.context import CompanionContext
-from lumina_lite.companion.events import EventType
+from lumina_lite.contracts.context import CompanionContext
+from lumina_lite.contracts.events import EventType
 from lumina_lite.memory.conversation_history_store import ConversationHistoryStore
 
 
@@ -119,6 +119,36 @@ class ConversationTurnService:
             },
         )
         return turn_id
+
+    def record_completed_idempotent(
+        self,
+        *,
+        context: CompanionContext,
+        user_message: str,
+        assistant_message: str,
+        role_metadata: dict[str, object],
+        delivery_id: str,
+    ) -> tuple[str, dict[str, object], bool]:
+        with self._state_lock:
+            turn_id, persisted, created = self._history.append_completed_turn_idempotent(
+                context=context,
+                user_message=user_message,
+                assistant_message=assistant_message,
+                created_at=self._next_created_at(),
+                role_metadata=role_metadata,
+                delivery_id=delivery_id,
+            )
+        if created:
+            self._publish_event(
+                EventType.MEMORY_TURN_RECORDED,
+                {
+                    "turn_id": turn_id,
+                    "session_id": context.session_id,
+                    "status": "completed",
+                    "delivery_id": delivery_id,
+                },
+            )
+        return turn_id, persisted, created
 
     def begin(self, *, context: CompanionContext, user_message: str) -> str:
         with self._state_lock:

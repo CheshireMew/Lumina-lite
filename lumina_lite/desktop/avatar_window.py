@@ -6,12 +6,14 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPaintEvent, QPixmap
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
-from lumina_lite.companion.events import RuntimeEvent
+from lumina_lite.contracts.events import RuntimeEvent
 from lumina_lite.desktop.avatar_frame_view import AvatarFrameView
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 
 
 class AvatarWindow(QWidget):
+    _PLAYBACK_SURFACE_ID = "avatar-window"
+
     def __init__(
         self,
         *,
@@ -38,7 +40,12 @@ class AvatarWindow(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._frame_view)
-        self._playback.bind_view(self._frame_view, self._placeholder_pixmap)
+        self._playback.register_surface(self._PLAYBACK_SURFACE_ID)
+        self._playback.bind_view(
+            self._frame_view,
+            self._placeholder_pixmap,
+            surface_id=self._PLAYBACK_SURFACE_ID,
+        )
         self._playback.metadata_changed.connect(self._handle_playback_metadata)
 
     def handle_event(self, event: RuntimeEvent) -> None:
@@ -56,6 +63,14 @@ class AvatarWindow(QWidget):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
         if was_visible:
             self.show()
+
+    def showEvent(self, event) -> None:
+        self._playback.set_surface_active(self._PLAYBACK_SURFACE_ID, True)
+        super().showEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._playback.set_surface_active(self._PLAYBACK_SURFACE_ID, False)
+        super().hideEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

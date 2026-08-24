@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +24,8 @@ from lumina_lite.companion.agent_models import (
     CliPermissionQuestion,
     CliRunState,
 )
-from lumina_lite.companion.events import EventBus
 from lumina_lite.config.models import CliProviderConfig
+from lumina_lite.contracts.events import EventBus
 from lumina_lite.subprocess_environment import run_external_process
 
 _CLAUDE_SETTINGS = """{
@@ -72,6 +74,11 @@ class ClaudeCodeBackend(ExternalCliBackendBase):
             auth_mode=auth_mode,
             permission_mode=permission_mode,
         )
+        self._help_probe_lock = threading.RLock()
+        self._help_probe_key: tuple[str, tuple[str, ...]] | None = None
+        self._help_probe_result: tuple[str, ...] | None = None
+        self._help_probe_succeeded = False
+        self._help_probe_deadline = 0.0
         self._prepare_isolated_home()
 
     def _command(self) -> list[str]:
@@ -141,27 +148,49 @@ class ClaudeCodeBackend(ExternalCliBackendBase):
             for option in sorted(CLAUDE_CLI_ARGV_POLICY.owned_options)
             if option in command and option != "--permission-prompt-tool"
         )
-        try:
-            completed = run_external_process(
-                [executable, "--help"],
-                env=self._process_env(),
-                capture_output=True,
-                text=True,
-                timeout=3,
+        cache_key = (executable, required)
+        with self._help_probe_lock:
+            if (
+                self._help_probe_key == cache_key
+                and time.monotonic() < self._help_probe_deadline
+            ):
+                return (
+                    self._help_probe_result
+                    if self._help_probe_succeeded
+                    else None
+                )
+            try:
+                completed = run_external_process(
+                    [executable, "--help"],
+                    env=self._process_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                result = None
+            else:
+                if completed.returncode != 0:
+                    result = None
+                else:
+                    help_text = "\n".join(
+                        part
+                        for part in (
+                            str(completed.stdout or ""),
+                            str(completed.stderr or ""),
+                        )
+                        if part
+                    )
+                    result = tuple(
+                        option for option in required if option not in help_text
+                    )
+            self._help_probe_key = cache_key
+            self._help_probe_result = result
+            self._help_probe_succeeded = result is not None
+            self._help_probe_deadline = time.monotonic() + (
+                30.0 if result is not None else 5.0
             )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if completed.returncode != 0:
-            return None
-        help_text = "\n".join(
-            part
-            for part in (
-                str(completed.stdout or ""),
-                str(completed.stderr or ""),
-            )
-            if part
-        )
-        return tuple(option for option in required if option not in help_text)
+            return result
 
     def _process_env(self) -> dict[str, str]:
         self._prepare_isolated_home()

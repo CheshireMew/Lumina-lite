@@ -12,6 +12,7 @@ from PySide6.QtCore import QEventLoop, QTimer, QUrl
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
 from lumina_lite.config.voice_settings import combine_tts_adjustment
+from lumina_lite.filesystem import file_size_or_zero
 
 MAX_EDGE_AUDIO_BYTES = 64 * 1024 * 1024
 MIN_EDGE_TEMP_FREE_BYTES = 128 * 1024 * 1024
@@ -132,7 +133,7 @@ class EdgeTTSProvider:
                 with suppress(asyncio.CancelledError):
                     await task
                 raise TimeoutError(f"Edge TTS synthesis timed out after {timeout_seconds} seconds.")
-            if _file_size(audio_path) > MAX_EDGE_AUDIO_BYTES:
+            if file_size_or_zero(audio_path) > MAX_EDGE_AUDIO_BYTES:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
@@ -143,7 +144,7 @@ class EdgeTTSProvider:
                 )
             await asyncio.sleep(0.1)
         await task
-        if _file_size(audio_path) > MAX_EDGE_AUDIO_BYTES:
+        if file_size_or_zero(audio_path) > MAX_EDGE_AUDIO_BYTES:
             raise EdgeTTSPlaybackError(
                 "audio_too_large",
                 "Edge TTS synthesis exceeded the "
@@ -256,10 +257,3 @@ def _voice_tuning_for_style(
         combine_tts_adjustment(default_rate or "+0%", rate_offset, "%"),
         combine_tts_adjustment(default_pitch or "+0Hz", pitch_offset, "Hz"),
     )
-
-
-def _file_size(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except OSError:
-        return 0

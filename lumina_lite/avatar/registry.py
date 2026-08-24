@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from lumina_lite.avatar.sprite_player import (
 )
 
 DEFAULT_AVATAR_ID = "yexi"
+MAX_CACHED_AVATAR_RESOLUTIONS = 32
 
 
 class AvatarResolutionError(ValueError):
@@ -56,6 +59,20 @@ class AvatarResolution:
         return bool(self.recovery_reason)
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedAvatarResolution:
+    manifest_identity: tuple[int, int]
+    asset_identity: tuple[tuple[str, int, int], ...]
+    resolution: AvatarResolution
+
+
+_resolution_cache: OrderedDict[
+    tuple[str, str],
+    _CachedAvatarResolution,
+] = OrderedDict()
+_resolution_cache_lock = threading.RLock()
+
+
 def list_avatar_options(root: str | Path | None = None) -> list[AvatarOption]:
     avatars_root = _avatars_root(root)
     if not avatars_root.is_dir():
@@ -65,16 +82,19 @@ def list_avatar_options(root: str | Path | None = None) -> list[AvatarOption]:
     for manifest_path in sorted(avatars_root.glob("*/avatar.json")):
         avatar_id = manifest_path.parent.name
         try:
-            resolution = resolve_registered_avatar(avatar_id, avatars_root)
+            resolved_manifest, manifest = _load_registered_manifest(
+                avatar_id,
+                avatars_root,
+            )
+            if not _has_renderable_asset_path(manifest):
+                continue
         except AvatarResolutionError:
-            continue
-        if resolution.manifest_path is None:
             continue
         options.append(
             AvatarOption(
-                avatar_id=resolution.active_avatar_id,
-                display_name=resolution.display_name,
-                manifest_path=resolution.manifest_path,
+                avatar_id=avatar_id,
+                display_name=manifest.display_name,
+                manifest_path=resolved_manifest,
             )
         )
     return sorted(
@@ -91,6 +111,51 @@ def resolve_registered_avatar(
     root: str | Path | None = None,
 ) -> AvatarResolution:
     avatars_root = _avatars_root(root)
+    resolved_manifest, manifest = _load_registered_manifest(
+        avatar_id,
+        avatars_root,
+    )
+    try:
+        manifest_stat = resolved_manifest.stat()
+    except OSError as exc:
+        raise AvatarResolutionError(
+            avatar_id,
+            "unreadable",
+            f"Avatar manifest cannot be read: {resolved_manifest}",
+        ) from exc
+    manifest_identity = (manifest_stat.st_mtime_ns, manifest_stat.st_size)
+    asset_identity = _asset_identity(manifest)
+    cache_key = (str(avatars_root), avatar_id)
+    with _resolution_cache_lock:
+        cached = _resolution_cache.get(cache_key)
+        if (
+            cached is not None
+            and cached.manifest_identity == manifest_identity
+            and cached.asset_identity == asset_identity
+        ):
+            _resolution_cache.move_to_end(cache_key)
+            return cached.resolution
+    resolution = _validate_resolution(
+        avatar_id,
+        resolved_manifest,
+        manifest,
+    )
+    with _resolution_cache_lock:
+        _resolution_cache[cache_key] = _CachedAvatarResolution(
+            manifest_identity=manifest_identity,
+            asset_identity=asset_identity,
+            resolution=resolution,
+        )
+        _resolution_cache.move_to_end(cache_key)
+        while len(_resolution_cache) > MAX_CACHED_AVATAR_RESOLUTIONS:
+            _resolution_cache.popitem(last=False)
+    return resolution
+
+
+def _load_registered_manifest(
+    avatar_id: str,
+    avatars_root: Path,
+) -> tuple[Path, AvatarManifest]:
     if not _is_avatar_id(avatar_id):
         raise AvatarResolutionError(
             str(avatar_id),
@@ -139,6 +204,14 @@ def resolve_registered_avatar(
             f"Avatar manifest id {manifest.avatar_id!r} does not match "
             f"registry directory {avatar_id!r}: {resolved_manifest}",
         )
+    return resolved_manifest, manifest
+
+
+def _validate_resolution(
+    avatar_id: str,
+    resolved_manifest: Path,
+    manifest: AvatarManifest,
+) -> AvatarResolution:
     try:
         renderable = _validate_renderable_assets(manifest)
     except AvatarAssetLimitError as exc:
@@ -180,6 +253,42 @@ def resolve_registered_avatar(
         display_name=manifest.display_name,
         manifest_path=resolved_manifest,
         manifest=manifest,
+    )
+
+
+def clear_avatar_resolution_cache() -> None:
+    with _resolution_cache_lock:
+        _resolution_cache.clear()
+
+
+def _asset_identity(manifest: AvatarManifest) -> tuple[tuple[str, int, int], ...]:
+    paths = [spec.path for spec in manifest.motions.values()]
+    if manifest.fallback_image is not None:
+        paths.append(manifest.fallback_image)
+    identity: list[tuple[str, int, int]] = []
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            identity.append((str(path), -1, -1))
+        else:
+            identity.append((str(path), stat.st_mtime_ns, stat.st_size))
+    return tuple(identity)
+
+
+def _has_renderable_asset_path(manifest: AvatarManifest) -> bool:
+    fallback = manifest.fallback_image
+    if fallback is not None and fallback.is_file():
+        return True
+    renderable_motions = {
+        spec.name
+        for spec in manifest.motions.values()
+        if motion_frame_paths(spec)
+    }
+    return _motion_chain_reaches_frames(
+        manifest,
+        manifest.default_motion,
+        renderable_motions,
     )
 
 

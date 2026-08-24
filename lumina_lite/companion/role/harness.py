@@ -5,8 +5,6 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from lumina_lite.companion.context import CompanionContext
-from lumina_lite.companion.context_pack import ContextMessage, ContextPack
 from lumina_lite.companion.role.context_builder import (
     build_role_context_pack,
     estimate_context_pack_tokens,
@@ -33,10 +31,16 @@ from lumina_lite.companion.role.models import (
     UserNeed,
 )
 from lumina_lite.companion.role.state_store import RoleStateStore
+from lumina_lite.contracts.context import CompanionContext
+from lumina_lite.contracts.context_pack import ContextMessage, ContextPack
+from lumina_lite.contracts.providers import ProviderRequestError
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.memory.scope import workspace_scope_key
+from lumina_lite.providers.llm_scheduler import (
+    LLMRequestCancelled,
+    LLMRequestClass,
+)
 from lumina_lite.providers.registry import ProviderRegistry
-from lumina_lite.providers.types import ProviderRequestError
 
 logger = logging.getLogger("lumina_lite.role_harness")
 
@@ -105,19 +109,20 @@ class RoleHarness:
         on_context_pack: Callable[[ContextPack], None] | None = None,
     ) -> ConversationTurnEnvelope:
         state = self._state.read()
-        evidence = self._evidence.evidence_for(user_message)
-        memory_controls = self._memory.role_memory_controls(
-            workspace_root=self._workspace_root,
-        )
-        conversation = self._evidence.conversation()
+        with self._memory.read_snapshot():
+            evidence = self._evidence.evidence_for(user_message)
+            memory_controls = self._memory.role_memory_controls(
+                workspace_root=self._workspace_root,
+            )
+            conversation = self._evidence.conversation()
+            task_context_sources = {
+                "current_message": user_message,
+                **self._memory.task_execution_context_sources(
+                    workspace_root=self._workspace_root,
+                ),
+            }
         conversation_sources = _conversation_sources(conversation)
         runtime = dict(runtime_facts or {})
-        task_context_sources = {
-            "current_message": user_message,
-            **self._memory.task_execution_context_sources(
-                workspace_root=self._workspace_root,
-            ),
-        }
         role_context: dict[str, object] = {
             "identity": {
                 "companion_name": self._display_name,
@@ -215,7 +220,16 @@ class RoleHarness:
             envelope: ConversationTurnEnvelope | None = None
             retry_error = ""
             forbidden_speech_terms = _runtime_artifact_terms(runtime)
-            with self._providers.llm_lock:
+            request_class = (
+                LLMRequestClass.TASK_RESULT
+                if forced_act is DialogueAct.TASK_RESULT
+                else LLMRequestClass.FOREGROUND
+            )
+            with self._providers.llm_scheduler.request(
+                request_class,
+                provider,
+                should_stop=should_stop,
+            ):
                 for attempt in range(2):
                     attempt_pack = (
                         pack
@@ -284,6 +298,8 @@ class RoleHarness:
                     break
             if envelope is None:
                 raise TurnEnvelopeError("turn_not_json")
+        except LLMRequestCancelled:
+            return fallback_envelope
         except (TypeError, ValueError) as exc:
             logger.exception("Conversation turn failed validation; using turn fallback")
             return _fallback_envelope(

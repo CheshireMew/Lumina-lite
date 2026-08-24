@@ -1,20 +1,21 @@
 from __future__ import annotations
 
-import threading
+import importlib.util
+import os
 from collections.abc import Mapping
+from pathlib import Path
 
 from lumina_lite.config.ai_connections import resolve_chat_connection
 from lumina_lite.config.chat_availability import resolve_chat_availability
 from lumina_lite.config.models import AppConfig
+from lumina_lite.contracts.providers import LLMProvider, STTProvider, TTSProvider
+from lumina_lite.providers.lazy import LazySTTProvider, LazyTTSProvider
 from lumina_lite.providers.llm.echo import EchoLLMProvider
 from lumina_lite.providers.llm.openai_compatible import OpenAICompatibleLLMProvider
 from lumina_lite.providers.llm.unavailable import UnavailableLLMProvider
+from lumina_lite.providers.llm_scheduler import LLMRequestScheduler
 from lumina_lite.providers.stt.none import NoneSTTProvider
-from lumina_lite.providers.stt.sensevoice import SenseVoiceSTTProvider
-from lumina_lite.providers.tts.edge import EdgeTTSProvider
 from lumina_lite.providers.tts.none import NoneTTSProvider
-from lumina_lite.providers.tts.sapi import SapiTTSProvider
-from lumina_lite.providers.types import LLMProvider, STTProvider, TTSProvider
 
 
 class ProviderRegistry:
@@ -26,7 +27,7 @@ class ProviderRegistry:
     ) -> None:
         self._config = config
         self._provider_errors: dict[str, str] = {}
-        self.llm_lock = threading.RLock()
+        self.llm_scheduler = LLMRequestScheduler()
         self.chat_connection = resolve_chat_connection(
             config.ai,
             environment=environment,
@@ -65,10 +66,10 @@ class ProviderRegistry:
         )
 
         if replace_llm:
-            registry.llm_lock = threading.RLock()
+            registry.llm_scheduler = LLMRequestScheduler()
             registry.llm = registry._create_llm()
         else:
-            registry.llm_lock = current.llm_lock
+            registry.llm_scheduler = current.llm_scheduler
             registry.llm = current.llm
             registry._copy_provider_error(current, "llm")
 
@@ -110,9 +111,13 @@ class ProviderRegistry:
             return NoneSTTProvider()
         if provider_id == "sensevoice":
             providers = self._config.providers
-            return SenseVoiceSTTProvider(
-                model_dir=providers.stt_model_dir,
-                device=providers.stt_device,
+            return LazySTTProvider(
+                provider_id="sensevoice",
+                availability=_sensevoice_availability,
+                factory=lambda: _create_sensevoice_provider(
+                    model_dir=providers.stt_model_dir,
+                    device=providers.stt_device,
+                ),
             )
         self._provider_errors["stt"] = f"Unsupported STT provider: {provider_id}"
         return NoneSTTProvider()
@@ -122,14 +127,23 @@ class ProviderRegistry:
             return NoneTTSProvider()
         if provider_id == "edge":
             providers = self._config.providers
-            return EdgeTTSProvider(
-                voice=providers.tts_voice,
-                rate=providers.tts_rate,
-                pitch=providers.tts_pitch,
-                temp_root=self._config.app.data_dir / "cache" / "tts",
+            return LazyTTSProvider(
+                provider_id="edge",
+                availability=_edge_tts_availability,
+                factory=lambda: _create_edge_tts_provider(
+                    voice=providers.tts_voice,
+                    rate=providers.tts_rate,
+                    pitch=providers.tts_pitch,
+                    temp_root=self._config.app.data_dir / "cache" / "tts",
+                ),
             )
         if provider_id == "sapi":
-            return SapiTTSProvider(voice=self._config.providers.tts_voice)
+            voice = self._config.providers.tts_voice
+            return LazyTTSProvider(
+                provider_id="sapi",
+                availability=_sapi_availability,
+                factory=lambda: _create_sapi_provider(voice=voice),
+            )
         self._provider_errors["tts"] = f"Unsupported TTS provider: {provider_id}"
         return NoneTTSProvider()
 
@@ -161,3 +175,68 @@ class ProviderRegistry:
                 "reason_code": "",
             },
         }
+
+
+def _module_available(module_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
+
+
+def _sensevoice_availability() -> tuple[bool, str]:
+    missing = [
+        name
+        for name in ("numpy", "sherpa_onnx")
+        if not _module_available(name)
+    ]
+    if missing:
+        return False, "缺少 STT 依赖：" + ", ".join(missing)
+    return True, ""
+
+
+def _edge_tts_availability() -> tuple[bool, str]:
+    if not _module_available("edge_tts"):
+        return False, "缺少 Edge TTS 依赖：edge-tts"
+    if os.name != "nt":
+        return False, "Edge TTS playback is currently wired for Windows."
+    return True, ""
+
+
+def _sapi_availability() -> tuple[bool, str]:
+    if os.name != "nt":
+        return False, "Windows SAPI TTS is only available on Windows."
+    return True, ""
+
+
+def _create_sensevoice_provider(
+    *,
+    model_dir: str | Path,
+    device: str,
+) -> STTProvider:
+    from lumina_lite.providers.stt.sensevoice import SenseVoiceSTTProvider
+
+    return SenseVoiceSTTProvider(model_dir=model_dir, device=device)
+
+
+def _create_edge_tts_provider(
+    *,
+    voice: str,
+    rate: str,
+    pitch: str,
+    temp_root: str | Path | None,
+) -> TTSProvider:
+    from lumina_lite.providers.tts.edge import EdgeTTSProvider
+
+    return EdgeTTSProvider(
+        voice=voice,
+        rate=rate,
+        pitch=pitch,
+        temp_root=temp_root,
+    )
+
+
+def _create_sapi_provider(*, voice: str) -> TTSProvider:
+    from lumina_lite.providers.tts.sapi import SapiTTSProvider
+
+    return SapiTTSProvider(voice=voice)

@@ -46,7 +46,7 @@ Surface {
                 }
                 IconButton {
                     glyph: "\uE81C"
-                    label: bridge.system.tr("history.button")
+                    label: I18n.tr("history.button")
                     buttonSize: 40
                     onClicked: root.requestHistory()
                 }
@@ -100,7 +100,7 @@ Surface {
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.top: parent.top
                 anchors.topMargin: 8
-                text: bridge.system.tr(
+                text: I18n.tr(
                     bridge.conversation.viewingHistory
                         ? "history.load_earlier_date"
                         : "history.load_earlier"
@@ -115,7 +115,7 @@ Surface {
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: 8
-                text: bridge.system.tr("history.return_latest")
+                text: I18n.tr("history.return_latest")
                 subtle: true
                 implicitHeight: 34
                 onClicked: {
@@ -174,7 +174,7 @@ Surface {
                             spacing: 3
                             Text {
                                 Layout.fillWidth: true
-                                text: modelData.goal || bridge.system.tr("main.agent_task.title")
+                                text: modelData.goal || I18n.tr("main.agent_task.title")
                                 color: Theme.text
                                 elide: Text.ElideRight
                                 font.family: Theme.font
@@ -198,7 +198,7 @@ Surface {
                             objectName: "showActiveAgentTaskDetailButton"
                             property string taskId: modelData.task_id || ""
                             glyph: "\uE946"
-                            label: bridge.system.tr("main.agent_task.details")
+                            label: I18n.tr("main.agent_task.details")
                             onClicked: bridge.agent.showAgentTaskDetail(taskId)
                         }
 
@@ -207,7 +207,7 @@ Surface {
                             property string taskId: modelData.task_id || ""
                             visible: Boolean(modelData.can_cancel)
                             glyph: "\uE71A"
-                            label: bridge.system.tr("main.agent_task.cancel")
+                            label: I18n.tr("main.agent_task.cancel")
                             accentColor: Theme.danger
                             onClicked: bridge.agent.cancelAgentTask(taskId)
                         }
@@ -235,7 +235,7 @@ Surface {
                     Layout.fillWidth: true
                     Text {
                         Layout.fillWidth: true
-                        text: bridge.system.tr("main.agent_task.details")
+                        text: I18n.tr("main.agent_task.details")
                         color: Theme.text
                         font.family: Theme.font
                         font.pixelSize: 13
@@ -243,7 +243,7 @@ Surface {
                     }
                     IconButton {
                         glyph: "\uE711"
-                        label: bridge.system.tr("main.agent_task.details_close")
+                        label: I18n.tr("main.agent_task.details_close")
                         onClicked: bridge.agent.closeAgentTaskDetail()
                     }
                 }
@@ -271,13 +271,13 @@ Surface {
                     TextField {
                         id: taskRevisionInput
                         Layout.fillWidth: true
-                        placeholderText: bridge.system.tr(
+                        placeholderText: I18n.tr(
                             "main.agent_task.details_revision_placeholder"
                         )
                         color: Theme.text
                     }
                     PrimaryButton {
-                        text: bridge.system.tr(
+                        text: I18n.tr(
                             "main.agent_task.details_revision_submit"
                         )
                         enabled: taskRevisionInput.text.trim().length > 0
@@ -314,9 +314,9 @@ Surface {
                     Layout.preferredHeight: 32
                     Text {
                         Layout.fillWidth: true
-                        text: bridge.system.tr("main.agent_task.history")
+                        text: I18n.tr("main.agent_task.history")
                               + (bridge.agent.agentTaskHistoryLoading
-                                 ? " · " + bridge.system.tr("common.loading")
+                                 ? " · " + I18n.tr("common.loading")
                                  : "")
                         color: Theme.textMuted
                         font.family: Theme.font
@@ -355,7 +355,7 @@ Surface {
                             spacing: 2
                             Text {
                                 Layout.fillWidth: true
-                                text: modelData.goal || bridge.system.tr("main.agent_task.title")
+                                text: modelData.goal || I18n.tr("main.agent_task.title")
                                 color: Theme.text
                                 elide: Text.ElideRight
                                 font.family: Theme.font
@@ -376,14 +376,14 @@ Surface {
                         }
                         IconButton {
                             glyph: "\uE946"
-                            label: bridge.system.tr("main.agent_task.details")
+                            label: I18n.tr("main.agent_task.details")
                             onClicked: bridge.agent.showAgentTaskDetail(
                                            modelData.task_id || "")
                         }
                         IconButton {
                             visible: modelData.status === "interrupted"
                             glyph: "\uE72C"
-                            label: bridge.system.tr("main.agent_task.retry")
+                            label: I18n.tr("main.agent_task.retry")
                             onClicked: bridge.agent.retryAgentTask(modelData.task_id || "")
                         }
                     }
@@ -412,10 +412,10 @@ Surface {
                     objectName: "messageComposer"
                     property int characterCount: bridge.conversation.messageCharacterCount(text)
                     property bool overCharacterLimit: characterCount > bridge.conversation.messageCharacterLimit
-                    Accessible.name: bridge.system.tr("main.message_input")
+                    Accessible.name: I18n.tr("main.message_input")
                     Accessible.role: Accessible.EditableText
                     Accessible.description: overCharacterLimit
-                                            ? bridge.system.trv(
+                                            ? I18n.trv(
                                                   "main.message_too_long",
                                                   {"limit": bridge.conversation.messageCharacterLimit}
                                               )
@@ -425,7 +425,7 @@ Surface {
                     Layout.maximumHeight: 112
                     enabled: bridge.conversation.chatAvailable
                     placeholderText: bridge.conversation.chatAvailable
-                                     ? bridge.system.trv("main.input.placeholder", {"display_name": bridge.avatar.characterName})
+                                     ? I18n.trv("main.input.placeholder", {"display_name": bridge.avatar.characterName})
                                      : bridge.conversation.chatUnavailableText
                     color: Theme.text
                     placeholderTextColor: Theme.textFaint
@@ -479,7 +479,7 @@ Surface {
                 IconButton {
                     visible: !bridge.conversation.chatAvailable
                     glyph: "\uE968"
-                    label: bridge.system.tr("main.ai_connections")
+                    label: I18n.tr("main.ai_connections")
                     accentColor: Theme.mint
                     onClicked: root.requestConnections()
                 }
@@ -487,9 +487,9 @@ Surface {
                     glyph: bridge.conversation.attachmentBusy ? "\uE711" : "\uE722"
                     label: bridge.conversation.attachmentBusy
                            ? (bridge.conversation.attachmentCancelling
-                              ? bridge.system.tr("main.attach_cancelling")
-                              : bridge.system.tr("main.attach_cancel"))
-                           : bridge.system.tr("main.attach_files")
+                              ? I18n.tr("main.attach_cancelling")
+                              : I18n.tr("main.attach_cancel"))
+                           : I18n.tr("main.attach_files")
                     enabled: bridge.conversation.attachmentBusy
                              ? !bridge.conversation.attachmentCancelling
                              : (bridge.agent.agentMode && !bridge.conversation.turnRunning)
@@ -503,7 +503,7 @@ Surface {
                 }
                 IconButton {
                     glyph: bridge.conversation.voiceActive ? "\uE765" : "\uE720"
-                    label: bridge.system.tr("main.voice.input")
+                    label: I18n.tr("main.voice.input")
                     selected: bridge.conversation.voiceActive
                     accentColor: Theme.mint
                     onClicked: bridge.conversation.toggleVoice()
@@ -511,14 +511,14 @@ Surface {
                 IconButton {
                     visible: bridge.conversation.speechActive
                     glyph: "\uE71A"
-                    label: bridge.system.tr("main.stop_speech")
+                    label: I18n.tr("main.stop_speech")
                     accentColor: Theme.danger
                     onClicked: bridge.conversation.stopSpeech()
                 }
                 IconButton {
                     visible: bridge.conversation.turnRunning
                     glyph: "\uE71A"
-                    label: bridge.system.tr("main.interrupt")
+                    label: I18n.tr("main.interrupt")
                     accentColor: Theme.danger
                     onClicked: bridge.conversation.interruptTurn()
                 }
@@ -526,7 +526,7 @@ Surface {
                     objectName: "sendMessageButton"
                     visible: !bridge.conversation.turnRunning
                     glyph: "\uE724"
-                    text: bridge.system.tr("main.send")
+                    text: I18n.tr("main.send")
                     enabled: bridge.conversation.chatAvailable
                              && input.characterCount > 0
                              && !input.overCharacterLimit

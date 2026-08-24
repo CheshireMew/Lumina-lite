@@ -12,7 +12,6 @@ from lumina_lite.companion.agent_account import AgentAccountStatus
 from lumina_lite.companion.agent_models import AgentExecutionRequest
 from lumina_lite.companion.agent_results import AgentArtifact, AgentTaskResult
 from lumina_lite.companion.agent_verification import expected_file_output_paths
-from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.lumina_cli_client import (
     LuminaCliClient,
     LuminaCliRpcError,
@@ -24,6 +23,7 @@ from lumina_lite.config.lumina_cli_runtime import (
     lumina_cli_runtime_files,
 )
 from lumina_lite.config.models import CliProviderConfig
+from lumina_lite.contracts.events import EventBus, EventType
 
 LUMINA_CLI_ENGINE = "lumina_cli"
 

@@ -7,13 +7,13 @@ from typing import Any
 from uuid import uuid4
 
 from lumina_lite.avatar.avatar_director import AvatarDirector
-from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.speech_pipeline import (
     clean_spoken_text,
     estimate_speech_duration_ms,
     should_ignore_stt_text,
     speech_chunks,
 )
+from lumina_lite.contracts.events import EventBus, EventType, publish_runtime_error
 from lumina_lite.observability import (
     ObservabilityContext,
     current_observability_context,
@@ -151,14 +151,16 @@ class SpeechRuntime:
                 return ""
             available = TTS_QUEUE_MAX_CHUNKS - self._tts_queue.qsize()
             if len(chunks) > available:
-                self._events.publish(
-                    EventType.RUNTIME_ERROR,
-                    {
-                        "kind": "tts_queue_full",
+                publish_runtime_error(
+                    self._events,
+                    kind="tts_queue_full",
+                    scope="speech",
+                    operation_id=f"tts-{generation}",
+                    message="语音队列繁忙，本次朗读已跳过。",
+                    details={
                         "reason_code": "queue_full",
                         "queued_chunks": self._tts_queue.qsize(),
                         "rejected_chunks": len(chunks),
-                        "message": "语音队列繁忙，本次朗读已跳过。",
                     },
                 )
                 return ""
@@ -242,8 +244,12 @@ class SpeechRuntime:
                 type(exc).__name__,
                 exc_info=(type(exc), exc, exc.__traceback__),
             )
-            self._events.publish(
-                EventType.RUNTIME_ERROR, {"message": f"STT failed: {exc}"}
+            publish_runtime_error(
+                self._events,
+                kind="stt_failed",
+                scope="speech",
+                operation_id="stt-capture",
+                message=f"STT failed: {exc}",
             )
             raise
 
@@ -332,13 +338,15 @@ class SpeechRuntime:
                 type(exc).__name__,
                 exc_info=(type(exc), exc, exc.__traceback__),
             )
-            self._events.publish(
-                EventType.RUNTIME_ERROR,
-                {
-                    "kind": "tts_failed",
+            publish_runtime_error(
+                self._events,
+                kind="tts_failed",
+                scope="speech",
+                operation_id=f"tts-{generation}",
+                message=f"TTS failed to start: {exc}",
+                details={
                     "reason_code": "start_failed",
                     "provider": tts.provider_id,
-                    "message": f"TTS failed to start: {exc}",
                 },
             )
             self._publish_tts_finished(
@@ -394,13 +402,15 @@ class SpeechRuntime:
                         failure.__traceback__,
                     ),
                 )
-                self._events.publish(
-                    EventType.RUNTIME_ERROR,
-                    {
-                        "kind": "tts_failed",
+                publish_runtime_error(
+                    self._events,
+                    kind="tts_failed",
+                    scope="speech",
+                    operation_id=f"tts-{generation}",
+                    message=f"TTS failed: {failure}",
+                    details={
                         "reason_code": reason_code,
                         "provider": tts.provider_id,
-                        "message": f"TTS failed: {failure}",
                     },
                 )
             else:

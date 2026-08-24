@@ -23,10 +23,15 @@ from lumina_lite.companion.agent_task_contract import (
     task_plan_revision,
     task_sources,
 )
+from lumina_lite.companion.agent_task_read_model import (
+    format_session_resume_hint,
+    format_task_prompt_context,
+    wait_until_idle,
+)
 from lumina_lite.companion.agent_task_store import same_workspace
-from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.lumina_cli_protocol import task_brief_from_wire
 from lumina_lite.companion.task_page import AgentTaskPage, build_agent_task_page
+from lumina_lite.contracts.events import EventBus, EventType
 from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
 
 
@@ -269,46 +274,15 @@ class LuminaCliTaskManager:
 
     def prompt_context(self, *, workspace_root: str) -> str:
         snapshots = self.active_snapshots(workspace_root=workspace_root)
-        if not snapshots:
-            return "当前没有正在执行、排队或等待客户端的后台任务。"
-        lines = [
-            "当前后台任务（唯一真源是 Lumina CLI 后台服务）："
-        ]
-        for item in snapshots:
-            lines.extend(
-                (
-                    f"- task_id: {item['task_id']}",
-                    f"  goal: {item['goal']}",
-                    f"  status: {item['status']}",
-                    f"  phase_code: {item['phase_code']}",
-                    f"  detail: {item['detail']}",
-                    f"  elapsed_seconds: {item['elapsed_seconds']}",
-                )
-            )
-            if item.get("permission_question_id"):
-                lines.append(
-                    "  permission_question_id: "
-                    f"{item['permission_question_id']}"
-                )
-                raw_options = item.get("permission_options")
-                permission_options = (
-                    raw_options if isinstance(raw_options, list) else []
-                )
-                lines.append(
-                    "  permission_options: "
-                    + ", ".join(
-                        str(value)
-                        for value in permission_options
-                    )
-                )
-        return "\n".join(lines)
+        return format_task_prompt_context(
+            snapshots,
+            heading="当前后台任务（唯一真源是 Lumina CLI 后台服务）：",
+            empty_text="当前没有正在执行、排队或等待客户端的后台任务。",
+        )
 
     def session_resume_hint(self, *, workspace_root: str) -> str:
         active = self.active_snapshots(workspace_root=workspace_root)
-        if not active:
-            return ""
-        item = active[0]
-        return f"{item['goal']}（{item['status']}：{item['phase_code']}）"
+        return format_session_resume_hint(active)
 
     def commit_finalization(
         self,
@@ -322,8 +296,8 @@ class LuminaCliTaskManager:
             ):
                 return False
             self._presentation_claimed.add(task_id)
-        commit()
         try:
+            commit()
             self._backend.client.request(
                 "task.acknowledge",
                 {"id": task_id},
@@ -331,23 +305,23 @@ class LuminaCliTaskManager:
         except Exception:
             # The result remains unacknowledged in the daemon and will be
             # offered again after reconnect instead of being silently lost.
+            with self._lock:
+                self._presentation_claimed.discard(task_id)
             return False
+        with self._lock:
+            self._presentation_claimed.discard(task_id)
         return True
 
     def wait_for_idle(self, timeout: float | None = None) -> bool:
-        deadline = None if timeout is None else time.monotonic() + max(
-            0.0, timeout
+        return wait_until_idle(
+            self._condition,
+            lambda: bool(
+                self._threads
+                or self._reservations
+                or self._projection_running_locked()
+            ),
+            timeout,
         )
-        with self._condition:
-            while self._threads or self._reservations or self._projection_running_locked():
-                if deadline is None:
-                    self._condition.wait()
-                    continue
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                self._condition.wait(remaining)
-            return True
 
     def can_reconfigure(self) -> bool:
         with self._condition:
@@ -414,6 +388,7 @@ class LuminaCliTaskManager:
                     ],
                 )
             if not result.interrupted and not self._shutdown:
+                work.prepare_result(result)
                 work.on_finished(result)
         finally:
             with self._condition:

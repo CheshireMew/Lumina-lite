@@ -9,11 +9,6 @@ from typing import Any
 from uuid import uuid4
 
 from lumina_lite.avatar.avatar_director import AvatarDirector
-from lumina_lite.companion.agent_backend_lumina import LuminaCliBackend
-from lumina_lite.companion.agent_control import (
-    append_agent_artifact_links,
-    format_agent_companion_fallback,
-)
 from lumina_lite.companion.agent_models import AgentExecutionRequest
 from lumina_lite.companion.agent_results import (
     AgentTaskResult,
@@ -28,48 +23,47 @@ from lumina_lite.companion.agent_task_contract import (
     task_plan_revision,
     task_sources,
 )
-from lumina_lite.companion.agent_task_manager import AgentTaskManager
 from lumina_lite.companion.agent_task_store import AgentTaskStore, same_workspace
-from lumina_lite.companion.context import CompanionContext
+from lumina_lite.companion.background_result_presenter import (
+    BackgroundTaskResultPresenter,
+)
+from lumina_lite.companion.background_task_managers import (
+    BackgroundTaskManagerLifecycle,
+)
 from lumina_lite.companion.conversation_publisher import ConversationPublisher
-from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.lumina_cli_protocol import task_brief_from_wire
-from lumina_lite.companion.lumina_cli_task_manager import LuminaCliTaskManager
 from lumina_lite.companion.role import (
     ConversationTurnEnvelope,
-    DialogueAct,
-    ResponseMode,
-    TurnRoute,
-    UserNeed,
-)
-from lumina_lite.companion.role.contracts import TASK_RESULT_EVENT_MESSAGE
-from lumina_lite.companion.role.models import (
-    GroundedClaim,
-    GroundingKind,
-    TurnGrounding,
 )
 from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
 from lumina_lite.companion.speech_pipeline import tts_style_for_affect
 from lumina_lite.companion.speech_runtime import SpeechRuntime
 from lumina_lite.companion.task_brief import TaskBrief
 from lumina_lite.companion.task_page import AgentTaskPage
+from lumina_lite.companion.task_result_publication import (
+    TaskResultPublicationService,
+    TaskResultPublicationStore,
+    result_delivery_id,
+)
 from lumina_lite.companion.turn_support import (
-    TaskResultDisplaySummary,
-    build_task_result_display_summary,
     message_event_context,
-    motion_for_role_affect,
     new_message_id,
     publish_assistant_finished,
     role_history_metadata,
-    task_result_history_metadata,
-    task_result_role_facts,
+)
+from lumina_lite.contracts.context import CompanionContext
+from lumina_lite.contracts.events import (
+    EventBus,
+    EventType,
+    TurnStatusMessageCode,
+    publish_runtime_error,
 )
 from lumina_lite.observability import (
     current_observability_context,
     new_trace_id,
-    new_turn_id,
     observability_scope,
 )
+from lumina_lite.providers.llm_scheduler import LLMRequestClass
 from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
 
 logger = logging.getLogger("lumina_lite.runtime.background_agent")
@@ -105,81 +99,92 @@ class BackgroundAgentCoordinator:
         self._events = events
         self._services = services
         self._speech = speech
-        self._avatar = avatar
         self._session_id = session_id
         self._shutdown_event = shutdown_event
-        self._context_factory = context_factory
         self._schedule_conversation_curation = schedule_conversation_curation
         self._conversation = conversation
-        self._task_store = task_store
-        self._task_manager_lock = threading.RLock()
-        self._tasks: AgentTaskManagerPort
-        self._tasks = self.prepare_task_manager(services().agent_runtime)
-        self.activate_task_manager(self._tasks)
+        self._result_publications = TaskResultPublicationService(
+            store=TaskResultPublicationStore(task_store.root),
+            turns=lambda: self._services().turns,
+            events=events,
+            schedule_curation=schedule_conversation_curation,
+            queue_speech=lambda text, style: self._speech.queue_speech(
+                text,
+                self._speech.current_tts_generation(),
+                style,
+            ),
+        )
+        self._result_presenter = BackgroundTaskResultPresenter(
+            services=services,
+            avatar=avatar,
+            context_factory=context_factory,
+            conversation=conversation,
+            publications=self._result_publications,
+        )
+        self._task_managers = BackgroundTaskManagerLifecycle(
+            events=events,
+            store=task_store,
+            agent_runtime=services().agent_runtime,
+            cancel_active_execution=self._cancel_active_execution,
+            adopt_projected_tasks=self._adopt_projected_tasks,
+        )
+        self._recover_result_publications()
+
+    @property
+    def _tasks(self) -> AgentTaskManagerPort:
+        return self._task_managers.current
 
     def prepare_task_manager(
         self,
         agent_runtime: AgentRuntimeService,
     ) -> AgentTaskManagerPort:
-        if agent_runtime.owns_task_truth:
-            backend = agent_runtime.backend
-            if not isinstance(backend, LuminaCliBackend):
-                raise TypeError(
-                    "Agent backend claims task ownership without a Lumina CLI client."
-                )
-            return LuminaCliTaskManager(
-                events=self._events,
-                backend=backend,
-            )
-        return AgentTaskManager(
-            events=self._events,
-            cancel_active_execution=self._cancel_active_execution,
-            store=self._task_store,
-        )
+        return self._task_managers.prepare(agent_runtime)
 
     def activate_task_manager(
         self,
         manager: AgentTaskManagerPort,
     ) -> None:
-        manager.activate_projection(
-            lambda context, records: self._adopt_projected_tasks(
-                context,
-                manager,
-                records,
-            )
-        )
+        self._task_managers.activate(manager)
+
+    def _recover_result_publications(self) -> None:
+        for publication in self._result_publications.store.pending():
+            try:
+                committed = self._tasks.commit_finalization(
+                    publication.task_id,
+                    partial(
+                        self._result_publications.publish,
+                        publication.delivery_id,
+                    ),
+                )
+                if committed:
+                    self._result_publications.store.advance(
+                        publication.delivery_id,
+                        "acknowledged",
+                    )
+            except Exception:
+                logger.exception(
+                    "TASK RESULT PUBLICATION RECOVERY FAILED | task_id=%s delivery_id=%s",
+                    publication.task_id,
+                    publication.delivery_id,
+                )
 
     def replace_task_manager(
         self,
         manager: AgentTaskManagerPort,
     ) -> AgentTaskManagerPort:
-        with self._task_manager_lock:
-            previous = self._tasks
-            self._tasks = manager
-        try:
-            self.activate_task_manager(manager)
-        except Exception:
-            with self._task_manager_lock:
-                if self._tasks is manager:
-                    self._tasks = previous
-            raise
-        return previous
+        return self._task_managers.replace(manager)
 
     def dispose_task_manager(
         self,
         manager: AgentTaskManagerPort,
     ) -> None:
-        manager.request_shutdown()
+        self._task_managers.dispose(manager)
 
     def can_reconfigure(self) -> bool:
-        with self._task_manager_lock:
-            manager = self._tasks
-        return manager.can_reconfigure()
+        return self._tasks.can_reconfigure()
 
     def request_shutdown(self) -> None:
-        with self._task_manager_lock:
-            manager = self._tasks
-        manager.request_shutdown()
+        self._tasks.request_shutdown()
 
     def wait_for_shutdown(self, deadline: ShutdownDeadline) -> ShutdownReport:
         return self._tasks.wait_for_shutdown(deadline)
@@ -219,17 +224,16 @@ class BackgroundAgentCoordinator:
             for item in records
             if isinstance(item, dict) and str(item.get("file") or "")
         ]
-        self._events.publish(
-            EventType.RUNTIME_ERROR,
-            {
-                "kind": "agent_task_storage_corrupt",
-                "message": (
-                    "有部分后台任务记录已损坏。原文件已保留，应用不会覆盖；"
-                    "修复前这些记录不会出现在任务历史中。"
-                ),
-                "files": files,
-                "count": len(records),
-            },
+        publish_runtime_error(
+            self._events,
+            kind="agent_task_storage_corrupt",
+            scope="agent_task_store",
+            operation_id="startup_recovery",
+            message=(
+                "有部分后台任务记录已损坏。原文件已保留，应用不会覆盖；"
+                "修复前这些记录不会出现在任务历史中。"
+            ),
+            details={"files": files, "count": len(records)},
         )
 
     def retry(self, task_id: str) -> str:
@@ -290,7 +294,7 @@ class BackgroundAgentCoordinator:
     def _cancel_active_execution(self) -> bool:
         services = self._services()
         agent_cancelled = services.agent_runtime.cancel()
-        services.providers.llm.stop()
+        services.providers.llm_scheduler.cancel(LLMRequestClass.TASK_RESULT)
         return agent_cancelled
 
     def start_task(
@@ -340,7 +344,10 @@ class BackgroundAgentCoordinator:
             )
         self._events.publish(
             EventType.TURN_STATUS,
-            {"status": "idle", "message": "任务已接收"},
+            {
+                "status": "idle",
+                "message_code": TurnStatusMessageCode.TASK_ACCEPTED.value,
+            },
         )
         return resolved_task_id
 
@@ -449,6 +456,10 @@ class BackgroundAgentCoordinator:
             task_id=request.task_id,
             goal=task_brief.goal,
             runner=lambda: self._execute(request),
+            prepare_result=lambda result: self._result_presenter.stage(
+                request,
+                result,
+            ),
             on_finished=lambda result: self._finish(request, result),
             retry_of=retry_of,
             origin_turn_id=request.origin_turn_id,
@@ -516,6 +527,7 @@ class BackgroundAgentCoordinator:
                     request,
                     context.run_existing,
                 ),
+                prepare_result=partial(self._result_presenter.stage, request),
                 on_finished=partial(
                     self._finish,
                     request,
@@ -633,167 +645,39 @@ class BackgroundAgentCoordinator:
                 request.task_id
             )
 
-        if task_result.interrupted or should_stop():
+        if task_result.interrupted:
             return
+        revision, _instruction = task_plan_revision(request.task_brief.to_dict())
+        delivery_id = result_delivery_id(request.task_id, revision)
+        staged = self._result_publications.store.get(delivery_id)
+        if staged is None:
+            staged = self._result_presenter.stage(request, task_result)
         with observability_scope(
             trace_id=new_trace_id("trace_agent_result"),
             parent_trace_id=request.parent_trace_id,
             session_id=self._session_id,
-            turn_id=new_turn_id(),
+            turn_id=staged.turn_id,
             task_id=request.task_id,
             operation="agent_task_result",
         ):
-            if not same_workspace(self._workspace_root(), request.workspace_root):
-                return
-            context = self._context_factory()
-            result_summary = build_task_result_display_summary(
-                task_result,
-                request.task_brief,
-            )
-            assistant_message, role_envelope = self._companion_reply(
-                context,
-                task_result,
-                result_summary,
-                should_stop=should_stop,
-            )
-            if should_stop() or not same_workspace(
-                context.workspace_root,
-                request.workspace_root,
+            if not should_stop() and same_workspace(
+                self._workspace_root(), request.workspace_root
             ):
-                return
-            display_message = append_agent_artifact_links(
-                assistant_message,
-                result_summary,
-            )
-
-            def commit_result() -> None:
-                message_id = new_message_id()
-                message_context = message_event_context(
-                    message_id=message_id,
-                    phase="task_result",
-                    task_id=request.task_id,
+                staged = self._result_presenter.enrich(
+                    staged,
+                    request,
+                    task_result,
+                    should_stop=should_stop,
                 )
-                turns = self._services().turns
-                turns.begin(context, "")
-                try:
-                    if not turns.complete(
-                        context,
-                        display_message,
-                        role_metadata={
-                            **role_history_metadata(role_envelope),
-                            **task_result_history_metadata(
-                                result_summary,
-                            ),
-                        },
-                    ):
-                        raise RuntimeError(
-                            f"turn_not_pending:{context.turn_id}"
-                        )
-                except Exception as exc:
-                    turns.fail(
-                        context,
-                        kind="agent_result_persistence",
-                        detail=str(exc).strip() or type(exc).__name__,
-                        exception_type=type(exc).__name__,
-                    )
-                    raise
-                self._schedule_conversation_curation()
-                self._events.publish(
-                    EventType.ASSISTANT_MESSAGE_STARTED,
-                    message_context,
-                )
-                self._events.publish(
-                    EventType.ASSISTANT_MESSAGE_DELTA,
-                    {**message_context, "content": display_message},
-                )
-                publish_assistant_finished(
-                    self._events,
-                    text=display_message,
-                    task_result_summary=result_summary,
-                    phase="task_result",
-                    task_id=request.task_id,
-                    message_id=message_id,
-                )
-                self._speech.queue_speech(
-                    assistant_message,
-                    self._speech.current_tts_generation(),
-                    tts_style_for_affect(role_envelope.affect),
-                )
-
-            self._tasks.commit_finalization(request.task_id, commit_result)
-
-    def _companion_reply(
-        self,
-        context: CompanionContext,
-        task_result: AgentTaskResult,
-        result_summary: TaskResultDisplaySummary,
-        *,
-        should_stop: Callable[[], bool],
-    ) -> tuple[str, ConversationTurnEnvelope]:
-        fallback = format_agent_companion_fallback(task_result)
-        if not task_result.ok:
-            runtime_facts = task_result_role_facts(result_summary)
-            return fallback, ConversationTurnEnvelope(
-                route=TurnRoute.RUNTIME_EVENT,
-                dialogue_act=DialogueAct.TASK_RESULT,
-                user_need=UserNeed.ACTION,
-                response_mode=ResponseMode.ANSWER,
-                speech=fallback,
-                affect="serious",
-                grounding=TurnGrounding(
-                    claims=(
-                        GroundedClaim(
-                            kind=GroundingKind.RUNTIME,
-                            text="任务执行失败或被中断",
-                            source_refs=("task",),
-                        ),
-                    ),
-                ),
-                runtime_refs=tuple(runtime_facts),
+            committed = self._tasks.commit_finalization(
+                request.task_id,
+                partial(self._result_publications.publish, staged.delivery_id),
             )
-        try:
-            envelope = self._services().role_harness.respond(
-                context,
-                user_message=TASK_RESULT_EVENT_MESSAGE,
-                runtime_facts=task_result_role_facts(result_summary),
-                forced_act=DialogueAct.TASK_RESULT,
-                fallback=fallback,
-                should_stop=should_stop,
-                on_context_pack=lambda pack: self._conversation.publish_context_pack_debug(
-                    pack, phase="runtime_event_turn"
-                ),
-            )
-        except Exception as exc:
-            logger.error(
-                "AGENT RESULT PRESENTATION FAILED; using deterministic result | exception_type=%s",
-                type(exc).__name__,
-                exc_info=(type(exc), exc, exc.__traceback__),
-            )
-            runtime_facts = task_result_role_facts(result_summary)
-            envelope = ConversationTurnEnvelope(
-                route=TurnRoute.RUNTIME_EVENT,
-                dialogue_act=DialogueAct.TASK_RESULT,
-                user_need=UserNeed.ACTION,
-                response_mode=ResponseMode.ANSWER,
-                speech=fallback,
-                grounding=TurnGrounding(
-                    claims=(
-                        GroundedClaim(
-                            kind=GroundingKind.RUNTIME,
-                            text="任务执行结果已生成",
-                            source_refs=("task",),
-                        ),
-                    ),
-                ),
-                runtime_refs=tuple(runtime_facts),
-                validation_error=str(exc),
-            )
-        message = envelope.speech
-        motion = motion_for_role_affect(envelope.affect)
-        if motion:
-            self._avatar.set_state(motion, loop=False)
-        return message, envelope
-
+            if committed:
+                self._result_publications.store.advance(
+                    staged.delivery_id,
+                    "acknowledged",
+                )
 
 def _object_dict(value: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}

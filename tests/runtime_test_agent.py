@@ -215,6 +215,9 @@ def test_control_window_formats_persisted_agent_task_detail() -> None:
     assert "输入来源" in text
     assert "工作区产物" in text
     assert "plans/today.txt" in text
+    assert "执行 CLI：Lumina CLI" in text
+    assert "权限策略：修改前询问" in text
+    assert "accept_edits" not in text
     assert agent_cli_permission_options(
         {
             "options": ["允许 (yes)", "拒绝 (no)"],
@@ -3764,7 +3767,7 @@ def test_agent_task_store_migrates_localized_v1_stage_to_phase_code(
     assert "stage" not in persisted
 
 
-def test_cancelling_during_finalization_stops_presentation_and_has_one_terminal_state(
+def test_finalization_is_a_commit_boundary_and_cannot_be_cancelled(
     tmp_path: Path,
 ) -> None:
     from lumina_lite.companion.agent_task_manager import (
@@ -3820,10 +3823,11 @@ def test_cancelling_during_finalization_stops_presentation_and_has_one_terminal_
     )
     assert finalization_started.wait(timeout=2)
 
-    assert manager.cancel(
+    assert not manager.cancel(
         "task_finalizing_cancel",
         workspace_root=str(workspace),
     )
+    release_result_model.set()
     assert manager.wait_for_idle(timeout=2)
     snapshot = manager.snapshot(
         "task_finalizing_cancel",
@@ -3831,13 +3835,13 @@ def test_cancelling_during_finalization_stops_presentation_and_has_one_terminal_
     )
 
     assert snapshot is not None
-    assert snapshot["status"] == "cancelled"
-    assert published_results == []
+    assert snapshot["status"] == "completed"
+    assert published_results == ["must not publish"]
     assert [
         status
         for status in states
         if status in {"completed", "failed", "cancelled", "interrupted"}
-    ] == ["cancelled"]
+    ] == ["completed"]
     _shutdown_agent_manager(manager)
 
 

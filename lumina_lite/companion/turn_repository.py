@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 
-from lumina_lite.companion.context import CompanionContext
+from lumina_lite.contracts.context import CompanionContext
 from lumina_lite.memory.turn_service import ConversationTurnService
 
 
@@ -45,6 +45,23 @@ class TurnRepository:
         if completed:
             self._mark_terminal(context.turn_id)
         return completed
+
+    def record_completed_idempotent(
+        self,
+        context: CompanionContext,
+        *,
+        user_message: str,
+        assistant_message: str,
+        role_metadata: dict[str, object],
+        delivery_id: str,
+    ) -> tuple[str, dict[str, object], bool]:
+        return self._turns.record_completed_idempotent(
+            context=context,
+            user_message=user_message,
+            assistant_message=assistant_message,
+            role_metadata=role_metadata,
+            delivery_id=delivery_id,
+        )
 
     def fail(
         self,

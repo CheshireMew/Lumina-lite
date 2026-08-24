@@ -11,8 +11,6 @@ from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from lumina_lite.companion.context import CompanionContext
-from lumina_lite.companion.context_pack import ContextPack
 from lumina_lite.config.defaults import (
     DEFAULT_CONTEXT_WINDOW_TOKENS,
     DEFAULT_MAX_OUTPUT_TOKENS,
@@ -21,8 +19,10 @@ from lumina_lite.config.value_boundaries import (
     MIN_CONTEXT_WINDOW_TOKENS,
     MIN_OUTPUT_TOKENS,
 )
+from lumina_lite.contracts.context import CompanionContext
+from lumina_lite.contracts.context_pack import ContextPack
+from lumina_lite.contracts.providers import ProviderRequestError
 from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
-from lumina_lite.providers.types import ProviderRequestError
 
 if TYPE_CHECKING:
     from lumina_lite.config.ai_connections import ResolvedChatConnection

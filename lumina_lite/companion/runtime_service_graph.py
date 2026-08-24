@@ -7,7 +7,6 @@ from lumina_lite.avatar.registry import (
     resolve_registered_avatar,
 )
 from lumina_lite.companion.agent_runtime import AgentRuntimeService
-from lumina_lite.companion.events import EventBus
 from lumina_lite.companion.role import RoleHarness
 from lumina_lite.companion.role.state_store import RoleStateStore
 from lumina_lite.companion.turn_repository import TurnRepository
@@ -20,6 +19,7 @@ from lumina_lite.config.ai_connections import (
 from lumina_lite.config.chat_availability import chat_availability_signature
 from lumina_lite.config.cli_catalog import get_cli_definition
 from lumina_lite.config.models import AppConfig
+from lumina_lite.contracts.events import EventBus
 from lumina_lite.memory.conversation_curator import ConversationCurator
 from lumina_lite.memory.markdown_store import MarkdownMemoryStore
 from lumina_lite.memory.memory_service import MemoryService
@@ -108,59 +108,225 @@ class ServiceGraphChanges:
         return self.pauses_curation
 
 
+@dataclass(frozen=True, slots=True)
+class ServiceGraphFingerprints:
+    chat_connection: object
+    chat_llm: object
+    stt: object
+    tts: object
+    memory: object
+    agent_execution: object
+    role_harness: object
+    conversation_curator: object
+    avatar: object
+    display_name: object
+
+
+# Every persisted leaf has a declared runtime owner.  Values outside the
+# service graph are still explicit so a new config field cannot silently skip
+# invalidation review.
+CONFIG_FIELD_RUNTIME_OWNERS: dict[str, tuple[str, ...]] = {
+    "app.name": ("desktop_shell",),
+    "app.language": ("translation_model",),
+    "app.data_dir": ("restart_boundary",),
+    "app.setup_completed": ("setup_projection",),
+    "desktop.start_avatar_window": ("startup_policy",),
+    "desktop.start_control_window": ("startup_policy",),
+    "desktop.avatar_always_on_top": ("desktop_shell",),
+    "desktop.background_image": ("desktop_shell",),
+    "companion.avatar_id": ("avatar", "role_harness"),
+    "companion.display_name": ("display_name", "role_harness"),
+    "companion.user_id": ("conversation_context",),
+    "companion.user_name": ("role_harness",),
+    "companion.system_prompt": ("role_harness",),
+    "memory.path": ("memory", "role_harness", "conversation_curator"),
+    "memory.recent_turn_limit": ("memory", "role_harness", "conversation_curator"),
+    "audio.input_device_id": ("speech_session",),
+    "audio.frame_duration_ms": ("speech_session",),
+    "audio.vad_aggressiveness": ("speech_session",),
+    "audio.speech_start_threshold": ("speech_session",),
+    "audio.speech_end_threshold": ("speech_session",),
+    "audio.min_speech_frames": ("speech_session",),
+    "ai.chat_profile_id": ("chat_connection", "chat_llm"),
+    "ai.execution_profile_id": ("agent_execution",),
+    "ai.chat_verified_fingerprint": ("chat_llm",),
+    "ai.chat_verification_revision": ("chat_llm",),
+    "ai.profiles": ("chat_connection", "chat_llm", "agent_execution"),
+    "providers.tts": ("tts",),
+    "providers.tts_voice": ("tts",),
+    "providers.tts_rate": ("tts",),
+    "providers.tts_pitch": ("tts",),
+    "providers.stt": ("stt",),
+    "providers.stt_device": ("stt",),
+    "providers.stt_model_dir": ("stt",),
+    "agent.mode": ("conversation_gate",),
+    "agent.cli_id": ("agent_execution",),
+    "agent.auth_mode": ("agent_execution",),
+    "agent.workspace_root": ("agent_execution", "role_harness"),
+    "agent.command_timeout_seconds": ("agent_execution",),
+    "agent.permission_mode": ("agent_execution",),
+    "config_recovery.recovered": ("diagnostics",),
+    "config_recovery.reason": ("diagnostics",),
+    "config_recovery.source_path": ("diagnostics",),
+    "config_recovery.archive_path": ("diagnostics",),
+    "config_recovery.invalid_fields": ("diagnostics",),
+}
+
+
+# These descriptors are consumed by fingerprint construction and by the
+# exhaustiveness test. A service-affecting leaf therefore cannot be declared
+# in the owner ledger without also participating in invalidation.
+SERVICE_GRAPH_FINGERPRINT_FIELDS: dict[str, tuple[str, ...]] = {
+    "chat_connection": (
+        "ai.chat_profile_id",
+        "ai.profiles",
+    ),
+    "chat_llm": (
+        "ai.chat_profile_id",
+        "ai.chat_verified_fingerprint",
+        "ai.chat_verification_revision",
+        "ai.profiles",
+    ),
+    "stt": (
+        "providers.stt",
+        "providers.stt_device",
+        "providers.stt_model_dir",
+    ),
+    "tts": (
+        "providers.tts",
+        "providers.tts_voice",
+        "providers.tts_rate",
+        "providers.tts_pitch",
+    ),
+    "memory": (
+        "memory.path",
+        "memory.recent_turn_limit",
+    ),
+    "agent_execution": (
+        "ai.execution_profile_id",
+        "ai.profiles",
+        "agent.cli_id",
+        "agent.auth_mode",
+        "agent.workspace_root",
+        "agent.command_timeout_seconds",
+        "agent.permission_mode",
+    ),
+    "role_harness": (
+        "ai.chat_profile_id",
+        "ai.chat_verified_fingerprint",
+        "ai.chat_verification_revision",
+        "ai.profiles",
+        "memory.path",
+        "memory.recent_turn_limit",
+        "companion.avatar_id",
+        "companion.display_name",
+        "companion.user_name",
+        "companion.system_prompt",
+        "agent.workspace_root",
+    ),
+    "conversation_curator": (
+        "ai.chat_profile_id",
+        "ai.chat_verified_fingerprint",
+        "ai.chat_verification_revision",
+        "ai.profiles",
+        "memory.path",
+        "memory.recent_turn_limit",
+    ),
+    "avatar": ("companion.avatar_id",),
+    "display_name": ("companion.display_name",),
+}
+
+
+def service_graph_fingerprints(config: AppConfig) -> ServiceGraphFingerprints:
+    chat_connection = resolve_chat_connection(config.ai)
+    chat_llm = (
+        chat_connection,
+        chat_availability_signature(config),
+    )
+    memory = config.memory
+    avatar = config.companion.avatar_id
+    display_name = config.companion.display_name
+    role_harness = (
+        chat_llm,
+        memory,
+        config.companion.system_prompt,
+        avatar,
+        display_name,
+        config.companion.user_name,
+        config.agent.workspace_root,
+    )
+    return ServiceGraphFingerprints(
+        chat_connection=(
+            _fingerprint_values(config, "chat_connection"),
+            chat_connection,
+        ),
+        chat_llm=(_fingerprint_values(config, "chat_llm"), chat_llm),
+        stt=(_fingerprint_values(config, "stt"), _stt_signature(config)),
+        tts=(_fingerprint_values(config, "tts"), _tts_signature(config)),
+        memory=(_fingerprint_values(config, "memory"), memory),
+        agent_execution=(
+            _fingerprint_values(config, "agent_execution"),
+            _agent_execution_signature(config),
+        ),
+        role_harness=(
+            _fingerprint_values(config, "role_harness"),
+            role_harness,
+        ),
+        conversation_curator=(
+            _fingerprint_values(config, "conversation_curator"),
+            chat_llm,
+            memory,
+        ),
+        avatar=(_fingerprint_values(config, "avatar"), avatar),
+        display_name=(
+            _fingerprint_values(config, "display_name"),
+            display_name,
+        ),
+    )
+
+
+def _fingerprint_values(
+    config: AppConfig,
+    service: str,
+) -> tuple[object, ...]:
+    values: list[object] = []
+    for path in SERVICE_GRAPH_FINGERPRINT_FIELDS[service]:
+        if path == "ai.profiles":
+            if service == "agent_execution":
+                values.append(_agent_execution_signature(config))
+            else:
+                connection = resolve_chat_connection(config.ai)
+                values.append(
+                    (
+                        connection,
+                        chat_availability_signature(config),
+                    )
+                )
+            continue
+        section_name, field_name = path.split(".", 1)
+        values.append(getattr(getattr(config, section_name), field_name))
+    return tuple(values)
+
+
 def describe_service_graph_changes(
     previous: AppConfig,
     next_config: AppConfig,
 ) -> ServiceGraphChanges:
-    previous_chat = resolve_chat_connection(previous.ai)
-    next_chat = resolve_chat_connection(next_config.ai)
-    chat_connection_changed = next_chat != previous_chat
-    chat_llm_changed = chat_availability_signature(
-        next_config
-    ) != chat_availability_signature(previous)
-    stt_changed = _stt_signature(next_config) != _stt_signature(previous)
-    tts_changed = _tts_signature(next_config) != _tts_signature(previous)
-    memory_changed = next_config.memory != previous.memory
-    workspace_changed = (
-        next_config.agent.workspace_root != previous.agent.workspace_root
-    )
-    prompt_changed = (
-        next_config.companion.system_prompt != previous.companion.system_prompt
-    )
-    avatar_changed = (
-        next_config.companion.avatar_id != previous.companion.avatar_id
-    )
-    display_name_changed = (
-        next_config.companion.display_name != previous.companion.display_name
-    )
-    user_name_changed = (
-        next_config.companion.user_name != previous.companion.user_name
-    )
-    agent_execution_changed = _agent_execution_signature(
-        next_config
-    ) != _agent_execution_signature(previous)
-    role_harness_changed = any(
-        (
-            chat_llm_changed,
-            memory_changed,
-            prompt_changed,
-            avatar_changed,
-            display_name_changed,
-            user_name_changed,
-            workspace_changed,
-        )
-    )
+    before = service_graph_fingerprints(previous)
+    after = service_graph_fingerprints(next_config)
     return ServiceGraphChanges(
-        chat_connection=chat_connection_changed,
-        chat_llm=chat_llm_changed,
-        stt=stt_changed,
-        tts=tts_changed,
-        memory=memory_changed,
-        agent_execution=agent_execution_changed,
-        role_harness=role_harness_changed,
-        conversation_curator=chat_llm_changed or memory_changed,
-        avatar=avatar_changed,
-        display_name=display_name_changed,
+        chat_connection=before.chat_connection != after.chat_connection,
+        chat_llm=before.chat_llm != after.chat_llm,
+        stt=before.stt != after.stt,
+        tts=before.tts != after.tts,
+        memory=before.memory != after.memory,
+        agent_execution=before.agent_execution != after.agent_execution,
+        role_harness=before.role_harness != after.role_harness,
+        conversation_curator=(
+            before.conversation_curator != after.conversation_curator
+        ),
+        avatar=before.avatar != after.avatar,
+        display_name=before.display_name != after.display_name,
     )
 
 
@@ -368,7 +534,7 @@ def build_conversation_curator(
         memory=memory,
         role_state=role_state,
         provider=providers.llm,
-        llm_lock=providers.llm_lock,
+        scheduler=providers.llm_scheduler,
     )
 
 

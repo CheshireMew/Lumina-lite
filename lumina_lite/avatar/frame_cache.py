@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PySide6.QtGui import QImage, QImageReader
 
-DEFAULT_CACHE_BYTES = 128 * 1024 * 1024
+DEFAULT_CACHE_BYTES = 32 * 1024 * 1024
 MAX_AVATAR_FRAME_FILE_BYTES = 16 * 1024 * 1024
 MAX_AVATAR_FRAME_DIMENSION = 8_192
 MAX_AVATAR_FRAME_PIXELS = 16_777_216
@@ -73,6 +73,12 @@ class SharedImageCache:
             stat = source.stat()
         except OSError:
             return QImage()
+        key = f"{source.resolve()}|{stat.st_mtime_ns}|{stat.st_size}"
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._entries.move_to_end(key)
+                return cached[0]
         try:
             validate_avatar_image_header(
                 source,
@@ -80,12 +86,6 @@ class SharedImageCache:
             )
         except (OSError, AvatarImageBoundaryError):
             return QImage()
-        key = f"{source.resolve()}|{stat.st_mtime_ns}|{stat.st_size}"
-        with self._lock:
-            cached = self._entries.get(key)
-            if cached is not None:
-                self._entries.move_to_end(key)
-                return cached[0]
         image = QImageReader(str(source)).read()
         if image.isNull():
             return image
@@ -107,6 +107,14 @@ class SharedImageCache:
         with self._lock:
             self._entries.clear()
             self._bytes = 0
+
+    def metrics(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "frames": len(self._entries),
+                "bytes": self._bytes,
+                "max_bytes": self._max_bytes,
+            }
 
 
 shared_image_cache = SharedImageCache()

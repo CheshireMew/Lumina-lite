@@ -18,8 +18,8 @@ from lumina_lite.companion.agent_cli_protocol import (
 )
 from lumina_lite.companion.agent_models import AgentBackend, AgentExecutionRequest
 from lumina_lite.companion.agent_results import AgentTaskResult
-from lumina_lite.companion.events import EventBus
 from lumina_lite.config.models import CliProviderConfig
+from lumina_lite.contracts.events import EventBus
 
 
 class AgentRuntimeService:

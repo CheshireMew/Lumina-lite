@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Property, QObject
+from PySide6.QtCore import Property, QCoreApplication, QObject
 
 from lumina_lite.avatar.registry import AvatarResolution
-from lumina_lite.companion.events import EventType, RuntimeEvent
 from lumina_lite.companion.runtime_contracts import DesktopRuntimePort
+from lumina_lite.contracts.events import EventType, RuntimeEvent
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.event_bridge import QtEventBridge
 from lumina_lite.desktop.qml_agent_bridge import QmlAgentBridge
@@ -18,8 +18,16 @@ from lumina_lite.desktop.qml_setup_bridge import QmlSetupBridge
 from lumina_lite.desktop.qml_speech_bridge import QmlSpeechBridge
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
 from lumina_lite.desktop.settings_controller import DesktopSettingsController
-from lumina_lite.desktop.task_runner import DesktopTaskRunner
+from lumina_lite.desktop.task_runner import DesktopTaskRunner, DesktopWorkLane
 from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
+
+_RUNTIME_ONLY_EVENT_TYPES = frozenset(
+    {
+        EventType.AGENT_CLI_OUTPUT_DELTA,
+        EventType.AGENT_CLI_ERROR_DELTA,
+        EventType.AGENT_CLI_JSON,
+    }
+)
 
 
 class QmlBridge(QObject):
@@ -50,7 +58,13 @@ class QmlBridge(QObject):
         self._settings_controller = DesktopSettingsController(
             runtime=runtime,
             translator=lambda: self._system.i18n,
-            start_task=self._task_runner.start,
+            start_task=lambda token, work, complete: self._task_runner.start(
+                token,
+                work,
+                complete,
+                lane=DesktopWorkLane.PROBE,
+                deadline_seconds=30,
+            ),
             is_task_running=self._task_runner.is_running,
             emit_options_changed=self._emit_options_changed,
         )
@@ -172,15 +186,19 @@ class QmlBridge(QObject):
         return self._avatar
 
     def post_event(self, event: RuntimeEvent) -> None:
+        if event.type in _RUNTIME_ONLY_EVENT_TYPES:
+            return
         self._event_bridge.post(event)
 
     def handle_event(self, event: RuntimeEvent) -> None:
         if self._shutdown_requested:
             return
         if event.type is EventType.CONFIG_CHANGED:
+            raw_sections = event.payload.get("sections")
+            section_values = raw_sections if isinstance(raw_sections, list) else []
             sections = {
                 str(value)
-                for value in event.payload.get("sections", [])
+                for value in section_values
                 if isinstance(value, str)
             }
             self._apply_config_changed(sections)
@@ -194,6 +212,10 @@ class QmlBridge(QObject):
         if self._shutdown_requested:
             return
         self._shutdown_requested = True
+        # Draft ownership lives in Python, so the final valid revision can be
+        # admitted to the serialized configuration queue before it closes.
+        self._settings.flush_pending_draft()
+        self._connections.flush_provider_draft()
         self._settings.request_shutdown()
         self._connections.request_shutdown()
         self._speech.request_shutdown()
@@ -207,14 +229,25 @@ class QmlBridge(QObject):
         reports = [
             self._conversation.wait_for_shutdown(deadline),
             self._agent.wait_for_shutdown(deadline),
-            self._configuration.wait_for_shutdown(deadline),
         ]
-        if reports[-1].ok:
+        application = QCoreApplication.instance()
+        while self._configuration.busy and deadline.remaining_milliseconds() > 0:
+            self._configuration.wait_for_shutdown(deadline)
+            self._task_runner.wait_for_done(
+                min(25, deadline.remaining_milliseconds())
+            )
+            if application is not None:
+                application.processEvents()
+        configuration_report = self._configuration.wait_for_shutdown(deadline)
+        reports.append(configuration_report)
+        if configuration_report.ok:
             self._task_runner.request_shutdown()
         if not self._task_runner.wait_for_done(
             deadline.remaining_milliseconds()
         ):
             reports.append(ShutdownReport(("desktop-task-pool",)))
+        if application is not None:
+            application.processEvents()
         return ShutdownReport.combine(*reports)
 
     def _apply_config_changed(self, sections: set[str]) -> None:

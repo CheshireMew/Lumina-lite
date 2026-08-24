@@ -9,7 +9,7 @@ from lumina_lite.companion.agent_account import AgentAccountStatus
 from lumina_lite.companion.runtime_contracts import AgentConnectionRuntimePort
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
 from lumina_lite.desktop.settings_controller import DesktopSettingsController
-from lumina_lite.desktop.task_runner import DesktopTaskRunner
+from lumina_lite.desktop.task_runner import DesktopTaskRunner, DesktopWorkLane
 
 logger = logging.getLogger("lumina_lite.desktop.agent_account_ui")
 AGENT_ACCOUNT_LOGIN_TASK = "agent-account-login"
@@ -80,6 +80,9 @@ class AgentAccountUiController:
             AGENT_ACCOUNT_LOGIN_TASK,
             self._login_work,
             self._finish_login,
+            lane=DesktopWorkLane.IO,
+            cancel=self._runtime.cancel_agent_account_login,
+            failed=lambda _error: self._finish_login(None),
         )
         return True
 

@@ -12,7 +12,7 @@ from lumina_lite.desktop.config_mutation_queue import (
 )
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
 from lumina_lite.desktop.settings_controller import SettingsSaveResult
-from lumina_lite.desktop.task_runner import DesktopTaskRunner
+from lumina_lite.desktop.task_runner import DesktopTaskRunner, DesktopWorkLane
 from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
 
 logger = logging.getLogger("lumina_lite.desktop.configuration_bridge")
@@ -39,7 +39,12 @@ class QmlConfigurationBridge(QObject):
         self._resume_timer.setInterval(250)
         self._resume_timer.timeout.connect(self._resume)
         self._queue = ConfigMutationQueue(
-            start_task=task_runner.start,
+            start_task=lambda token, work, complete: task_runner.start(
+                token,
+                work,
+                complete,
+                lane=DesktopWorkLane.CONFIG,
+            ),
             busy_changed=self._handle_busy_changed,
             idle_ready=self._runtime_config_idle,
             deferred_changed=self._handle_deferred_changed,

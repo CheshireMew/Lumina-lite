@@ -5,7 +5,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast
 
-from lumina_lite.providers.stt.limits import (
+from lumina_lite.contracts.speech import (
     MIN_SPEECH_FRAMES,
     SUPPORTED_VAD_FRAME_DURATIONS_MS,
     max_speech_frames,

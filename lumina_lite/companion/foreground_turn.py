@@ -8,9 +8,7 @@ from lumina_lite.companion.agent_control import (
 )
 from lumina_lite.companion.agent_task_store import same_workspace
 from lumina_lite.companion.background_agent import BackgroundAgentCoordinator
-from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.conversation_publisher import ConversationPublisher
-from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.role import (
     TurnRoute,
 )
@@ -18,6 +16,8 @@ from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
 from lumina_lite.companion.speech_pipeline import tts_style_for_affect
 from lumina_lite.companion.speech_runtime import SpeechRuntime
 from lumina_lite.config.models import AppConfig
+from lumina_lite.contracts.context import CompanionContext
+from lumina_lite.contracts.events import EventBus, EventType, TurnStatusMessageCode
 from lumina_lite.observability import current_observability_context
 
 
@@ -100,7 +100,10 @@ class ForegroundTurnCoordinator:
                 raise RuntimeError(f"turn_not_pending:{context.turn_id}")
             self._events.publish(
                 EventType.TURN_STATUS,
-                {"status": "idle", "message": "完成"},
+                {
+                    "status": "idle",
+                    "message_code": TurnStatusMessageCode.COMPLETED.value,
+                },
             )
             return
 
@@ -187,7 +190,10 @@ class ForegroundTurnCoordinator:
     def _publish_cancelled_status(self) -> None:
         self._events.publish(
             EventType.TURN_STATUS,
-            {"status": "idle", "message": "已中断"},
+            {
+                "status": "idle",
+                "message_code": TurnStatusMessageCode.INTERRUPTED.value,
+            },
         )
 
 

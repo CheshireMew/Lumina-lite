@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from lumina_lite.avatar.manifest import AvatarManifest, MotionAnchor, MotionSpec
@@ -7,10 +9,18 @@ from lumina_lite.avatar.manifest import AvatarManifest, MotionAnchor, MotionSpec
 FRAME_EXTENSIONS = (".png", ".webp")
 MAX_AVATAR_FRAMES_PER_MOTION = 2_048
 MAX_AVATAR_DIRECTORY_ENTRIES_PER_MOTION = 4_096
+MAX_CACHED_MOTION_DIRECTORIES = 128
 
 
 class AvatarAssetLimitError(ValueError):
     pass
+
+
+_motion_frame_cache: OrderedDict[
+    str,
+    tuple[tuple[int, int], tuple[Path, ...]],
+] = OrderedDict()
+_motion_frame_cache_lock = threading.RLock()
 
 
 class SpritePlayer:
@@ -104,8 +114,22 @@ def _first_renderable_motion(
 
 
 def motion_frame_paths(spec: MotionSpec) -> list[Path]:
+    try:
+        directory_stat = spec.path.stat()
+    except OSError:
+        return []
     if not spec.path.is_dir():
         return []
+    cache_key = str(spec.path.resolve())
+    directory_identity = (
+        directory_stat.st_mtime_ns,
+        directory_stat.st_ctime_ns,
+    )
+    with _motion_frame_cache_lock:
+        cached = _motion_frame_cache.get(cache_key)
+        if cached is not None and cached[0] == directory_identity:
+            _motion_frame_cache.move_to_end(cache_key)
+            return list(cached[1])
     frames: list[Path] = []
     for entry_count, path in enumerate(spec.path.iterdir(), start=1):
         if entry_count > MAX_AVATAR_DIRECTORY_ENTRIES_PER_MOTION:
@@ -122,7 +146,18 @@ def motion_frame_paths(spec: MotionSpec) -> list[Path]:
                 f"Avatar motion exceeds the "
                 f"{MAX_AVATAR_FRAMES_PER_MOTION}-frame limit: {spec.path}"
             )
-    return sorted(frames)
+    ordered_frames = tuple(sorted(frames))
+    with _motion_frame_cache_lock:
+        _motion_frame_cache[cache_key] = (directory_identity, ordered_frames)
+        _motion_frame_cache.move_to_end(cache_key)
+        while len(_motion_frame_cache) > MAX_CACHED_MOTION_DIRECTORIES:
+            _motion_frame_cache.popitem(last=False)
+    return list(ordered_frames)
+
+
+def clear_motion_frame_cache() -> None:
+    with _motion_frame_cache_lock:
+        _motion_frame_cache.clear()
 
 
 def manifest_has_renderable_assets(manifest: AvatarManifest) -> bool:
@@ -133,8 +168,7 @@ def manifest_has_renderable_assets(manifest: AvatarManifest) -> bool:
 
 
 def _manifest_has_frames(manifest: AvatarManifest) -> bool:
-    has_frames = False
     for spec in manifest.motions.values():
         if motion_frame_paths(spec):
-            has_frames = True
-    return has_frames
+            return True
+    return False

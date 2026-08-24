@@ -7,10 +7,10 @@ import "../components"
 OverlayShell {
     id: root
     objectName: "settingsView"
-    title: bridge.system.tr("settings.title")
-    subtitle: bridge.system.tr("settings.subtitle")
+    title: I18n.tr("settings.title")
+    subtitle: I18n.tr("settings.subtitle")
     statusText: bridge.configuration.deferred
-                ? bridge.system.tr("settings.changes_deferred.status") : ""
+                ? I18n.tr("settings.changes_deferred.status") : ""
     glyph: "\uE713"
     property var snapshot: ({})
     property alias language: generalPage.languageControl
@@ -47,8 +47,8 @@ OverlayShell {
     property alias permission: agentPage.permissionControl
     property int tab: 0
     property bool initializing: true
-    property bool dirty: false
-    property bool savePending: false
+    property bool dirty: bridge.settings.draftDirty
+    property bool savePending: bridge.settings.draftSavePending
     property bool refreshPending: false
     property var validationErrors: ({})
     signal setupRequested()
@@ -63,12 +63,9 @@ OverlayShell {
                 root.refreshPending = true
         }
         function onSettingsSaveFailed(message) {
-            root.dirty = true
-            root.savePending = bridge.configuration.busy
+            root.refreshPending = true
         }
-        function onSettingsSaved(path) {
-            root.savePending = bridge.configuration.busy
-        }
+        function onSettingsSaved(path) { }
         function onRoleTendencyOperationFinished(action, tendencyId, ok, message) {
             if (!ok)
                 return
@@ -82,7 +79,6 @@ OverlayShell {
     Connections {
         target: bridge.configuration
         function onChanged() {
-            root.savePending = bridge.configuration.busy
             if (!root.savePending && root.refreshPending && !root.dirty && !root.ownsActiveFocus()) {
                 root.refreshPending = false
                 root.load()
@@ -168,7 +164,7 @@ OverlayShell {
         const missing = status.missing_checks || []
         const lines = []
         for (let index = 0; index < missing.length; ++index)
-            lines.push(bridge.system.tr("settings.setup_attention.missing_" + missing[index]))
+            lines.push(I18n.tr("settings.setup_attention.missing_" + missing[index]))
         return lines.join("\n")
     }
 
@@ -240,39 +236,29 @@ OverlayShell {
     function scheduleSave(immediate) {
         if (initializing)
             return
-        dirty = true
-        if (!validateNumericFields()) {
-            saveTimer.stop()
+        if (!validateNumericFields())
             return
-        }
-        if (immediate) {
-            saveTimer.stop()
-            persist()
-        } else {
-            saveTimer.restart()
-        }
+        bridge.settings.stageSettings(settingsPatch(), immediate)
     }
 
-    function persist() {
-        if (initializing || !dirty)
-            return true
-        if (!validateNumericFields())
-            return false
-        const patch = Object.assign(
+    function settingsPatch() {
+        return Object.assign(
             {},
             generalPage.patch(),
             characterPage.patch(),
             voicePage.patch(),
             agentPage.patch()
         )
-        if (!bridge.settings.saveSettings(patch))
-            return false
-        dirty = false
-        savePending = true
-        return true
     }
 
-    Timer { id: saveTimer; interval: 450; repeat: false; onTriggered: root.persist() }
+    function persist() {
+        if (initializing || !validateNumericFields())
+            return !initializing
+        if (dirty)
+            bridge.settings.stageSettings(settingsPatch(), true)
+        return bridge.settings.flushPendingDraft()
+    }
+
     Timer { id: reloadTimer; interval: 0; repeat: false; onTriggered: root.load() }
     Timer {
         id: applySelectionsTimer
@@ -296,8 +282,7 @@ OverlayShell {
         load()
         bridge.speech.refreshStatus()
     }
-    Component.onDestruction: root.persist()
-    onCloseRequested: root.persist()
+    onCloseRequested: bridge.settings.flushPendingDraft()
 
     contentItem: [
         Dialog {
@@ -306,12 +291,12 @@ OverlayShell {
             anchors.centerIn: parent
             width: 460
             modal: true
-            title: bridge.system.tr("settings.clear_history.confirm_title")
+            title: I18n.tr("settings.clear_history.confirm_title")
             standardButtons: Dialog.Ok | Dialog.Cancel
             onAccepted: bridge.conversation.clearConversationHistory()
             contentItem: Text {
                 width: 420
-                text: bridge.system.tr("settings.clear_history.confirm_message")
+                text: I18n.tr("settings.clear_history.confirm_message")
                 color: Theme.text
                 font.family: Theme.font
                 font.pixelSize: 13
@@ -334,10 +319,10 @@ OverlayShell {
                     spacing: 5
                     Repeater {
                         model: [
-                            {"label": bridge.system.tr("settings.tab.general"), "glyph": "\uE80F"},
-                            {"label": bridge.system.tr("settings.tab.character"), "glyph": "\uE77B"},
-                            {"label": bridge.system.tr("settings.tab.voice"), "glyph": "\uE720"},
-                            {"label": bridge.system.tr("settings.tab.agent"), "glyph": "\uE945"}
+                            {"label": I18n.tr("settings.tab.general"), "glyph": "\uE80F"},
+                            {"label": I18n.tr("settings.tab.character"), "glyph": "\uE77B"},
+                            {"label": I18n.tr("settings.tab.voice"), "glyph": "\uE720"},
+                            {"label": I18n.tr("settings.tab.agent"), "glyph": "\uE945"}
                         ]
                         Button {
                             id: settingsTabButton
@@ -366,32 +351,39 @@ OverlayShell {
                 Layout.fillHeight: true
                 surfaceColor: "#65111620"
 
-                StackLayout {
-                    id: pages
+                ColumnLayout {
                     anchors.fill: parent
                     anchors.margins: 20
-                    currentIndex: root.tab
+                    spacing: 12
 
-                    SettingsGeneralPage {
-                        id: generalPage
-                        controller: root
-                        onClearHistoryRequested: clearHistoryDialog.open()
+                    StackLayout {
+                        id: pages
+                        objectName: "settingsPages"
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        currentIndex: root.tab
+
+                        SettingsGeneralPage {
+                            id: generalPage
+                            controller: root
+                            onClearHistoryRequested: clearHistoryDialog.open()
+                        }
+
+                        SettingsCharacterPage { id: characterPage; controller: root }
+
+                        SettingsVoicePage { id: voicePage; controller: root }
+
+                        SettingsAgentPage { id: agentPage; controller: root }
                     }
 
-                    SettingsCharacterPage { id: characterPage; controller: root }
-
-                    SettingsVoicePage { id: voicePage; controller: root }
-
-                    SettingsAgentPage { id: agentPage; controller: root }
-                }
-
-                Row {
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    anchors.margins: 18
-                    spacing: 10
-                    PrimaryButton { text: bridge.system.tr("settings.run_diagnostics"); subtle: true; onClicked: { root.persist(); root.setupRequested() } }
-                    PrimaryButton { text: bridge.system.tr("common.close"); subtle: true; onClicked: root.closeRequested() }
+                    RowLayout {
+                        objectName: "settingsFooter"
+                        Layout.fillWidth: true
+                        spacing: 10
+                        Item { Layout.fillWidth: true }
+                        PrimaryButton { text: I18n.tr("settings.run_diagnostics"); subtle: true; onClicked: { root.persist(); root.setupRequested() } }
+                        PrimaryButton { text: I18n.tr("common.close"); subtle: true; onClicked: root.requestClose() }
+                    }
                 }
             }
         }

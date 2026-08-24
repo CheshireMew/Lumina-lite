@@ -26,4 +26,4 @@ exclude = "^(archive|example|build_lite|dist_lite)/"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-python_files = ["test_lumina_lite_runtime.py"]
+python_files = ["test_*.py", "runtime_test_*.py"]

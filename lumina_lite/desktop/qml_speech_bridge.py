@@ -6,13 +6,12 @@ import threading
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from lumina_lite.companion.runtime_contracts import SpeechRuntimePort
+from lumina_lite.contracts.speech import ModelPreparationStatus
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
-from lumina_lite.desktop.task_runner import DesktopTaskRunner
-from lumina_lite.providers.stt.sensevoice import ModelPreparationStatus
+from lumina_lite.desktop.task_runner import DesktopTaskRunner, DesktopWorkLane
 
 logger = logging.getLogger("lumina_lite.desktop.speech_bridge")
 SPEECH_MODEL_TASK = "speech-model-preparation"
-SENSEVOICE_DOWNLOAD_ESTIMATE_BYTES = 158 * 1024 * 1024
 
 
 class QmlSpeechBridge(QObject):
@@ -84,6 +83,9 @@ class QmlSpeechBridge(QObject):
             SPEECH_MODEL_TASK,
             self._prepare_model,
             self._finish_preparation,
+            lane=DesktopWorkLane.IO,
+            cancel=self._runtime.cancel_stt_model_preparation,
+            failed=lambda _error: self._finish_preparation(None),
         )
         return True
 
@@ -179,7 +181,7 @@ class QmlSpeechBridge(QObject):
     def _status_snapshot(self) -> dict[str, object]:
         status = self._status
         selected = self._runtime.config.providers.stt == "sensevoice"
-        total_bytes = status.total_bytes or SENSEVOICE_DOWNLOAD_ESTIMATE_BYTES
+        total_bytes = status.total_bytes or status.expected_total_bytes
         downloaded_bytes = max(0, status.downloaded_bytes)
         phase = status.phase or "idle"
         active = self._preparing or status.active

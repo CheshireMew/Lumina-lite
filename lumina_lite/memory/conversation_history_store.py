@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -14,7 +15,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from lumina_lite.atomic_io import atomic_write_text
-from lumina_lite.companion.context import CompanionContext
+from lumina_lite.contracts.context import CompanionContext
 from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
 from lumina_lite.memory.corruption import StorageCorruption
 from lumina_lite.memory.search_terms import extract_search_terms
@@ -39,6 +40,7 @@ _SEGMENT_NAME = re.compile(
     r"(?P<token>[0-9a-f]{16})\.jsonl$"
 )
 _LOCATION_CACHE_LIMIT = 1_024
+_FILE_CACHE_LIMIT = 2_048
 
 
 class CorruptHistoryError(RuntimeError):
@@ -85,6 +87,13 @@ class _LocatedTurn:
     item: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class _SearchDocument:
+    item: dict[str, Any]
+    searchable: str
+    terms: frozenset[str]
+
+
 class ConversationHistoryStore:
     """Segmented JSONL conversation history with bounded per-file reads."""
 
@@ -94,6 +103,16 @@ class ConversationHistoryStore:
         self._turn_locations: OrderedDict[str, _TurnLocation] = OrderedDict()
         self._next_sequences: dict[str, int] = {}
         self._sequence_directory_stamp: int | None = None
+        self._segments_cache: tuple[_HistorySegment, ...] | None = None
+        self._segments_directory_stamp: int | None = None
+        self._file_cache: OrderedDict[
+            str,
+            tuple[tuple[int, int] | None, _HistoryFileRead],
+        ] = OrderedDict()
+        self._search_documents: dict[str, _SearchDocument] = {}
+        self._search_terms: dict[str, set[str]] = {}
+        self._search_segment_keys: dict[str, set[str]] = {}
+        self._search_directory_stamp: int | None = None
         self._corruption: tuple[HistoryCorruption, ...] = ()
 
     def ensure_initialized(self) -> None:
@@ -109,6 +128,10 @@ class ConversationHistoryStore:
             self._turn_locations.clear()
             self._next_sequences.clear()
             self._sequence_directory_stamp = None
+            self._segments_cache = None
+            self._segments_directory_stamp = None
+            self._file_cache.clear()
+            self._clear_search_index_locked()
             self._corruption = ()
 
     def list_turns(
@@ -270,7 +293,7 @@ class ConversationHistoryStore:
             corruption: list[HistoryCorruption] = []
             cleared_turns = 0
             for segment in segments:
-                result = _read_history_file(segment.path)
+                result = self._read_segment_locked(segment)
                 corruption.extend(result.corruption)
                 cleared_turns += len(result.items)
             if corruption:
@@ -308,28 +331,33 @@ class ConversationHistoryStore:
         terms = extract_search_terms(query, min_ascii_length=2)
         if not terms or limit <= 0:
             return []
-        matches: list[tuple[int, str, dict[str, Any]]] = []
+        matches: list[tuple[int, str, str, dict[str, Any]]] = []
         with self._lock:
-            for located in self._iter_located_turns_locked(reverse=False):
-                item = located.item
-                searchable = (
-                    str(item.get("user_message") or "")
-                    + "\n"
-                    + str(item.get("assistant_message") or "")
-                ).casefold()
-                score = sum(1 for term in terms if term in searchable)
+            self._ensure_search_index_locked()
+            candidate_keys: set[str] = set()
+            vocabulary = tuple(self._search_terms)
+            for term in terms:
+                for indexed_term in vocabulary:
+                    if term in indexed_term:
+                        candidate_keys.update(self._search_terms[indexed_term])
+            for key in candidate_keys:
+                document = self._search_documents.get(key)
+                if document is None:
+                    continue
+                score = sum(1 for term in terms if term in document.searchable)
                 if not score:
                     continue
-                matches.append(
-                    (score, str(item.get("time") or ""), dict(item))
+                candidate = (
+                    score,
+                    str(document.item.get("time") or ""),
+                    key,
+                    dict(document.item),
                 )
-                matches.sort(
-                    key=lambda match: (match[0], match[1]),
-                    reverse=True,
-                )
-                if len(matches) > limit:
-                    matches.pop()
-        selected = [item for _score, _time, item in matches]
+                if len(matches) < limit:
+                    heapq.heappush(matches, candidate)
+                elif candidate[:3] > matches[0][:3]:
+                    heapq.heapreplace(matches, candidate)
+        selected = [item for _score, _time, _key, item in matches]
         return sorted(
             selected,
             key=lambda item: str(item.get("time") or ""),
@@ -399,6 +427,12 @@ class ConversationHistoryStore:
             segment = _segment_from_path(path)
             if segment is None:
                 raise RuntimeError(f"invalid history segment path: {path}")
+            self._remember_segment_locked(segment)
+            parsed = _HistoryFileRead((dict(entry),), ())
+            self._cache_file_read_locked(segment.path, parsed)
+            if self._search_directory_stamp is not None:
+                self._index_search_segment_locked(segment, parsed)
+                self._search_directory_stamp = self._current_directory_stamp_locked()
             self._remember_location_locked(
                 turn_id,
                 _TurnLocation(
@@ -408,6 +442,73 @@ class ConversationHistoryStore:
                 ),
             )
         return turn_id
+
+    def append_completed_turn_idempotent(
+        self,
+        *,
+        context: CompanionContext,
+        user_message: str,
+        assistant_message: str,
+        created_at: datetime,
+        role_metadata: dict[str, object],
+        delivery_id: str,
+    ) -> tuple[str, dict[str, Any], bool]:
+        """Append a completed delivery once, returning the persisted winner."""
+
+        turn_id = context.turn_id.strip()
+        if not turn_id or not delivery_id.strip():
+            raise ValueError("idempotent history delivery requires stable identities")
+        with self._lock:
+            existing_location = self._find_turn_location_locked(turn_id)
+            if existing_location is not None:
+                parsed = self._read_segment_locked(existing_location.segment)
+                if parsed.corruption:
+                    self._corruption = parsed.corruption
+                    raise CorruptHistoryError(
+                        "Conversation history segment is corrupt and cannot be read: "
+                        f"{existing_location.segment.path}"
+                    )
+                existing = next(
+                    (
+                        dict(item)
+                        for item in parsed.items
+                        if str(item.get("id") or "") == turn_id
+                    ),
+                    None,
+                )
+                if existing is None:
+                    self._turn_locations.pop(turn_id, None)
+                else:
+                    if str(existing.get("result_delivery_id") or "") != delivery_id:
+                        raise CorruptHistoryError(
+                            "Conversation turn identity is already owned by another delivery."
+                        )
+                    if _turn_status(existing) != "completed":
+                        raise CorruptHistoryError(
+                            "Task-result delivery points to a non-completed history turn."
+                        )
+                    return turn_id, existing, False
+            # Keep the lookup and append under the same re-entrant lock.  A
+            # duplicate retry can otherwise pass the lookup before the first
+            # writer appends the deterministic turn id.
+            self.append_turn(
+                context=context,
+                user_message=user_message,
+                assistant_message=assistant_message,
+                created_at=created_at,
+                status="completed",
+                role_metadata={**role_metadata, "result_delivery_id": delivery_id},
+            )
+            location = self._find_turn_location_locked(turn_id)
+            if location is None:
+                raise RuntimeError("idempotent history append was not readable")
+            parsed = self._read_segment_locked(location.segment)
+            persisted = next(
+                dict(item)
+                for item in parsed.items
+                if str(item.get("id") or "") == turn_id
+            )
+            return turn_id, persisted, True
 
     def complete_turn(
         self,
@@ -451,7 +552,7 @@ class ConversationHistoryStore:
         recovered: list[str] = []
         with self._lock:
             for segment in reversed(self._segments_locked()):
-                parsed = _read_history_file(segment.path)
+                parsed = self._read_segment_locked(segment)
                 if parsed.corruption:
                     self._corruption = parsed.corruption
                     break
@@ -487,7 +588,7 @@ class ConversationHistoryStore:
             corruption: list[HistoryCorruption] = []
             for segment in self._segments_locked():
                 corruption.extend(
-                    _read_history_file(segment.path).corruption
+                    self._read_segment_locked(segment, force=True).corruption
                 )
             self._corruption = tuple(corruption)
             return [issue.to_dict() for issue in self._corruption]
@@ -508,7 +609,7 @@ class ConversationHistoryStore:
             location = self._find_turn_location_locked(target)
             if location is None:
                 return False
-            parsed = _read_history_file(location.segment.path)
+            parsed = self._read_segment_locked(location.segment)
             if parsed.corruption:
                 self._corruption = parsed.corruption
                 raise CorruptHistoryError(
@@ -589,6 +690,10 @@ class ConversationHistoryStore:
         )
         on_rollback(self.invalidate_cache)
         atomic_write_text(segment.path, payload)
+        parsed = _HistoryFileRead(tuple(dict(entry) for entry in entries), ())
+        self._cache_file_read_locked(segment.path, parsed)
+        if self._search_directory_stamp is not None:
+            self._index_search_segment_locked(segment, parsed)
 
     def _iter_located_turns_locked(
         self,
@@ -616,7 +721,7 @@ class ConversationHistoryStore:
             segment_key = _segment_sort_key(segment)
             if after_key is not None and segment_key < after_key:
                 continue
-            parsed = _read_history_file(segment.path)
+            parsed = self._read_segment_locked(segment)
             if parsed.corruption:
                 self._corruption = (
                     *self._corruption,
@@ -667,7 +772,7 @@ class ConversationHistoryStore:
             if segment.token == token
         ]
         for segment in candidates:
-            parsed = _read_history_file(segment.path)
+            parsed = self._read_segment_locked(segment)
             for index, item in enumerate(parsed.items):
                 if str(item.get("id") or "") != turn_id:
                     continue
@@ -695,13 +800,122 @@ class ConversationHistoryStore:
         *,
         day: str | None = None,
     ) -> list[_HistorySegment]:
-        segments: list[_HistorySegment] = []
-        for path in self.root.glob("*.jsonl"):
-            segment = _segment_from_path(path)
-            if segment is None or (day is not None and segment.day != day):
+        directory_stamp = self._current_directory_stamp_locked()
+        if (
+            self._segments_cache is None
+            or directory_stamp != self._segments_directory_stamp
+        ):
+            segments: list[_HistorySegment] = []
+            for path in self.root.glob("*.jsonl"):
+                segment = _segment_from_path(path)
+                if segment is not None:
+                    segments.append(segment)
+            self._segments_cache = tuple(sorted(segments, key=_segment_sort_key))
+            self._segments_directory_stamp = directory_stamp
+        segments = self._segments_cache
+        if day is None:
+            return list(segments)
+        return [segment for segment in segments if segment.day == day]
+
+    def _remember_segment_locked(self, segment: _HistorySegment) -> None:
+        if self._segments_cache is None:
+            return
+        by_path = {item.path: item for item in self._segments_cache}
+        by_path[segment.path] = segment
+        self._segments_cache = tuple(
+            sorted(by_path.values(), key=_segment_sort_key)
+        )
+        self._segments_directory_stamp = self._current_directory_stamp_locked()
+
+    def _read_segment_locked(
+        self,
+        segment: _HistorySegment,
+        *,
+        force: bool = False,
+    ) -> _HistoryFileRead:
+        key = str(segment.path)
+        stamp = _path_source_stamp(segment.path)
+        if not force:
+            cached = self._file_cache.get(key)
+            if cached is not None and cached[0] == stamp:
+                self._file_cache.move_to_end(key)
+                return cached[1]
+        parsed = _read_history_file(segment.path)
+        self._cache_file_read_locked(segment.path, parsed, stamp=stamp)
+        return parsed
+
+    def _cache_file_read_locked(
+        self,
+        path: Path,
+        parsed: _HistoryFileRead,
+        *,
+        stamp: tuple[int, int] | None = None,
+    ) -> None:
+        key = str(path)
+        self._file_cache[key] = (
+            _path_source_stamp(path) if stamp is None else stamp,
+            parsed,
+        )
+        self._file_cache.move_to_end(key)
+        while len(self._file_cache) > _FILE_CACHE_LIMIT:
+            self._file_cache.popitem(last=False)
+
+    def _ensure_search_index_locked(self) -> None:
+        directory_stamp = self._current_directory_stamp_locked()
+        if self._search_directory_stamp == directory_stamp:
+            return
+        self._clear_search_index_locked()
+        for segment in self._segments_locked():
+            self._index_search_segment_locked(
+                segment,
+                self._read_segment_locked(segment),
+            )
+        self._search_directory_stamp = directory_stamp
+
+    def _clear_search_index_locked(self) -> None:
+        self._search_documents.clear()
+        self._search_terms.clear()
+        self._search_segment_keys.clear()
+        self._search_directory_stamp = None
+
+    def _index_search_segment_locked(
+        self,
+        segment: _HistorySegment,
+        parsed: _HistoryFileRead,
+    ) -> None:
+        segment_key = str(segment.path)
+        for document_key in self._search_segment_keys.pop(segment_key, set()):
+            previous = self._search_documents.pop(document_key, None)
+            if previous is None:
                 continue
-            segments.append(segment)
-        return sorted(segments, key=_segment_sort_key)
+            for term in previous.terms:
+                owners = self._search_terms.get(term)
+                if owners is None:
+                    continue
+                owners.discard(document_key)
+                if not owners:
+                    self._search_terms.pop(term, None)
+        keys: set[str] = set()
+        for index, item in enumerate(parsed.items):
+            searchable = (
+                str(item.get("user_message") or "")
+                + "\n"
+                + str(item.get("assistant_message") or "")
+            ).casefold()
+            indexed_terms = frozenset(
+                extract_search_terms(searchable, min_ascii_length=1)
+            )
+            document_key = f"{segment.path.name}#{index}"
+            document = _SearchDocument(
+                item=dict(item),
+                searchable=searchable,
+                terms=indexed_terms,
+            )
+            self._search_documents[document_key] = document
+            keys.add(document_key)
+            for term in indexed_terms:
+                self._search_terms.setdefault(term, set()).add(document_key)
+        self._search_segment_keys[segment_key] = keys
 
     def _next_sequence_locked(self, day: str) -> int:
         directory_stamp = self._current_directory_stamp_locked()

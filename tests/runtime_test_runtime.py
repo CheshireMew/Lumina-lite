@@ -464,7 +464,7 @@ def _hot_update_config(
 def test_runtime_owns_stt_model_preparation_and_cancels_before_provider_switch(
     tmp_path: Path,
 ) -> None:
-    from lumina_lite.providers.stt.sensevoice import ModelPreparationStatus
+    from lumina_lite.contracts.speech import ModelPreparationStatus
 
     config = AppConfig(
         app=AppSection(data_dir=tmp_path),
@@ -538,7 +538,7 @@ def test_runtime_owns_stt_model_preparation_and_cancels_before_provider_switch(
 
 
 def test_runtime_shutdown_cancels_stt_model_preparation(tmp_path: Path) -> None:
-    from lumina_lite.providers.stt.sensevoice import ModelPreparationStatus
+    from lumina_lite.contracts.speech import ModelPreparationStatus
 
     runtime, providers, _events = _build_lifecycle_runtime(tmp_path)
 
@@ -981,7 +981,11 @@ def test_tts_queue_rejects_a_complete_utterance_before_unbounded_backlog(
         assert second
         assert rejected == ""
         assert runtime._speech._tts_queue.qsize() <= TTS_QUEUE_MAX_CHUNKS
-        assert any(item.get("reason_code") == "queue_full" for item in errors)
+        assert any(
+            isinstance(item.get("details"), dict)
+            and item["details"].get("reason_code") == "queue_full"
+            for item in errors
+        )
     finally:
         released.set()
         request_and_wait_for_runtime_shutdown(runtime)
@@ -3051,7 +3055,7 @@ def test_config_persist_failure_does_not_interrupt_old_runtime_services(
     previous = runtime.config
     previous_services = runtime._services
     stopped: list[str] = []
-    monkeypatch.setattr(runtime, "_stop_llm", lambda: stopped.append("llm"))
+    monkeypatch.setattr(runtime, "_stop_all_llm", lambda: stopped.append("llm"))
     monkeypatch.setattr(
         runtime._speech,
         "stop_tts_for_provider_replacement",

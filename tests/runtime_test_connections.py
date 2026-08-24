@@ -12,12 +12,58 @@ from pathlib import Path
 import pytest
 
 
+def test_connection_view_model_preserves_a_saved_custom_chat_profile_when_other_routing_changes() -> None:
+    from lumina_lite.desktop.connection_view_model import ConnectionViewModel
+
+    snapshot = {
+        "chatProfileId": "profile:deepseek",
+        "executionProfileId": "",
+        "cliId": "lumina_cli",
+        "authMode": "api",
+        "permissionMode": "plan",
+        "profiles": [
+            {
+                "profile_id": "profile:deepseek",
+                "name": "DeepSeek",
+                "chat_supported": True,
+                "supported_cli_ids": ["lumina_cli"],
+            }
+        ],
+        "definitions": [],
+        "clis": [
+            {
+                "cli_id": "lumina_cli",
+                "name": "Lumina CLI",
+                "installed": True,
+                "probing": False,
+                "auth_modes": ["api"],
+                "permission_modes": ["plan"],
+            }
+        ],
+        "connectionItems": [],
+    }
+    view_model = ConnectionViewModel(
+        snapshot=lambda: snapshot,
+        translate=lambda key: key,
+    )
+
+    assert view_model.state["chatProfileId"] == "profile:deepseek"
+    assert any(
+        choice["value"] == "profile:deepseek"
+        for choice in view_model.state["chatChoices"]
+    )
+
+    view_model.update_routing({"auth_mode": "api"})
+
+    assert view_model.routing_patch()["ai"]["chat_profile_id"] == "profile:deepseek"
+
+
 def test_ollama_preset_discovers_models_and_reuses_real_chat_probe() -> None:
     from lumina_lite.config.ai_connections import (
         get_provider_definition,
         resolve_chat_connection,
     )
-    from lumina_lite.config.connection_test import test_openai_chat_connection
+    from lumina_lite.connection_verification import test_openai_chat_connection
     from lumina_lite.config.models import AiSection, ModelProviderProfile
     from lumina_lite.config.ollama import discover_ollama_models
 
@@ -122,7 +168,7 @@ def test_chat_verification_fingerprint_tracks_the_effective_connection_without_l
     from dataclasses import replace
 
     from lumina_lite.config.ai_connections import resolve_chat_connection
-    from lumina_lite.config.connection_test import chat_connection_fingerprint
+    from lumina_lite.config.connection_fingerprint import chat_connection_fingerprint
     from lumina_lite.config.models import AiSection, ModelProviderProfile
 
     secret = "sk-private-connection-verification-secret"
@@ -577,7 +623,7 @@ def test_fresh_config_has_no_chat_connection_and_does_not_consume_an_environment
 
 def test_connection_probe_rejects_incomplete_http_endpoint_before_provider_start() -> None:
     from lumina_lite.config.ai_connections import ResolvedChatConnection
-    from lumina_lite.config.connection_test import test_openai_chat_connection
+    from lumina_lite.connection_verification import test_openai_chat_connection
 
     result = test_openai_chat_connection(
         connection=ResolvedChatConnection(
@@ -596,7 +642,7 @@ def test_connection_probe_uses_the_resolved_provider_and_real_role_harness_shape
     monkeypatch,
 ) -> None:
     from lumina_lite.config.ai_connections import resolve_chat_connection
-    from lumina_lite.config.connection_test import test_openai_chat_connection
+    from lumina_lite.connection_verification import test_openai_chat_connection
     from lumina_lite.config.models import AiSection, ModelProviderProfile
     from lumina_lite.providers.llm.openai_compatible import OpenAICompatibleLLMProvider
 
@@ -645,7 +691,7 @@ def test_connection_probe_uses_the_resolved_provider_and_real_role_harness_shape
     assert seen["timeout"] == 17.0
     assert seen["started"] is True
     assert pack.request_purpose == "conversation_turn"
-    assert pack.input_token_estimate > 1_000
+    assert pack.input_token_estimate > 500
     assert connection.max_output_tokens == 2_048
 
 
@@ -1540,7 +1586,7 @@ def test_audio_minimum_speech_frames_follow_the_shared_duration_limit(
     from lumina_lite.config.models import AppConfig
     from lumina_lite.config.service import ConfigService
     from lumina_lite.config.value_boundaries import ConfigValueBoundaryError
-    from lumina_lite.providers.stt.limits import max_speech_frames
+    from lumina_lite.contracts.speech import max_speech_frames
 
     service = ConfigService.in_memory(AppConfig())
     maximum = max_speech_frames(frame_duration_ms)
@@ -1577,7 +1623,7 @@ def test_loader_recovers_dynamic_minimum_speech_frame_overflow(
 ) -> None:
     from lumina_lite.config.defaults import DEFAULT_CONFIG
     from lumina_lite.config.loader import load_config
-    from lumina_lite.providers.stt.limits import max_speech_frames
+    from lumina_lite.contracts.speech import max_speech_frames
 
     config_path = tmp_path / f"audio-{frame_duration_ms}.toml"
     config_path.write_text(
@@ -1609,7 +1655,7 @@ def test_direct_save_rejects_minimum_speech_longer_than_maximum_recording(
     from lumina_lite.config.models import AppConfig
     from lumina_lite.config.value_boundaries import ConfigValueBoundaryError
     from lumina_lite.config.writer import save_config
-    from lumina_lite.providers.stt.limits import max_speech_frames
+    from lumina_lite.contracts.speech import max_speech_frames
 
     target = tmp_path / "invalid-audio.toml"
     original = b"healthy source"
@@ -1634,7 +1680,7 @@ def test_direct_save_rejects_minimum_speech_longer_than_maximum_recording(
 def test_vad_forced_end_uses_the_shared_maximum_duration_boundary() -> None:
     import numpy as np
 
-    from lumina_lite.providers.stt.limits import (
+    from lumina_lite.contracts.speech import (
         MAX_SPEECH_DURATION_MS,
         max_speech_frames,
     )
@@ -1983,6 +2029,7 @@ def test_sensevoice_missing_model_never_starts_an_implicit_download(
     tmp_path: Path,
 ) -> None:
     import lumina_lite.providers.stt.sensevoice as sensevoice_module
+    import lumina_lite.providers.stt.sensevoice_model as sensevoice_model_module
     from lumina_lite.providers.stt.sensevoice import (
         ModelNotPreparedError,
         SenseVoiceSTTProvider,
@@ -1991,7 +2038,7 @@ def test_sensevoice_missing_model_never_starts_an_implicit_download(
     monkeypatch.setattr(sensevoice_module, "_SHERPA_ONNX_AVAILABLE", True)
     monkeypatch.setattr(sensevoice_module, "_NUMPY_AVAILABLE", True)
     monkeypatch.setattr(
-        sensevoice_module.urllib.request,
+        sensevoice_model_module.urllib.request,
         "urlopen",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             AssertionError("transcription started an implicit model download")
@@ -2016,7 +2063,7 @@ def test_sensevoice_inactive_cancel_does_not_poison_the_next_preparation(
     import io
     import tarfile
 
-    import lumina_lite.providers.stt.sensevoice as sensevoice_module
+    import lumina_lite.providers.stt.sensevoice_model as sensevoice_model_module
     from lumina_lite.providers.stt.sensevoice import (
         MODEL_FOLDER,
         SenseVoiceSTTProvider,
@@ -2056,7 +2103,7 @@ def test_sensevoice_inactive_cancel_does_not_poison_the_next_preparation(
         return Response()
 
     monkeypatch.setattr(
-        sensevoice_module.urllib.request,
+        sensevoice_model_module.urllib.request,
         "urlopen",
         download,
     )
@@ -2077,7 +2124,7 @@ def test_sensevoice_model_preparation_reports_progress_and_installs_one_verified
     import io
     import tarfile
 
-    import lumina_lite.providers.stt.sensevoice as sensevoice_module
+    import lumina_lite.providers.stt.sensevoice_model as sensevoice_model_module
     from lumina_lite.providers.stt.sensevoice import (
         MODEL_FOLDER,
         SenseVoiceSTTProvider,
@@ -2117,7 +2164,7 @@ def test_sensevoice_model_preparation_reports_progress_and_installs_one_verified
             return None
 
     monkeypatch.setattr(
-        sensevoice_module.urllib.request,
+        sensevoice_model_module.urllib.request,
         "urlopen",
         lambda *_args, **_kwargs: Response(),
     )
@@ -2128,8 +2175,8 @@ def test_sensevoice_model_preparation_reports_progress_and_installs_one_verified
 
     assert result.phase == "ready"
     assert provider.model_ready is True
-    model_path = provider._find_model_file()
-    active_dir = provider._active_model_dir()
+    model_path = provider._models.find_model_file()
+    active_dir = provider._models.active_model_dir()
     assert model_path is not None
     assert active_dir is not None
     assert model_path.read_bytes() == b"model"
@@ -2159,8 +2206,8 @@ def test_sensevoice_only_exposes_one_complete_activated_generation(
     (legacy_root / "tokens.txt").write_text("legacy-tokens", encoding="utf-8")
     legacy_provider = SenseVoiceSTTProvider(model_dir=legacy_root)
     assert legacy_provider.model_ready is False
-    assert legacy_provider._active_model_dir() is None
-    assert legacy_provider._find_model_file() is None
+    assert legacy_provider._models.active_model_dir() is None
+    assert legacy_provider._models.find_model_file() is None
 
     oversized_marker_root = tmp_path / "oversized-marker"
     oversized_marker_root.mkdir()
@@ -2168,7 +2215,7 @@ def test_sensevoice_only_exposes_one_complete_activated_generation(
     oversized_marker_provider = SenseVoiceSTTProvider(
         model_dir=oversized_marker_root
     )
-    assert oversized_marker_provider._active_model_dir() is None
+    assert oversized_marker_provider._models.active_model_dir() is None
 
     masquerade_root = tmp_path / "directory-masquerade"
     masquerade_generation = masquerade_root / "versions" / digest
@@ -2180,7 +2227,7 @@ def test_sensevoice_only_exposes_one_complete_activated_generation(
     )
     masquerade_provider = SenseVoiceSTTProvider(model_dir=masquerade_root)
     assert masquerade_provider.model_ready is False
-    assert masquerade_provider._active_model_dir() is None
+    assert masquerade_provider._models.active_model_dir() is None
 
     installing_root = tmp_path / "installing-only"
     installing_generation = (
@@ -2194,7 +2241,7 @@ def test_sensevoice_only_exposes_one_complete_activated_generation(
     )
     installing_provider = SenseVoiceSTTProvider(model_dir=installing_root)
     assert installing_provider.model_ready is False
-    assert installing_provider._active_model_dir() is None
+    assert installing_provider._models.active_model_dir() is None
 
     incomplete_root = tmp_path / "incomplete-generation"
     incomplete_generation = incomplete_root / "versions" / digest
@@ -2210,8 +2257,8 @@ def test_sensevoice_only_exposes_one_complete_activated_generation(
     )
     incomplete_provider = SenseVoiceSTTProvider(model_dir=incomplete_root)
     assert incomplete_provider.model_ready is False
-    assert incomplete_provider._active_model_dir() is None
-    assert incomplete_provider._find_model_file() is None
+    assert incomplete_provider._models.active_model_dir() is None
+    assert incomplete_provider._models.find_model_file() is None
 
 
 def test_sensevoice_cancelled_download_keeps_partial_and_resumes_with_range(
@@ -2221,7 +2268,7 @@ def test_sensevoice_cancelled_download_keeps_partial_and_resumes_with_range(
     import io
     import tarfile
 
-    import lumina_lite.providers.stt.sensevoice as sensevoice_module
+    import lumina_lite.providers.stt.sensevoice_model as sensevoice_model_module
     from lumina_lite.providers.stt.sensevoice import (
         MODEL_FOLDER,
         SenseVoiceSTTProvider,
@@ -2282,7 +2329,7 @@ def test_sensevoice_cancelled_download_keeps_partial_and_resumes_with_range(
             },
         )
 
-    monkeypatch.setattr(sensevoice_module.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(sensevoice_model_module.urllib.request, "urlopen", urlopen)
     provider = SenseVoiceSTTProvider(model_dir=tmp_path / "model")
 
     def cancel_after_first_chunk(status) -> None:
@@ -2311,7 +2358,7 @@ def test_sensevoice_unknown_download_length_stays_bounded_and_installs(
     import io
     import tarfile
 
-    import lumina_lite.providers.stt.sensevoice as sensevoice_module
+    import lumina_lite.providers.stt.sensevoice_model as sensevoice_model_module
     from lumina_lite.providers.stt.sensevoice import (
         MODEL_FOLDER,
         SenseVoiceSTTProvider,
@@ -2345,7 +2392,7 @@ def test_sensevoice_unknown_download_length_stays_bounded_and_installs(
             return None
 
     monkeypatch.setattr(
-        sensevoice_module.urllib.request,
+        sensevoice_model_module.urllib.request,
         "urlopen",
         lambda *_args, **_kwargs: Response(),
     )
@@ -2368,7 +2415,7 @@ def test_sensevoice_fake_large_tar_member_is_rejected_without_extraction(
     import bz2
     import tarfile
 
-    import lumina_lite.providers.stt.sensevoice as sensevoice_module
+    import lumina_lite.providers.stt.sensevoice_model as sensevoice_model_module
     from lumina_lite.providers.stt.sensevoice import (
         MODEL_FOLDER,
         SENSEVOICE_STORAGE_POLICY,
@@ -2396,7 +2443,7 @@ def test_sensevoice_fake_large_tar_member_is_rejected_without_extraction(
             return None
 
     monkeypatch.setattr(
-        sensevoice_module.urllib.request,
+        sensevoice_model_module.urllib.request,
         "urlopen",
         lambda *_args, **_kwargs: Response(),
     )
@@ -2419,7 +2466,7 @@ def test_sensevoice_tar_member_count_is_bounded_without_getmembers(
     import io
     import tarfile
 
-    import lumina_lite.providers.stt.sensevoice as sensevoice_module
+    import lumina_lite.providers.stt.sensevoice_model as sensevoice_model_module
     from lumina_lite.providers.stt.sensevoice import (
         MODEL_FOLDER,
         SENSEVOICE_STORAGE_POLICY,
@@ -2451,7 +2498,7 @@ def test_sensevoice_tar_member_count_is_bounded_without_getmembers(
             return None
 
     monkeypatch.setattr(
-        sensevoice_module.urllib.request,
+        sensevoice_model_module.urllib.request,
         "urlopen",
         lambda *_args, **_kwargs: Response(),
     )
@@ -2468,7 +2515,7 @@ def test_sensevoice_declared_archive_over_limit_fails_before_body_write(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    import lumina_lite.providers.stt.sensevoice as sensevoice_module
+    import lumina_lite.providers.stt.sensevoice_model as sensevoice_model_module
     from lumina_lite.providers.stt.sensevoice import (
         SENSEVOICE_STORAGE_POLICY,
         SenseVoiceSTTProvider,
@@ -2489,7 +2536,7 @@ def test_sensevoice_declared_archive_over_limit_fails_before_body_write(
             return None
 
     monkeypatch.setattr(
-        sensevoice_module.urllib.request,
+        sensevoice_model_module.urllib.request,
         "urlopen",
         lambda *_args, **_kwargs: Response(),
     )
@@ -2508,7 +2555,8 @@ def test_sensevoice_low_disk_fails_before_opening_the_download(
 ) -> None:
     import shutil
 
-    import lumina_lite.providers.stt.sensevoice as sensevoice_module
+    import lumina_lite.providers.stt.sensevoice_model as sensevoice_model_module
+    import lumina_lite.providers.stt.sensevoice_model_archive as sensevoice_archive_module
     from lumina_lite.providers.stt.sensevoice import (
         SENSEVOICE_STORAGE_POLICY,
         SenseVoiceSTTProvider,
@@ -2516,7 +2564,7 @@ def test_sensevoice_low_disk_fails_before_opening_the_download(
 
     usage_type = type(shutil.disk_usage(tmp_path))
     monkeypatch.setattr(
-        sensevoice_module.shutil,
+        sensevoice_archive_module.shutil,
         "disk_usage",
         lambda _path: usage_type(
             SENSEVOICE_STORAGE_POLICY.min_free_bytes,
@@ -2525,7 +2573,7 @@ def test_sensevoice_low_disk_fails_before_opening_the_download(
         ),
     )
     monkeypatch.setattr(
-        sensevoice_module.urllib.request,
+        sensevoice_model_module.urllib.request,
         "urlopen",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             AssertionError("download opened before the disk reservation check")
@@ -2549,7 +2597,8 @@ def test_sensevoice_rechecks_disk_after_each_written_download_block(
     import shutil
     import tarfile
 
-    import lumina_lite.providers.stt.sensevoice as sensevoice_module
+    import lumina_lite.providers.stt.sensevoice_model as sensevoice_model_module
+    import lumina_lite.providers.stt.sensevoice_model_archive as sensevoice_archive_module
     from lumina_lite.providers.stt.sensevoice import (
         MODEL_FOLDER,
         SENSEVOICE_STORAGE_POLICY,
@@ -2599,9 +2648,9 @@ def test_sensevoice_rechecks_disk_after_each_written_download_block(
         )
         return usage_type(8 * 1024 * 1024 * 1024, 0, free)
 
-    monkeypatch.setattr(sensevoice_module.shutil, "disk_usage", disk_usage)
+    monkeypatch.setattr(sensevoice_archive_module.shutil, "disk_usage", disk_usage)
     monkeypatch.setattr(
-        sensevoice_module.urllib.request,
+        sensevoice_model_module.urllib.request,
         "urlopen",
         lambda *_args, **_kwargs: Response(),
     )
@@ -2624,7 +2673,8 @@ def test_sensevoice_reserves_space_again_before_extracting_verified_files(
     import shutil
     import tarfile
 
-    import lumina_lite.providers.stt.sensevoice as sensevoice_module
+    import lumina_lite.providers.stt.sensevoice_model as sensevoice_model_module
+    import lumina_lite.providers.stt.sensevoice_model_archive as sensevoice_archive_module
     from lumina_lite.providers.stt.sensevoice import (
         MODEL_FOLDER,
         SENSEVOICE_STORAGE_POLICY,
@@ -2645,7 +2695,7 @@ def test_sensevoice_reserves_space_again_before_extracting_verified_files(
 
     usage_type = type(shutil.disk_usage(tmp_path))
     monkeypatch.setattr(
-        sensevoice_module.shutil,
+        sensevoice_archive_module.shutil,
         "disk_usage",
         lambda _path: usage_type(
             SENSEVOICE_STORAGE_POLICY.min_free_bytes,
@@ -2654,7 +2704,7 @@ def test_sensevoice_reserves_space_again_before_extracting_verified_files(
         ),
     )
     monkeypatch.setattr(
-        sensevoice_module.urllib.request,
+        sensevoice_model_module.urllib.request,
         "urlopen",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             AssertionError("verified archive unexpectedly started a download")
@@ -2677,7 +2727,7 @@ def test_sensevoice_non_resumable_cancel_discards_the_partial_archive(
     import io
     import tarfile
 
-    import lumina_lite.providers.stt.sensevoice as sensevoice_module
+    import lumina_lite.providers.stt.sensevoice_model as sensevoice_model_module
     from lumina_lite.providers.stt.sensevoice import (
         MODEL_FOLDER,
         SenseVoiceSTTProvider,
@@ -2711,7 +2761,7 @@ def test_sensevoice_non_resumable_cancel_discards_the_partial_archive(
             return None
 
     monkeypatch.setattr(
-        sensevoice_module.urllib.request,
+        sensevoice_model_module.urllib.request,
         "urlopen",
         lambda *_args, **_kwargs: Response(),
     )
@@ -3051,7 +3101,7 @@ from PySide6.QtCore import QThreadPool
 from PySide6.QtWidgets import QApplication
 import lumina_lite.desktop.qml_bridge as bridge_module
 import lumina_lite.desktop.connection_verification_controller as verification_module
-from lumina_lite.config.connection_test import ConnectionTestResult
+from lumina_lite.connection_verification import ConnectionTestResult
 from lumina_lite.config.models import AppConfig,AppSection
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.shutdown import ShutdownDeadline

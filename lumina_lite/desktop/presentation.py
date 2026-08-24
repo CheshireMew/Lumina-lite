@@ -310,18 +310,38 @@ def setup_check_text(payload: dict[str, object], tr: Translator) -> str:
         lines.append(tr.t("main.setup_check.agent_connection_missing"))
     if workspace_missing:
         lines.append(tr.t("main.setup_check.workspace_missing"))
-    lines.append(tr.t("main.setup_check.next_step"))
+    if chat_provider_missing:
+        lines.append(tr.t("main.setup_check.next_step.connections"))
+    if missing or execution_missing or workspace_missing:
+        lines.append(tr.t("main.setup_check.next_step.agent"))
     return "\n".join(lines)
 
 
 def agent_task_detail_text(payload: dict[str, object], tr: Translator) -> str:
     none = tr.t("main.agent_task.details_none")
+    raw_status = str(payload.get("status") or "")
+    status_label = str(payload.get("status_label") or "")
+    if not status_label and raw_status in {"pending", "running", "completed", "failed"}:
+        status_label = tr.t(f"main.agent_task.plan_step.{raw_status}")
+    raw_cli_id = str(payload.get("cli_id") or "")
+    cli_label = {
+        "lumina_cli": "Lumina CLI",
+        "claude_code": "Claude Code",
+        "codex_cli": "Codex CLI",
+        "grok_build": "Grok Build",
+    }.get(raw_cli_id, raw_cli_id or none)
+    raw_permission_mode = str(payload.get("permission_mode") or "")
+    permission_label = (
+        tr.t(f"main.agent_task.permission_mode.{raw_permission_mode}")
+        if raw_permission_mode in {"plan", "accept_edits", "auto"}
+        else none
+    )
     lines = [
         str(payload.get("goal") or tr.t("main.agent_task.title")),
         " · ".join(
             value
             for value in (
-                str(payload.get("status_label") or payload.get("status") or ""),
+                status_label,
                 str(payload.get("stage_label") or ""),
                 str(payload.get("elapsed_text") or ""),
             )
@@ -335,11 +355,11 @@ def agent_task_detail_text(payload: dict[str, object], tr: Translator) -> str:
         ),
         tr.t(
             "main.agent_task.details_cli",
-            value=str(payload.get("cli_id") or none),
+            value=cli_label,
         ),
         tr.t(
             "main.agent_task.details_permission_mode",
-            value=str(payload.get("permission_mode") or none),
+            value=permission_label,
         ),
     ]
 

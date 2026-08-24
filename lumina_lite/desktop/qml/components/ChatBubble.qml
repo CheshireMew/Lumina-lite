@@ -75,7 +75,7 @@ Item {
                 visible: root.typing
                 width: 46
                 height: visible ? 18 : 0
-                Accessible.name: bridge.system.tr("main.typing")
+                Accessible.name: I18n.tr("main.typing")
 
                 Row {
                     anchors.verticalCenter: parent.verticalCenter

@@ -1,15 +1,5 @@
-from __future__ import annotations
+"""Compatibility import for the neutral conversation context contract."""
 
-from dataclasses import dataclass
+from lumina_lite.contracts.context import CompanionContext
 
-
-@dataclass(frozen=True)
-class CompanionContext:
-    user_id: str
-    user_name: str
-    avatar_id: str
-    session_id: str = "default"
-    turn_id: str = ""
-    trace_id: str = ""
-    parent_trace_id: str = ""
-    workspace_root: str = ""
+__all__ = ["CompanionContext"]

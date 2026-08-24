@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from lumina_lite.companion.events import EventType
+from lumina_lite.contracts.events import EventType
 from lumina_lite.memory.context_service import STABLE_SECTION_CHAR_LIMIT
 from lumina_lite.memory.evidence import MemoryEvidence, normalize_memory_evidence
 from lumina_lite.memory.markdown_store import MarkdownMemoryStore

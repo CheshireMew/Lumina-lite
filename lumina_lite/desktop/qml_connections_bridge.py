@@ -5,7 +5,7 @@ import threading
 from collections.abc import Callable
 from uuid import uuid4
 
-from PySide6.QtCore import Property, QObject, Signal, Slot
+from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
 from lumina_lite.companion.runtime_contracts import AgentConnectionRuntimePort
 from lumina_lite.config.ollama import discover_ollama_models
@@ -14,10 +14,15 @@ from lumina_lite.desktop.config_mutation_queue import ConfigMutationOutcome
 from lumina_lite.desktop.connection_verification_controller import (
     ConnectionVerificationController,
 )
+from lumina_lite.desktop.connection_view_model import (
+    ConnectionViewModel,
+    build_connection_view_state,
+    validate_provider_profile,
+)
 from lumina_lite.desktop.qml_configuration_bridge import QmlConfigurationBridge
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
 from lumina_lite.desktop.settings_controller import DesktopSettingsController
-from lumina_lite.desktop.task_runner import DesktopTaskRunner
+from lumina_lite.desktop.task_runner import DesktopTaskRunner, DesktopWorkLane
 
 logger = logging.getLogger("lumina_lite.desktop.connections_bridge")
 
@@ -36,6 +41,8 @@ class QmlConnectionsBridge(QObject):
     agentAccountProgressReceived = Signal(object)
     agentExtensionsChanged = Signal()
     ollamaModelsChanged = Signal()
+    providerDraftChanged = Signal()
+    routingViewChanged = Signal()
 
     def __init__(
         self,
@@ -56,6 +63,19 @@ class QmlConnectionsBridge(QObject):
         self._configuration = configuration
         self._refresh_capabilities = refresh_capabilities
         self._shutdown_requested = False
+        self._view = ConnectionViewModel(
+            snapshot=self._controller.provider_snapshot,
+            translate=self._system.i18n.t,
+        )
+        self._provider_draft: dict[str, object] | None = None
+        self._provider_draft_session_id = ""
+        self._provider_draft_revision = 0
+        self._provider_saved_revision = 0
+        self._provider_enqueued_revision = 0
+        self._provider_draft_timer = QTimer(self)
+        self._provider_draft_timer.setSingleShot(True)
+        self._provider_draft_timer.setInterval(650)
+        self._provider_draft_timer.timeout.connect(self.flush_provider_draft)
         self._cli_install_cancel_requested = threading.Event()
         self._agent_extensions: dict[str, object] = {
             "loading": False,
@@ -84,7 +104,7 @@ class QmlConnectionsBridge(QObject):
             refresh_capabilities=refresh_capabilities,
         )
         self.agentAccountProgressReceived.connect(self._accept_agent_account_progress)
-        self._system.languageChanged.connect(self.agentAccountChanged.emit)
+        self._system.languageChanged.connect(self._handle_language_changed)
 
     @Property(bool, notify=connectionTestBusyChanged)
     def connectionTestBusy(self) -> bool:
@@ -106,23 +126,155 @@ class QmlConnectionsBridge(QObject):
     def ollamaDiscoveryBusy(self) -> bool:
         return self._ollama_discovery_busy
 
+    @Property(bool, notify=providerDraftChanged)
+    def providerDraftDirty(self) -> bool:
+        return self._provider_draft_revision > self._provider_saved_revision
+
+    @Property(bool, notify=providerDraftChanged)
+    def providerSavePending(self) -> bool:
+        return self._configuration.contains("provider-editor")
+
+    @Property(str, notify=providerDraftChanged)
+    def providerDraftSessionId(self) -> str:
+        return self._provider_draft_session_id
+
+    @Property(int, notify=providerDraftChanged)
+    def providerDraftRevision(self) -> int:
+        return self._provider_draft_revision
+
+    @Property("QVariantMap", notify=routingViewChanged)  # type: ignore[arg-type]
+    def routingViewState(self) -> dict[str, object]:
+        return self._view.state
+
     @Slot(result="QVariantMap")
     def providerSnapshot(self) -> dict[str, object]:
         return self._controller.provider_snapshot()
 
+    @Slot(str, str, str, result="QVariantMap")
+    def connectionViewState(
+        self,
+        cli_id: str = "",
+        auth_mode: str = "",
+        execution_profile_id: str = "",
+    ) -> dict[str, object]:
+        return build_connection_view_state(
+            self._controller.provider_snapshot(),
+            translate=self._system.i18n.t,
+            cli_id=cli_id,
+            auth_mode=auth_mode,
+            execution_profile_id=execution_profile_id,
+        )
+
+    @Slot(bool, result="QVariantMap")
+    def reloadConnectionView(self, preserve_draft: bool = True) -> dict[str, object]:
+        state = self._view.reload(preserve_draft=preserve_draft)
+        self.routingViewChanged.emit()
+        return state
+
+    @Slot("QVariantMap", result="QVariantMap")
+    def updateRoutingDraft(self, values: dict[str, object]) -> dict[str, object]:
+        state = self._view.update_routing(dict(values))
+        self.routingViewChanged.emit()
+        return state
+
+    @Slot("QVariantMap", result="QVariantMap")
+    def validateProviderDraft(self, profile: dict[str, object]) -> dict[str, str]:
+        snapshot = self._controller.provider_snapshot()
+        boundaries = snapshot.get("boundaries")
+        boundary_map = boundaries if isinstance(boundaries, dict) else {}
+        numeric = boundary_map.get("numeric")
+        numeric_map = numeric if isinstance(numeric, dict) else {}
+
+        def boundary(name: str) -> tuple[int, int]:
+            raw = numeric_map.get(name)
+            values = raw if isinstance(raw, dict) else {}
+            return (
+                int(str(values.get("minimum") or 0)),
+                int(str(values.get("maximum") or 0)),
+            )
+
+        return validate_provider_profile(
+            dict(profile),
+            numeric_boundary=boundary,
+            required_name_message=self._system.i18n.t("connections.name_required"),
+            range_message=lambda field, minimum, maximum: self._system.i18n.t(
+                "settings.validation.integer_range",
+                field=self._system.i18n.t(f"connections.{field}"),
+                minimum=minimum,
+                maximum=maximum,
+            ),
+        )
+
     @Slot("QVariantMap", result=bool)
     def saveProvider(self, raw_profile: dict[str, object]) -> bool:
-        if self._configuration.contains("provider-editor"):
-            return False
         payload = dict(raw_profile)
-        request_id = str(payload.pop("_edit_session_id", "") or uuid4().hex)
+        request_id = str(payload.pop("_edit_session_id", "") or self._provider_draft_session_id or uuid4().hex)
         source_profile_id = str(payload.get("profile_id") or "")
         try:
             revision = int(str(payload.pop("_edit_revision", 0)))
         except (TypeError, ValueError):
             revision = 0
+        return self._enqueue_provider_save(
+            payload,
+            request_id=request_id,
+            revision=revision,
+            source_profile_id=source_profile_id,
+        )
+
+    @Slot(str, result=str)
+    def beginProviderDraft(self, _profile_id: str = "") -> str:
+        self._provider_draft_session_id = f"provider-editor-{uuid4().hex}"
+        self._provider_draft = None
+        self._provider_draft_revision = 0
+        self._provider_saved_revision = 0
+        self._provider_enqueued_revision = 0
+        self._provider_draft_timer.stop()
+        self.providerDraftChanged.emit()
+        return self._provider_draft_session_id
+
+    @Slot("QVariantMap", bool, result=bool)
+    def stageProvider(self, raw_profile: dict[str, object], immediate: bool = False) -> bool:
+        if self._shutdown_requested:
+            return False
+        if not self._provider_draft_session_id:
+            self.beginProviderDraft(str(raw_profile.get("profile_id") or ""))
+        self._provider_draft = dict(raw_profile)
+        self._provider_draft_revision += 1
+        self.providerDraftChanged.emit()
+        if immediate:
+            self._provider_draft_timer.stop()
+            return self.flush_provider_draft()
+        self._provider_draft_timer.start()
+        return True
+
+    @Slot(result=bool)
+    def flushProviderDraft(self) -> bool:
+        return self.flush_provider_draft()
+
+    def flush_provider_draft(self) -> bool:
+        payload = self._provider_draft
+        if payload is None or self._provider_draft_revision <= self._provider_saved_revision:
+            return True
+        revision = self._provider_draft_revision
+        if revision <= self._provider_enqueued_revision:
+            return True
+        return self._enqueue_provider_save(
+            dict(payload),
+            request_id=self._provider_draft_session_id,
+            revision=revision,
+            source_profile_id=str(payload.get("profile_id") or ""),
+        )
+
+    def _enqueue_provider_save(
+        self,
+        payload: dict[str, object],
+        *,
+        request_id: str,
+        revision: int,
+        source_profile_id: str,
+    ) -> bool:
         default_name = self._system.i18n.t("connections.unnamed_connection")
-        self._configuration.enqueue(
+        accepted = self._configuration.enqueue(
             "provider-editor",
             lambda: self._controller.save_provider(
                 payload,
@@ -134,8 +286,15 @@ class QmlConnectionsBridge(QObject):
                 source_profile_id,
                 outcome,
             ),
+            replace_pending=True,
         )
-        return True
+        if accepted and request_id == self._provider_draft_session_id:
+            self._provider_enqueued_revision = max(
+                self._provider_enqueued_revision,
+                revision,
+            )
+        self.providerDraftChanged.emit()
+        return accepted
 
     @Slot(str, result=bool)
     def deleteProvider(self, profile_id: str) -> bool:
@@ -152,20 +311,13 @@ class QmlConnectionsBridge(QObject):
 
     @Slot("QVariantMap", result=bool)
     def saveRoutingSettings(self, values: dict[str, object]) -> bool:
-        payload = dict(values)
-        patch: dict[str, object] = {
-            "agent": {
-                "cli_id": str(payload.get("cli_id") or ""),
-                "auth_mode": str(payload.get("auth_mode") or ""),
-                "permission_mode": str(payload.get("permission_mode") or ""),
-            },
-            "ai": {
-                "chat_profile_id": str(payload.get("chat_profile_id") or ""),
-                "execution_profile_id": str(
-                    payload.get("execution_profile_id") or ""
-                ),
-            },
-        }
+        self._view.update_routing(dict(values))
+        self.routingViewChanged.emit()
+        return self.saveRoutingDraft()
+
+    @Slot(result=bool)
+    def saveRoutingDraft(self) -> bool:
+        patch = self._view.routing_patch()
         self._configuration.enqueue(
             "routing",
             lambda: self._controller.save(patch),
@@ -220,6 +372,9 @@ class QmlConnectionsBridge(QObject):
             token,
             lambda: discover_ollama_models(endpoint),
             finish,
+            lane=DesktopWorkLane.PROBE,
+            deadline_seconds=30,
+            failed=lambda _error: self._settle_ollama_discovery(),
         )
         return True
 
@@ -246,6 +401,8 @@ class QmlConnectionsBridge(QObject):
                 cancel_event=self._cli_install_cancel_requested,
             ),
             complete,
+            lane=DesktopWorkLane.IO,
+            cancel=self._cli_install_cancel_requested.set,
         )
 
     @Slot(result=bool)
@@ -285,8 +442,28 @@ class QmlConnectionsBridge(QObject):
             self._agent_extensions = {**value, "loading": False}
             self.agentExtensionsChanged.emit()
 
-        self._task_runner.start(token, load, finish)
+        self._task_runner.start(
+            token,
+            load,
+            finish,
+            lane=DesktopWorkLane.PROBE,
+            deadline_seconds=30,
+            failed=lambda _error: self._settle_agent_extensions(),
+        )
         return True
+
+    def _settle_ollama_discovery(self) -> None:
+        if self._ollama_discovery_busy:
+            self._ollama_discovery_busy = False
+            self.ollamaModelsChanged.emit()
+
+    def _settle_agent_extensions(self) -> None:
+        if bool(self._agent_extensions.get("loading")):
+            self._agent_extensions = {
+                **self._agent_extensions,
+                "loading": False,
+            }
+            self.agentExtensionsChanged.emit()
 
     @Slot(result=bool)
     def refreshAgentAccountStatus(self) -> bool:
@@ -301,6 +478,8 @@ class QmlConnectionsBridge(QObject):
         return self._account.cancel()
 
     def notify_options_changed(self) -> None:
+        self._view.reload(preserve_draft=True)
+        self.routingViewChanged.emit()
         self.optionsChanged.emit()
         self.agentAccountChanged.emit()
 
@@ -315,6 +494,7 @@ class QmlConnectionsBridge(QObject):
         if self._shutdown_requested:
             return
         self._shutdown_requested = True
+        self._provider_draft_timer.stop()
         self._cli_install_cancel_requested.set()
         self._account.shutdown()
 
@@ -334,6 +514,10 @@ class QmlConnectionsBridge(QObject):
     ) -> None:
         saved_id = str(outcome.value or "") if outcome.ok else ""
         if not saved_id:
+            if request_id == self._provider_draft_session_id:
+                if revision >= self._provider_enqueued_revision:
+                    self._provider_enqueued_revision = self._provider_saved_revision
+                self.providerDraftChanged.emit()
             message = outcome.error or "Provider save returned an invalid result."
             logger.error(
                 "PROVIDER SAVE FAILED | exception_type=%s | error=%s",
@@ -354,6 +538,16 @@ class QmlConnectionsBridge(QObject):
                 message,
             )
             return
+        if request_id == self._provider_draft_session_id:
+            self._provider_saved_revision = max(
+                self._provider_saved_revision,
+                revision,
+            )
+            if self._provider_draft_revision <= self._provider_saved_revision:
+                self._provider_draft = None
+            else:
+                self._provider_draft_timer.start()
+            self.providerDraftChanged.emit()
         self._refresh_capabilities()
         self.providerSaveFinished.emit(
             request_id,
@@ -405,3 +599,9 @@ class QmlConnectionsBridge(QObject):
     @Slot(object)
     def _accept_agent_account_progress(self, status: object) -> None:
         self._account.accept_progress(status)
+
+    @Slot()
+    def _handle_language_changed(self) -> None:
+        self._view.reload(preserve_draft=True)
+        self.routingViewChanged.emit()
+        self.agentAccountChanged.emit()

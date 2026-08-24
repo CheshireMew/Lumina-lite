@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -14,8 +13,6 @@ from lumina_lite.companion.agent_cli_protocol import (
     CODEX_CLI_ARGV_POLICY,
     CODEX_CLI_ENGINE,
     _codex_app_server_command,
-    _codex_permission_options,
-    _message_error_text,
     _permission_tool_detail,
 )
 from lumina_lite.companion.agent_models import (
@@ -28,13 +25,17 @@ from lumina_lite.companion.agent_process import (
     start_cli_process,
     write_json_process_message,
 )
+from lumina_lite.companion.agent_protocol_sessions import (
+    CapabilityProbeCache,
+    CodexAppServerBootstrap,
+)
 from lumina_lite.companion.cli_capability_probe import JsonRpcProcessProbe
-from lumina_lite.companion.events import EventBus
 from lumina_lite.companion.workspace_policy import (
     evaluate_tool_request,
     outside_workspace_path,
 )
 from lumina_lite.config.models import CliProviderConfig
+from lumina_lite.contracts.events import EventBus
 from lumina_lite.subprocess_environment import (
     platform_process_command,
     run_external_process,
@@ -96,10 +97,7 @@ class CodexCliBackend(ExternalCliBackendBase):
             auth_mode=auth_mode,
             permission_mode=permission_mode,
         )
-        self._app_server_probe_cache: tuple[
-            float,
-            dict[str, object],
-        ] | None = None
+        self._app_server_probe_cache = CapabilityProbeCache()
 
     def _command(self) -> list[str]:
         command = [CODEX_CLI_ARGV_POLICY.default_executable]
@@ -189,14 +187,9 @@ class CodexCliBackend(ExternalCliBackendBase):
         self,
         executable: str,
     ) -> dict[str, object]:
-        now = time.monotonic()
-        cached = self._app_server_probe_cache
-        if cached is not None and now < cached[0]:
-            return dict(cached[1])
-        result = self._probe_isolated_app_server(executable)
-        ttl = 300.0 if result.get("available") else 15.0
-        self._app_server_probe_cache = (now + ttl, dict(result))
-        return result
+        return self._app_server_probe_cache.get_or_probe(
+            lambda: self._probe_isolated_app_server(executable)
+        )
 
     def _probe_isolated_app_server(self, executable: str) -> dict[str, object]:
         if not executable:
@@ -223,42 +216,13 @@ class CodexCliBackend(ExternalCliBackendBase):
                 env=self._process_env(),
                 timeout_seconds=5,
             ) as probe:
-                probe.request(
-                    "initialize",
-                    {
-                        "clientInfo": {
-                            "name": "lumina-lite-capability-probe",
-                            "title": "Lumina Lite",
-                            "version": "1",
-                        },
-                        "capabilities": {"experimentalApi": True},
-                    },
-                )
-                probe.notify("initialized")
-                sandbox, approval = _codex_permission_options(
-                    self._permissions.mode
-                )
-                thread_params: dict[str, object] = {
-                    "cwd": str(probe_root),
-                    "approvalPolicy": approval,
-                    "approvalsReviewer": "user",
-                    "sandbox": sandbox,
-                    "runtimeWorkspaceRoots": [str(probe_root)],
-                    "ephemeral": True,
-                }
-                if self._cli_config.model:
-                    thread_params["model"] = self._cli_config.model
-                response = probe.request("thread/start", thread_params)
-                result = response.get("result")
-                thread = (
-                    result.get("thread")
-                    if isinstance(result, dict)
-                    else None
-                )
-                if not isinstance(thread, dict) or not thread.get("id"):
-                    raise RuntimeError(
-                        "Codex thread/start did not return a thread id."
-                    )
+                CodexAppServerBootstrap(
+                    request=probe.request,
+                    notify=probe.notify,
+                    workspace_root=probe_root,
+                    permission_mode=self._permissions.mode,
+                    model=self._cli_config.model,
+                ).open()
         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
             return {
                 "available": False,
@@ -442,84 +406,34 @@ class CodexCliBackend(ExternalCliBackendBase):
             protocol="Codex app-server",
         )
         try:
-            init_id = f"init-{uuid4().hex}"
-            state.expect_json_rpc_response(init_id)
-            write_json_process_message(
-                proc,
-                {
-                    "id": init_id,
-                    "method": "initialize",
-                    "params": {
-                        "clientInfo": {"name": "lumina-lite", "title": "Lumina Lite", "version": "1"},
-                        "capabilities": {"experimentalApi": True},
-                    },
-                },
-                protocol="Codex app-server",
-            )
-            init_response = monitor.wait_for_value(
-                lambda: state.take_json_rpc_response(init_id),
-                exit_error="Codex app-server exited before responding.",
-                timeout_command=["codex", "app-server"],
-            )
-            self._raise_rpc_error(init_response, "initialize")
-            write_json_process_message(
-                proc,
-                {"method": "initialized"},
-                protocol="Codex app-server",
-            )
-
-            thread_id_request = f"thread-{uuid4().hex}"
-            state.expect_json_rpc_response(thread_id_request)
-            sandbox, approval = _codex_permission_options(self._permissions.mode)
-            thread_params: dict[str, Any] = {
-                "cwd": str(self._workspace_root),
-                "approvalPolicy": approval,
-                "approvalsReviewer": "user",
-                "sandbox": sandbox,
-                "runtimeWorkspaceRoots": [str(self._workspace_root)],
-                "ephemeral": True,
-                "developerInstructions": (
-                    f"You may read files outside {self._workspace_root}, but all creation, modification, "
-                    "moves, deletions, and command working directories must remain inside that workspace."
+            thread_id = CodexAppServerBootstrap(
+                request=lambda method, params: self._codex_request(
+                    monitor,
+                    method,
+                    params,
                 ),
-            }
-            if self._cli_config.model:
-                thread_params["model"] = self._cli_config.model
-            write_json_process_message(
-                proc,
-                {"id": thread_id_request, "method": "thread/start", "params": thread_params},
-                protocol="Codex app-server",
-            )
-            thread_response = monitor.wait_for_value(
-                lambda: state.take_json_rpc_response(thread_id_request),
-                exit_error="Codex app-server exited before responding.",
-                timeout_command=["codex", "app-server"],
-            )
-            self._raise_rpc_error(thread_response, "thread/start")
-            result = thread_response.get("result")
-            thread = result.get("thread") if isinstance(result, dict) else None
-            thread_id = str(thread.get("id") or "") if isinstance(thread, dict) else ""
-            if not thread_id:
-                raise RuntimeError("Codex app-server did not return a thread id.")
+                notify=lambda method, params: write_json_process_message(
+                    proc,
+                    {"method": method, **({"params": params} if params else {})},
+                    protocol="Codex app-server",
+                ),
+                workspace_root=self._workspace_root,
+                permission_mode=self._permissions.mode,
+                model=self._cli_config.model,
+                developer_instructions=(
+                    f"You may read files outside {self._workspace_root}, but all creation, "
+                    "modification, moves, deletions, and command working directories must "
+                    "remain inside that workspace."
+                ),
+            ).open()
 
-            turn_request = f"turn-{uuid4().hex}"
-            state.expect_json_rpc_response(turn_request)
-            write_json_process_message(
-                proc,
+            self._codex_request(
+                monitor,
+                "turn/start",
                 {
-                    "id": turn_request,
-                    "method": "turn/start",
-                    "params": {
-                        "threadId": thread_id,
-                        "input": [{"type": "text", "text": prompt}],
-                    },
+                    "threadId": thread_id,
+                    "input": [{"type": "text", "text": prompt}],
                 },
-                protocol="Codex app-server",
-            )
-            monitor.wait_for_value(
-                lambda: state.take_json_rpc_response(turn_request),
-                exit_error="Codex app-server exited before responding.",
-                timeout_command=["codex", "app-server"],
             )
             monitor.wait_until(lambda: state.saw_result)
         finally:
@@ -531,10 +445,24 @@ class CodexCliBackend(ExternalCliBackendBase):
             permission_question=state.permission_question,
         )
 
-    @staticmethod
-    def _raise_rpc_error(response: dict[str, Any], method: str) -> None:
-        if response.get("error"):
-            raise RuntimeError(f"Codex {method} failed: {_message_error_text(response)}")
+    def _codex_request(
+        self,
+        monitor: "CliProcessMonitor",
+        method: str,
+        params: dict[str, object],
+    ) -> dict[str, Any]:
+        request_id = f"codex-{uuid4().hex}"
+        monitor.state.expect_json_rpc_response(request_id)
+        write_json_process_message(
+            monitor.process,
+            {"id": request_id, "method": method, "params": params},
+            protocol="Codex app-server",
+        )
+        return monitor.wait_for_value(
+            lambda: monitor.state.take_json_rpc_response(request_id),
+            exit_error=f"Codex app-server exited during {method}.",
+            timeout_command=["codex", "app-server"],
+        )
 
 
 def _controlled_codex_options() -> list[str]:

@@ -20,6 +20,8 @@ ApplicationWindow {
     property Item overlayReturnFocusItem: null
     property string observedOverlay: ""
     property bool motionOpen: false
+    property int settingsTab: 0
+    property int setupStep: 0
 
     function restoreOverlayFocus() {
         const target = overlayReturnFocusItem
@@ -49,6 +51,16 @@ ApplicationWindow {
         if (overlay.length > 0)
             overlayStack = overlayStack.concat([overlay])
         overlay = target
+    }
+
+    function showSettings(tab) {
+        settingsTab = tab
+        showPrimaryOverlay("settings")
+    }
+
+    function pushSettings(tab) {
+        settingsTab = tab
+        pushOverlay("settings")
     }
 
     function closeOverlay() {
@@ -142,7 +154,7 @@ ApplicationWindow {
                 Button {
                     id: windowControlButton
                     width:50;height:titleBar.height;padding:0;hoverEnabled:true
-                    Accessible.name: bridge.system.tr(modelData.label)
+                    Accessible.name: I18n.tr(modelData.label)
                     Accessible.role: Accessible.Button
                     contentItem:Text{text:modelData.glyph;color:Theme.textMuted;font.family:Theme.iconFont;font.pixelSize:11;horizontalAlignment:Text.AlignHCenter;verticalAlignment:Text.AlignVCenter}
                     background:Rectangle{color:windowControlButton.hovered?(modelData.action==="close"?"#B8D9475A":"#14FFFFFF"):"transparent"}
@@ -178,13 +190,13 @@ ApplicationWindow {
                 }
             }
             Rectangle { width:34;height:1;color:Theme.border;anchors.horizontalCenter:parent.horizontalCenter }
-            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE8BD";label:bridge.system.tr("main.conversation");selected:window.overlay==="";onClicked:window.showPrimaryOverlay("") }
-            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE968";label:bridge.system.tr("main.ai_connections");selected:window.overlay==="connections";accentColor:Theme.mint;onClicked:window.showPrimaryOverlay("connections") }
-            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE8F1";label:bridge.system.tr("main.memory");selected:window.overlay==="memory";accentColor:Theme.gold;onClicked:window.showPrimaryOverlay("memory") }
-            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D9";label:bridge.system.tr("main.turn_state");selected:window.overlay==="state";accentColor:Theme.lavender;onClicked:window.showPrimaryOverlay("state") }
-            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D2";label:bridge.system.tr("main.logs");selected:window.overlay==="logs";accentColor:Theme.mint;onClicked:window.showPrimaryOverlay("logs") }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE8BD";label:I18n.tr("main.conversation");selected:window.overlay==="";onClicked:window.showPrimaryOverlay("") }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE968";label:I18n.tr("main.ai_connections");selected:window.overlay==="connections";accentColor:Theme.mint;onClicked:window.showPrimaryOverlay("connections") }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE8F1";label:I18n.tr("main.memory");selected:window.overlay==="memory";accentColor:Theme.gold;onClicked:window.showPrimaryOverlay("memory") }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D9";label:I18n.tr("main.turn_state");selected:window.overlay==="state";accentColor:Theme.lavender;onClicked:window.showPrimaryOverlay("state") }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D2";label:I18n.tr("main.logs");selected:window.overlay==="logs";accentColor:Theme.mint;onClicked:window.showPrimaryOverlay("logs") }
             Item { width:1;height:8 }
-            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D5";label:bridge.system.tr("main.motion");selected:window.motionOpen;accentColor:Theme.accent;onClicked:window.motionOpen=!window.motionOpen }
+            IconButton { anchors.horizontalCenter:parent.horizontalCenter;glyph:"\uE9D5";label:I18n.tr("main.motion");selected:window.motionOpen;accentColor:Theme.accent;onClicked:window.motionOpen=!window.motionOpen }
         }
 
         IconButton {
@@ -192,9 +204,9 @@ ApplicationWindow {
             anchors.bottom: parent.bottom
             anchors.bottomMargin: 10
             glyph: "\uE713"
-            label: bridge.system.tr("main.settings")
+            label: I18n.tr("main.settings")
             selected: window.overlay === "settings"
-            onClicked: window.showPrimaryOverlay("settings")
+            onClicked: window.showSettings(0)
         }
     }
 
@@ -213,7 +225,9 @@ ApplicationWindow {
             Layout.fillHeight: true
             Layout.preferredWidth: Math.max(310, (window.width - nav.width - 72) * 0.37)
             Layout.minimumWidth: 280
-            onRequestSettings: window.showPrimaryOverlay("settings")
+            onRequestSettings: window.showSettings(1)
+            onRequestAgentSettings: window.showSettings(3)
+            onRequestConnections: window.showPrimaryOverlay("connections")
         }
         ChatPane {
             Layout.fillWidth: true
@@ -252,13 +266,22 @@ ApplicationWindow {
         }
     }
 
-    Component { id:settingsComponent; SettingsView { onCloseRequested:window.closeOverlay(); onSetupRequested:window.pushOverlay("setup") } }
+    Component { id:settingsComponent; SettingsView { tab:window.settingsTab; onCloseRequested:window.closeOverlay(); onSetupRequested:window.pushOverlay("setup") } }
     Component { id:connectionsComponent; ConnectionsView { onCloseRequested:window.closeOverlay() } }
     Component { id:memoryComponent; MemoryView { onCloseRequested:window.closeOverlay() } }
     Component { id:stateComponent; StateView { onCloseRequested:window.closeOverlay() } }
     Component { id:logsComponent; LogView { onCloseRequested:window.closeOverlay() } }
     Component { id:historyComponent; HistoryView { onCloseRequested:window.closeOverlay() } }
-    Component { id:setupComponent; SetupWizard { onCloseRequested:window.closeOverlay(); onOpenRequested:target => window.pushOverlay(target) } }
+    Component {
+        id: setupComponent
+        SetupWizard {
+            initialStep: window.setupStep
+            onProgressChanged: currentStep => window.setupStep = currentStep
+            onCloseRequested: window.closeOverlay()
+            onOpenConnectionsRequested: window.pushOverlay("connections")
+            onOpenSettingsRequested: tab => window.pushSettings(tab)
+        }
+    }
 
     Toast {
         z: 50

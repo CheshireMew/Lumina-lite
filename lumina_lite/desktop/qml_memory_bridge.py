@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
-from lumina_lite.companion.events import EventType, RuntimeEvent
 from lumina_lite.companion.runtime_contracts import MemoryRuntimePort
+from lumina_lite.contracts.events import EventType, RuntimeEvent
 from lumina_lite.desktop.memory_panel_controller import MemoryPanelController
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
-from lumina_lite.desktop.task_runner import DesktopTaskRunner
+from lumina_lite.desktop.task_runner import DesktopTaskRunner, DesktopWorkLane
 
 MEMORY_CHANGED_EVENTS = {
     EventType.MEMORY_INDEX_REBUILT,
@@ -34,7 +34,12 @@ class QmlMemoryBridge(QObject):
         self._panel = MemoryPanelController(
             runtime=runtime,
             translator=lambda: system.i18n,
-            start_task=task_runner.start,
+            start_task=lambda token, work, complete: task_runner.start(
+                token,
+                work,
+                complete,
+                lane=DesktopWorkLane.IO,
+            ),
             show_toast=system.show_toast,
             emit_changed=self.changed.emit,
             create_finished=self.createMemoryFinished.emit,

@@ -14,8 +14,9 @@ from lumina_lite.atomic_io import (
     atomic_write_text,
     durable_append_text,
 )
-from lumina_lite.companion.role.models import (
+from lumina_lite.contracts.role_state import (
     CharacterState,
+    CuratorTendencyOperation,
     RelationshipState,
     RoleState,
     RoleTendency,
@@ -93,16 +94,6 @@ class RoleStateValidationError(ValueError):
 
 class RoleStateRevisionExhaustedError(RoleStateValidationError):
     pass
-
-
-@dataclass(frozen=True)
-class CuratorTendencyOperation:
-    action: str
-    tendency_id: str = ""
-    content: str = ""
-    confidence: float = 0.0
-    evidence: tuple[RoleTendencyEvidence, ...] = ()
-    evidence_mode: str = "implicit"
 
 
 class RoleStateStore:

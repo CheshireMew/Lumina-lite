@@ -3,10 +3,12 @@ from __future__ import annotations
 from typing import Any
 
 from lumina_lite.companion.task_brief import validate_task_brief_payload
+from lumina_lite.contracts.lumina_cli import (
+    LUMINA_CLI_RUNTIME_VERSION as LUMINA_CLI_RUNTIME_VERSION,
+)
 
 LUMINA_CLI_PROTOCOL_VERSION = "lumina.agent.v2"
 LUMINA_CLI_RUNTIME_ID = "lumina-cli"
-LUMINA_CLI_RUNTIME_VERSION = "0.2.0"
 
 
 def task_brief_to_wire(value: dict[str, object]) -> dict[str, object]:

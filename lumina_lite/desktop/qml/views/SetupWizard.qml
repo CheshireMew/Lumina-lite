@@ -7,17 +7,23 @@ import "../components"
 OverlayShell {
     id: root
     objectName: "setupWizard"
-    title: bridge.system.tr("setup.title")
-    subtitle: bridge.system.tr("setup.subtitle")
+    title: I18n.tr("setup.title")
+    subtitle: I18n.tr("setup.subtitle")
     statusText: bridge.configuration.deferred
-                ? bridge.system.tr("settings.changes_deferred.status") : ""
+                ? I18n.tr("settings.changes_deferred.status") : ""
     glyph: "\uE9D9"
-    property int step: 0
+    closeOnBackdrop: false
+    property int initialStep: 0
+    property int step: Math.max(0, Math.min(4, initialStep))
     property var snapshot: ({})
     property var accountStatus: bridge.connections.agentAccountStatus
     property string connectionTestState: ""
     property string connectionTestMessage: ""
-    signal openRequested(string target)
+    signal openConnectionsRequested()
+    signal openSettingsRequested(int tab)
+    signal progressChanged(int currentStep)
+
+    onStepChanged: progressChanged(step)
 
     function refresh() {
         snapshot = bridge.setup.diagnosticSnapshot()
@@ -34,18 +40,18 @@ OverlayShell {
                             && ["checking", "starting", "cancelling"].indexOf(accountAuth.phase) >= 0
         return [
             {
-                "label": bridge.system.tr("setup.chat"),
+                "label": I18n.tr("setup.chat"),
                 "ok": !!chat.verified,
                 "pending": false,
                 "detail": !chat.configured
-                          ? (chat.name || chat.profile_id || "-")
+                          ? I18n.tr("setup.not_configured")
                           : (chat.verified
-                             ? bridge.system.tr("setup.chat_verified")
-                             : bridge.system.tr("setup.chat_not_verified"))
+                             ? I18n.tr("setup.chat_verified")
+                             : I18n.tr("setup.chat_not_verified"))
             },
-            {"label": bridge.system.tr("setup.cli"), "ok": !execution.required || !!cli.installed, "pending": cliPending, "detail": cliPending ? bridge.system.tr("setup.probing") : (cli.name || execution.cli_id || "-")},
-            {"label": bridge.system.tr("setup.execution"), "ok": !!execution.configured && (execution.auth_mode !== "account" || !!accountAuth.authenticated), "pending": authPending, "detail": authPending ? bridge.system.tr("setup.probing") : (execution.required ? (execution.auth_mode === "account" ? (accountAuth.phaseText || "-") : (execution.name || execution.auth_mode || "-")) : bridge.system.tr("setup.optional"))},
-            {"label": bridge.system.tr("setup.workspace"), "ok": !!snapshot.workspace_ok, "pending": false, "detail": workspace.path || "-"}
+            {"label": I18n.tr("setup.cli"), "ok": !execution.required || !!cli.installed, "pending": cliPending, "detail": cliPending ? I18n.tr("setup.probing") : (cli.name || I18n.tr("setup.not_configured"))},
+            {"label": I18n.tr("setup.execution"), "ok": !!execution.configured && (execution.auth_mode !== "account" || !!accountAuth.authenticated), "pending": authPending, "detail": authPending ? I18n.tr("setup.probing") : (execution.required ? (execution.auth_mode === "account" ? (accountAuth.phaseText || I18n.tr("setup.not_configured")) : (execution.name || I18n.tr("setup.not_configured"))) : I18n.tr("setup.optional"))},
+            {"label": I18n.tr("setup.workspace"), "ok": !!snapshot.workspace_ok, "pending": false, "detail": workspace.path || I18n.tr("setup.not_configured")}
         ]
     }
 
@@ -66,8 +72,10 @@ OverlayShell {
         target: bridge.setup
         function onChanged() { root.refresh() }
         function onSetupCompletionFinished(ok, error) {
-            if (ok)
+            if (ok) {
+                root.step = 0
                 root.closeRequested()
+            }
         }
     }
 
@@ -86,7 +94,7 @@ OverlayShell {
                     anchors.margins: 12
                     spacing: 8
                     Repeater {
-                        model: [bridge.system.tr("setup.step.welcome"), bridge.system.tr("setup.step.diagnose"), bridge.system.tr("setup.step.agent"), bridge.system.tr("setup.step.voice"), bridge.system.tr("setup.step.finish")]
+                        model: [I18n.tr("setup.step.welcome"), I18n.tr("setup.step.diagnose"), I18n.tr("setup.step.agent"), I18n.tr("setup.step.voice"), I18n.tr("setup.step.finish")]
                         Rectangle {
                             width: parent.width
                             height: 44
@@ -124,8 +132,8 @@ OverlayShell {
                         id: setupHeading
                         width: parent.width
                         spacing: 8
-                        Text { text: root.step === 0 ? bridge.system.tr("setup.welcome.title") : root.step === 1 ? bridge.system.tr("setup.diagnose.title") : root.step === 2 ? bridge.system.tr("setup.agent.title") : root.step === 3 ? bridge.system.tr("setup.voice.title") : bridge.system.tr("setup.finish.title"); color:Theme.text;font.family:Theme.font;font.pixelSize:22;font.weight:Font.DemiBold }
-                        Text { width:parent.width;text:root.step === 0 ? bridge.system.tr("setup.welcome.detail") : root.step === 1 ? bridge.system.tr("setup.diagnose.detail") : root.step === 2 ? bridge.system.tr("setup.agent.detail") : root.step === 3 ? bridge.system.tr("setup.voice.detail") : bridge.system.tr("setup.finish.detail");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:13;wrapMode:Text.Wrap;lineHeight:1.3 }
+                        Text { text: root.step === 0 ? I18n.tr("setup.welcome.title") : root.step === 1 ? I18n.tr("setup.diagnose.title") : root.step === 2 ? I18n.tr("setup.agent.title") : root.step === 3 ? I18n.tr("setup.voice.title") : I18n.tr("setup.finish.title"); color:Theme.text;font.family:Theme.font;font.pixelSize:22;font.weight:Font.DemiBold }
+                        Text { width:parent.width;text:root.step === 0 ? I18n.tr("setup.welcome.detail") : root.step === 1 ? I18n.tr("setup.diagnose.detail") : root.step === 2 ? I18n.tr("setup.agent.detail") : root.step === 3 ? I18n.tr("setup.voice.detail") : I18n.tr("setup.finish.detail");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:13;wrapMode:Text.Wrap;lineHeight:1.3 }
                     }
 
                     ScrollView {
@@ -159,17 +167,17 @@ OverlayShell {
                                 }
                                 Row {
                                     spacing: 10
-                                    PrimaryButton { text:bridge.system.tr("setup.refresh"); subtle:true; onClicked:{bridge.connections.rescanCliCatalogs();root.refresh()} }
+                                    PrimaryButton { text:I18n.tr("setup.refresh"); subtle:true; onClicked:{bridge.connections.rescanCliCatalogs();root.refresh()} }
                                     PrimaryButton {
-                                        text: bridge.connections.connectionTestBusy ? bridge.system.tr("connections.testing") : bridge.system.tr("setup.test_chat")
+                                        text: bridge.connections.connectionTestBusy ? I18n.tr("connections.testing") : I18n.tr("setup.test_chat")
                                         enabled: !bridge.connections.connectionTestBusy
                                         onClicked: {
                                             root.connectionTestState = "running"
-                                            root.connectionTestMessage = bridge.system.tr("setup.testing")
+                                            root.connectionTestMessage = I18n.tr("setup.testing")
                                             bridge.connections.testActiveChatConnection()
                                         }
                                     }
-                                    PrimaryButton { text:bridge.system.tr("setup.open_connections"); subtle:true; onClicked:root.openRequested("connections") }
+                                    PrimaryButton { objectName:"setupOpenConnectionsButton"; text:I18n.tr("setup.open_connections"); subtle:true; onClicked:root.openConnectionsRequested() }
                                 }
                                 Text { visible:root.connectionTestMessage.length>0;width:parent.width;text:root.connectionTestMessage;color:root.connectionTestState==="ok"?Theme.mint:(root.connectionTestState==="error"?Theme.gold:Theme.textMuted);font.family:Theme.font;font.pixelSize:11;wrapMode:Text.Wrap }
                             }
@@ -178,7 +186,7 @@ OverlayShell {
                                 width: parent.width
                                 spacing: 12
                                 visible: root.step === 2
-                                Surface { width:parent.width;height:88; Column{anchors.fill:parent;anchors.margins:14;spacing:6;Text{text:bridge.system.trv("setup.permission", {"mode":root.snapshot.permission_mode || "plan"});color:Theme.text;font.family:Theme.font;font.pixelSize:14;font.weight:Font.DemiBold}Text{width:parent.width;text:bridge.system.tr("settings.permission_workspace_rule");color:Theme.gold;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap}} }
+                                Surface { width:parent.width;height:88; Column{anchors.fill:parent;anchors.margins:14;spacing:6;Text{text:I18n.trv("setup.permission", {"mode":root.snapshot.permission_label || I18n.tr("setup.not_configured")});color:Theme.text;font.family:Theme.font;font.pixelSize:14;font.weight:Font.DemiBold}Text{width:parent.width;text:I18n.tr("settings.permission_workspace_rule");color:Theme.gold;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap}} }
                                 AgentAccountCard {
                                     width: parent.width
                                     visible: !!(root.snapshot.execution || {}).required
@@ -188,16 +196,16 @@ OverlayShell {
                                     onCancelRequested: bridge.connections.cancelAgentAccountLogin()
                                     onRefreshRequested: bridge.connections.refreshAgentAccountStatus()
                                 }
-                                Text { width:parent.width;text:bridge.system.tr("setup.outside_read_rule");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap }
-                                PrimaryButton { text:bridge.system.tr("setup.open_settings");subtle:true;onClicked:root.openRequested("settings") }
+                                Text { width:parent.width;text:I18n.tr("setup.outside_read_rule");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap }
+                                PrimaryButton { objectName:"setupOpenAgentSettingsButton";text:I18n.tr("setup.open_agent_settings");subtle:true;onClicked:root.openSettingsRequested(3) }
                             }
 
                             Column {
                                 width: parent.width
                                 spacing: 12
                                 visible: root.step === 3
-                        Surface { width:parent.width;height:72; Row{anchors.fill:parent;anchors.margins:14;spacing:12;Text{text:"\uE720";color:Theme.accent;font.family:Theme.iconFont;font.pixelSize:18;anchors.verticalCenter:parent.verticalCenter}Text{text:bridge.system.trv("setup.mics", {"count":root.snapshot.audio_device_count || 0});color:Theme.text;font.family:Theme.font;font.pixelSize:13;anchors.verticalCenter:parent.verticalCenter}} }
-                        Surface { width:parent.width;height:72; Row{anchors.fill:parent;anchors.margins:14;spacing:12;Text{text:"\uE767";color:Theme.mint;font.family:Theme.iconFont;font.pixelSize:18;anchors.verticalCenter:parent.verticalCenter}Text{text:bridge.system.trv("setup.voices", {"provider":root.snapshot.tts_provider || "none", "count":root.snapshot.tts_voice_count || 0});color:Theme.text;font.family:Theme.font;font.pixelSize:13;anchors.verticalCenter:parent.verticalCenter}} }
+                        Surface { width:parent.width;height:72; Row{anchors.fill:parent;anchors.margins:14;spacing:12;Text{text:"\uE720";color:Theme.accent;font.family:Theme.iconFont;font.pixelSize:18;anchors.verticalCenter:parent.verticalCenter}Text{text:I18n.trv("setup.mics", {"count":root.snapshot.audio_device_count || 0});color:Theme.text;font.family:Theme.font;font.pixelSize:13;anchors.verticalCenter:parent.verticalCenter}} }
+                        Surface { width:parent.width;height:72; Row{anchors.fill:parent;anchors.margins:14;spacing:12;Text{text:"\uE767";color:Theme.mint;font.family:Theme.iconFont;font.pixelSize:18;anchors.verticalCenter:parent.verticalCenter}Text{text:I18n.trv("setup.voices", {"provider":root.snapshot.tts_provider_label || I18n.tr("setup.not_configured"), "count":root.snapshot.tts_voice_count || 0});color:Theme.text;font.family:Theme.font;font.pixelSize:13;anchors.verticalCenter:parent.verticalCenter}} }
                         Surface {
                             id: setupSpeechModelCard
                             width: parent.width
@@ -212,10 +220,10 @@ OverlayShell {
                                 Row {
                                     width: parent.width
                                     spacing: 10
-                                    Text { width:parent.width-setupSpeechPhase.width-10;text:bridge.system.tr("settings.speech_model.title");color:Theme.text;font.family:Theme.font;font.pixelSize:13;font.weight:Font.DemiBold }
+                                    Text { width:parent.width-setupSpeechPhase.width-10;text:I18n.tr("settings.speech_model.title");color:Theme.text;font.family:Theme.font;font.pixelSize:13;font.weight:Font.DemiBold }
                                     Text { id:setupSpeechPhase;text:setupSpeechModelCard.setupSpeechModelStatus.phaseText || "";color:setupSpeechModelCard.setupSpeechModelStatus.ready ? Theme.mint : Theme.gold;font.family:Theme.font;font.pixelSize:11 }
                                 }
-                                Text { width:parent.width;text:bridge.system.tr("settings.speech_model.description");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:11;wrapMode:Text.Wrap }
+                                Text { width:parent.width;text:I18n.tr("settings.speech_model.description");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:11;wrapMode:Text.Wrap }
                                 Text { width:parent.width;visible:(setupSpeechModelCard.setupSpeechModelStatus.error || "").length > 0;text:setupSpeechModelCard.setupSpeechModelStatus.error || "";color:Theme.gold;font.family:Theme.font;font.pixelSize:10;wrapMode:Text.Wrap }
                                 ProgressBar {
                                     width: parent.width
@@ -224,7 +232,7 @@ OverlayShell {
                                     from: 0
                                     to: 1
                                     value: setupSpeechModelCard.setupSpeechModelStatus.progress || 0
-                                    Accessible.name: bridge.system.tr("settings.speech_model.title")
+                                    Accessible.name: I18n.tr("settings.speech_model.title")
                                     Accessible.description: setupSpeechModelCard.setupSpeechModelStatus.progressText || ""
                                 }
                                 Row {
@@ -232,20 +240,20 @@ OverlayShell {
                                     Text { visible:setupSpeechModelCard.setupSpeechModelStatus.active;text:setupSpeechModelCard.setupSpeechModelStatus.progressText || "";color:Theme.textMuted;font.family:Theme.monoFont;font.pixelSize:10;anchors.verticalCenter:parent.verticalCenter }
                                     PrimaryButton {
                                         visible: setupSpeechModelCard.setupSpeechModelStatus.canDownload
-                                        text: setupSpeechModelCard.setupSpeechModelStatus.resumable ? bridge.system.tr("settings.speech_model.resume") : bridge.system.tr("settings.speech_model.download")
+                                        text: setupSpeechModelCard.setupSpeechModelStatus.resumable ? I18n.tr("settings.speech_model.resume") : I18n.tr("settings.speech_model.download")
                                         onClicked: bridge.speech.prepare()
                                     }
                                     PrimaryButton {
                                         visible: setupSpeechModelCard.setupSpeechModelStatus.canCancel
                                         danger: true
-                                        text: bridge.system.tr("settings.speech_model.cancel")
+                                        text: I18n.tr("settings.speech_model.cancel")
                                         onClicked: bridge.speech.cancelPreparation()
                                     }
                                 }
                             }
                         }
-                                Text { width:parent.width;text:bridge.system.tr("setup.voice_optional");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap }
-                                PrimaryButton { text:bridge.system.tr("setup.open_settings");subtle:true;onClicked:root.openRequested("settings") }
+                                Text { width:parent.width;text:I18n.tr("setup.voice_optional");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap }
+                                PrimaryButton { objectName:"setupOpenVoiceSettingsButton";text:I18n.tr("setup.open_voice_settings");subtle:true;onClicked:root.openSettingsRequested(2) }
                             }
 
                             Surface {
@@ -253,7 +261,7 @@ OverlayShell {
                                 height: 100
                                 visible: root.step === 4
                                 surfaceColor: root.snapshot.ready ? "#1848C9A9" : "#18E5B66A"
-                                Column { anchors.fill:parent;anchors.margins:16;spacing:8; Text{text:root.snapshot.ready ? bridge.system.tr("setup.ready") : bridge.system.tr("setup.needs_attention");color:Theme.text;font.family:Theme.font;font.pixelSize:16;font.weight:Font.DemiBold} Text{width:parent.width;text:root.snapshot.ready ? bridge.system.tr("setup.finish_note_ready") : bridge.system.tr("setup.finish_note_unready");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap} }
+                                Column { anchors.fill:parent;anchors.margins:16;spacing:8; Text{text:root.snapshot.ready ? I18n.tr("setup.ready") : I18n.tr("setup.needs_attention");color:Theme.text;font.family:Theme.font;font.pixelSize:16;font.weight:Font.DemiBold} Text{width:parent.width;text:root.snapshot.ready ? I18n.tr("setup.finish_note_ready") : I18n.tr("setup.finish_note_unready");color:Theme.textMuted;font.family:Theme.font;font.pixelSize:12;wrapMode:Text.Wrap} }
                             }
 
                             Item { width:1;height:12 }
@@ -267,14 +275,14 @@ OverlayShell {
                     anchors.bottom: parent.bottom
                     anchors.margins: 24
                     spacing: 10
-                    PrimaryButton { text:bridge.system.tr("setup.previous");subtle:true;visible:root.step>0;onClicked:root.step-- }
+                    PrimaryButton { text:I18n.tr("setup.previous");subtle:true;visible:root.step>0;onClicked:root.step-- }
                     PrimaryButton {
                         objectName: "setupPrimaryAction"
                         text: root.step < 4
-                              ? bridge.system.tr("setup.next")
+                              ? I18n.tr("setup.next")
                               : (root.snapshot.ready
-                                 ? bridge.system.tr("setup.complete")
-                                 : bridge.system.tr("setup.defer_and_close"))
+                                 ? I18n.tr("setup.complete")
+                                 : I18n.tr("setup.defer_and_close"))
                         enabled: root.step < 4 || !bridge.configuration.busy
                         onClicked: {
                             if (root.step < 4) {

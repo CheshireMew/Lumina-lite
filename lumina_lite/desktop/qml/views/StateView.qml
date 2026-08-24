@@ -5,8 +5,8 @@ import "../components"
 
 OverlayShell {
     id: root
-    title: bridge.system.tr("main.turn_state.title")
-    subtitle: bridge.system.tr("main.turn_state.context")
+    title: I18n.tr("main.turn_state.title")
+    subtitle: I18n.tr("main.turn_state.context")
     glyph: "\uE9D9"
     contentItem: [
         Surface {

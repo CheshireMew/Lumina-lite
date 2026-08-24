@@ -40,9 +40,9 @@ from lumina_lite.companion.agent_results import (
     interrupted_task_result,
 )
 from lumina_lite.companion.agent_task_contract import build_task_plan
-from lumina_lite.companion.events import EventBus
 from lumina_lite.companion.execution_lifecycle import ExecutionLifecycle
 from lumina_lite.config.models import CliProviderConfig
+from lumina_lite.contracts.events import EventBus
 from lumina_lite.observability import (
     current_observability_context,
     new_trace_id,

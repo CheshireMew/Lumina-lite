@@ -43,12 +43,17 @@ class AgentTaskQueueFullError(RuntimeError):
     """Raised before persistence when all pending task slots are occupied."""
 
 
+def _noop_prepare_result(_result: AgentTaskResult) -> None:
+    return
+
+
 @dataclass(frozen=True)
 class AgentTaskWork:
     task_id: str
     goal: str
     runner: Callable[[], AgentTaskResult]
     on_finished: Callable[[AgentTaskResult], None]
+    prepare_result: Callable[[AgentTaskResult], object] = _noop_prepare_result
     retry_of: str = ""
     origin_turn_id: str = ""
     task_brief: dict[str, object] = field(default_factory=dict)

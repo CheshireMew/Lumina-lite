@@ -4,7 +4,7 @@ import os
 import sys
 from pathlib import Path
 
-from lumina_lite.companion.lumina_cli_protocol import (
+from lumina_lite.contracts.lumina_cli import (
     LUMINA_CLI_RUNTIME_VERSION,
 )
 from lumina_lite.subprocess_environment import find_external_executable

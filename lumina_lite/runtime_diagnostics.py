@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from lumina_lite import __version__
-from lumina_lite.companion.events import EventType, RuntimeEvent
+from lumina_lite.contracts.events import EventType, RuntimeEvent
 from lumina_lite.diagnostic_redaction import developer_json, redact_text_secrets
 from lumina_lite.observability import current_observability_context
 from lumina_lite.subprocess_environment import run_external_process

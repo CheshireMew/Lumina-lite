@@ -6,10 +6,8 @@ from uuid import uuid4
 
 from lumina_lite.companion.runtime_contracts import AgentConnectionRuntimePort
 from lumina_lite.config.ai_connections import resolve_chat_connection
-from lumina_lite.config.connection_test import (
-    ConnectionTestResult,
-    chat_connection_fingerprint,
-)
+from lumina_lite.config.connection_fingerprint import chat_connection_fingerprint
+from lumina_lite.connection_verification import ConnectionTestResult
 from lumina_lite.config.models import AiSection
 from lumina_lite.desktop.config_mutation_queue import ConfigMutationOutcome
 from lumina_lite.desktop.connection_service import model_profile_from_editor_fields
@@ -19,7 +17,7 @@ from lumina_lite.desktop.settings_controller import (
     DesktopSettingsController,
     SettingsSaveResult,
 )
-from lumina_lite.desktop.task_runner import DesktopTaskRunner
+from lumina_lite.desktop.task_runner import DesktopTaskRunner, DesktopWorkLane
 from lumina_lite.desktop.workers import connection_test_work
 
 logger = logging.getLogger("lumina_lite.desktop.connection_verification")
@@ -134,6 +132,28 @@ class ConnectionVerificationController:
                 result,
                 verification_fingerprint=verification_fingerprint,
             ),
+            lane=DesktopWorkLane.PROBE,
+            deadline_seconds=45,
+            failed=self._fail_task,
+        )
+
+    def _fail_task(self, error: str) -> None:
+        logger.error("CONNECTION TEST TASK FAILED | error=%s", error)
+        self._complete_busy()
+        message = self._system.i18n.t(
+            "connections.connection_failed",
+            endpoint="",
+            reason=self._system.i18n.t(
+                "connections.failure_reason.timeout"
+                if error == "desktop_task_deadline_expired"
+                else "connections.failure_reason.request"
+            ),
+        )
+        self._finished(False, message)
+        self._system.show_toast(
+            "error",
+            self._system.i18n.t("connections.title"),
+            message,
         )
 
     def _save_verification(self, fingerprint: str) -> SettingsSaveResult | None:

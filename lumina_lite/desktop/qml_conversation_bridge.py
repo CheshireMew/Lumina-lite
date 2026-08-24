@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from uuid import uuid4
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from PySide6.QtWidgets import QFileDialog
 
-from lumina_lite.companion.events import EventType, RuntimeEvent
 from lumina_lite.companion.runtime_contracts import ConversationUiRuntimePort
 from lumina_lite.companion.user_message import (
     USER_MESSAGE_CHARACTER_LIMIT,
@@ -15,10 +13,12 @@ from lumina_lite.companion.user_message import (
     normalize_user_message,
     user_message_character_count,
 )
+from lumina_lite.contracts.events import EventType, RuntimeEvent, TurnStatusMessageCode
 from lumina_lite.desktop import attachments, presentation
+from lumina_lite.desktop.conversation_session_model import ConversationSessionModel
 from lumina_lite.desktop.conversation_timeline import ConversationTimeline
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
-from lumina_lite.desktop.task_runner import DesktopTaskRunner
+from lumina_lite.desktop.task_runner import DesktopTaskRunner, DesktopWorkLane
 from lumina_lite.desktop.voice_input_controller import VoiceInputController
 from lumina_lite.desktop.workers import AttachmentStagingThread, TurnThread
 from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
@@ -48,27 +48,21 @@ class QmlConversationBridge(QObject):
         self._system = system
         self._character_name = character_name
         self._agent_mode = agent_mode
-        self._status_text = system.i18n.t("common.ready")
-        self._status_kind = "idle"
-        self._turn_running = False
-        self._current_turn_id = ""
-        self._turn_generation = 0
-        self._active_turn_generation = 0
-        self._active_submission_id = ""
-        self._terminal_warning_generation = 0
+        self._session = ConversationSessionModel(system.i18n.t("common.ready"))
         self._turn_thread: TurnThread | None = None
         self._attachment_thread: AttachmentStagingThread | None = None
-        self._shutdown_requested = False
-        self._attachment_generation = 0
-        self._tts_generation = -1
-        self._tts_active = False
         self._timeline = ConversationTimeline(
             runtime=runtime,
             translator=lambda: system.i18n,
             character_name=character_name,
             turn_running=lambda: self._turn_running,
             is_task_running=task_runner.is_running,
-            start_task=task_runner.start,
+            start_task=lambda token, work, complete: task_runner.start(
+                token,
+                work,
+                complete,
+                lane=DesktopWorkLane.IO,
+            ),
             show_toast=system.show_toast,
             emit_messages_changed=self.messagesChanged.emit,
             emit_history_changed=self.historyChanged.emit,
@@ -154,10 +148,7 @@ class QmlConversationBridge(QObject):
 
     @Property(bool, notify=uiChanged)
     def attachmentCancelling(self) -> bool:
-        return bool(
-            self._attachment_thread is not None
-            and self._attachment_thread.stop_requested()
-        )
+        return bool(self._attachment_thread is not None and self._attachment_thread.stop_requested())
 
     @Property(str, notify=historyChanged)
     def conversationTitle(self) -> str:
@@ -301,10 +292,7 @@ class QmlConversationBridge(QObject):
             }.get(reason, "main.turn_rejected.default")
             message = tr.t(
                 reason_key,
-                limit=int(
-                    payload.get("character_limit")
-                    or USER_MESSAGE_CHARACTER_LIMIT
-                ),
+                limit=int(str(payload.get("character_limit") or USER_MESSAGE_CHARACTER_LIMIT)),
             )
             self.append_system_message(message)
             self._set_status(
@@ -318,9 +306,7 @@ class QmlConversationBridge(QObject):
             if text:
                 self.append_system_message(text)
         elif event.type is EventType.CONFIG_RECOVERY_NOTICE:
-            self.append_system_message(
-                presentation.config_recovery_notice_text(payload, tr)
-            )
+            self.append_system_message(presentation.config_recovery_notice_text(payload, tr))
         elif event.type is EventType.SYSTEM_NOTIFICATION:
             self._append_message(
                 tr.t("main.system"),
@@ -329,12 +315,8 @@ class QmlConversationBridge(QObject):
                 turn_id=str(payload.get("turn_id") or ""),
             )
         elif event.type is EventType.TURN_STARTED:
-            if (
-                self._active_submission_id
-                and not self._event_matches_active_submission(payload)
-            ):
+            if not self._session.note_turn_started(payload):
                 return
-            self._current_turn_id = str(payload.get("turn_id") or "")
             self._set_status(tr.t("main.thinking"), "thinking")
         elif event.type is EventType.USER_MESSAGE_RECORDED:
             if not self._event_matches_current_turn(payload):
@@ -353,9 +335,7 @@ class QmlConversationBridge(QObject):
                 str(payload.get("content") or ""),
             )
         elif event.type is EventType.ASSISTANT_MESSAGE_INTERRUPTED:
-            self._timeline.remove_pending_assistant(
-                str(payload.get("turn_id") or "")
-            )
+            self._timeline.remove_pending_assistant(str(payload.get("turn_id") or ""))
         elif event.type is EventType.ASSISTANT_MESSAGE_FINISHED:
             self._timeline.replace_assistant_message(
                 str(payload.get("message_id") or ""),
@@ -364,18 +344,15 @@ class QmlConversationBridge(QObject):
         elif event.type is EventType.TURN_STATUS:
             status = str(payload.get("status") or "idle")
             self._set_status(
-                self._runtime_status_text(str(payload.get("message") or "")),
+                self._runtime_status_text(str(payload.get("message_code") or "")),
                 status,
             )
         elif event.type is EventType.TURN_FAILED:
             if self._turn_running and not (
-                self._event_matches_active_submission(payload)
-                or self._event_matches_current_turn(payload)
+                self._event_matches_active_submission(payload) or self._event_matches_current_turn(payload)
             ):
                 return
-            self._timeline.remove_pending_assistant(
-                str(payload.get("turn_id") or "")
-            )
+            self._timeline.remove_pending_assistant(str(payload.get("turn_id") or ""))
             self.append_system_message(
                 presentation.turn_failure_text(payload, tr),
                 turn_id=str(payload.get("turn_id") or ""),
@@ -385,16 +362,12 @@ class QmlConversationBridge(QObject):
                 "error",
             )
         elif event.type is EventType.TTS_STARTED:
-            self._tts_generation = _event_int(payload, "generation", -1)
-            self._tts_active = True
+            self._session.begin_tts(_event_int(payload, "generation", -1))
             self._voice_input.suppress_for_tts()
             self._set_status(tr.t("main.speaking"), "speaking")
         elif event.type is EventType.TTS_FINISHED:
             generation = _event_int(payload, "generation", -1)
-            if (
-                generation == self._tts_generation
-                and bool(payload.get("utterance_finished"))
-            ):
+            if generation == self._tts_generation and bool(payload.get("utterance_finished")):
                 delay_ms = 0 if bool(payload.get("cancelled")) else 180
                 QTimer.singleShot(
                     delay_ms,
@@ -484,13 +457,7 @@ class QmlConversationBridge(QObject):
             return False
         if self._timeline.viewing_history:
             self._timeline.return_to_latest_for_new_turn()
-        self._turn_generation += 1
-        generation = self._turn_generation
-        submission_id = f"desktop-{uuid4().hex}"
-        self._active_turn_generation = generation
-        self._active_submission_id = submission_id
-        self._terminal_warning_generation = 0
-        self._current_turn_id = ""
+        generation, submission_id = self._session.begin_submission()
         self._set_turn_running(True)
         thread = TurnThread(
             runtime=self._runtime,
@@ -501,14 +468,13 @@ class QmlConversationBridge(QObject):
         )
         self._turn_thread = thread
         thread.completed.connect(
-            lambda completed_generation,
-            completed_submission_id,
-            error,
-            turn_thread=thread: self._handle_turn_thread_completed(
-                turn_thread,
-                completed_generation,
-                completed_submission_id,
-                error,
+            lambda completed_generation, completed_submission_id, error, turn_thread=thread: (
+                self._handle_turn_thread_completed(
+                    turn_thread,
+                    completed_generation,
+                    completed_submission_id,
+                    error,
+                )
             )
         )
         thread.completed.connect(thread.deleteLater)
@@ -519,10 +485,7 @@ class QmlConversationBridge(QObject):
         return dict(self._runtime.chat_availability_snapshot())
 
     def _handle_assistant_started(self, payload: dict[str, object]) -> None:
-        if (
-            str(payload.get("phase") or "") == "task_result"
-            and self._timeline.viewing_history
-        ):
+        if str(payload.get("phase") or "") == "task_result" and self._timeline.viewing_history:
             self.showLatestHistory()
         message_id = str(payload.get("message_id") or "")
         turn_id = str(payload.get("turn_id") or "")
@@ -557,28 +520,19 @@ class QmlConversationBridge(QObject):
         )
 
     def _event_matches_current_turn(self, payload: dict[str, object]) -> bool:
-        return bool(
-            self._current_turn_id
-            and str(payload.get("turn_id") or "") == self._current_turn_id
-        )
+        return self._session.matches_turn(payload)
 
     def _event_matches_active_submission(
         self,
         payload: dict[str, object],
     ) -> bool:
-        return bool(
-            self._active_submission_id
-            and str(payload.get("submission_id") or "")
-            == self._active_submission_id
-        )
+        return self._session.matches_submission(payload)
 
     def _terminal_event_matches_active_turn(
         self,
         payload: dict[str, object],
     ) -> bool:
-        if self._active_submission_id:
-            return self._event_matches_active_submission(payload)
-        return self._event_matches_current_turn(payload)
+        return self._session.matches_terminal(payload)
 
     def _consume_active_turn_terminal(
         self,
@@ -596,17 +550,9 @@ class QmlConversationBridge(QObject):
         generation: int,
         submission_id: str,
     ) -> bool:
-        if (
-            not self._turn_running
-            or generation != self._active_turn_generation
-            or submission_id != self._active_submission_id
-        ):
+        if not self._session.release(generation, submission_id):
             return False
-        self._active_turn_generation = 0
-        self._active_submission_id = ""
-        self._current_turn_id = ""
-        self._terminal_warning_generation = 0
-        self._set_turn_running(False)
+        self.uiChanged.emit()
         self._voice_input.resume_pending_after_turn()
         return True
 
@@ -619,16 +565,11 @@ class QmlConversationBridge(QObject):
     ) -> None:
         if self._turn_thread is thread:
             self._turn_thread = None
-        if (
-            generation != self._active_turn_generation
-            or submission_id != self._active_submission_id
-        ):
+        if generation != self._active_turn_generation or submission_id != self._active_submission_id:
             return
         QTimer.singleShot(
             TURN_TERMINAL_EVENT_GRACE_MS,
-            lambda generation=generation,
-            submission_id=submission_id,
-            error=error: self._detect_missing_turn_terminal(
+            lambda generation=generation, submission_id=submission_id, error=error: self._detect_missing_turn_terminal(
                 generation,
                 submission_id,
                 error,
@@ -650,8 +591,7 @@ class QmlConversationBridge(QObject):
             return
         self._terminal_warning_generation = generation
         logger.error(
-            "FOREGROUND TURN TERMINAL EVENT MISSING | generation=%s "
-            "submission_id=%s worker_error=%s",
+            "FOREGROUND TURN TERMINAL EVENT MISSING | generation=%s submission_id=%s worker_error=%s",
             generation,
             submission_id,
             worker_error or "none",
@@ -666,7 +606,7 @@ class QmlConversationBridge(QObject):
         self._release_active_turn(generation, submission_id)
 
     def _set_turn_running(self, running: bool) -> None:
-        self._turn_running = running
+        self._session.turn_running = running
         if running:
             self._set_status(self._system.i18n.t("main.generating"), "thinking")
         self.uiChanged.emit()
@@ -727,19 +667,118 @@ class QmlConversationBridge(QObject):
         self._status_kind = kind or "idle"
         self.uiChanged.emit()
 
-    def _runtime_status_text(self, text: str) -> str:
-        return {
-            "正在思考": self._system.i18n.t("main.thinking"),
-            "已中断": self._system.i18n.t("main.interrupted"),
-            "完成": self._system.i18n.t("main.finished"),
-        }.get(text, text or self._system.i18n.t("common.ready"))
+    def _runtime_status_text(self, message_code: str) -> str:
+        key = {
+            TurnStatusMessageCode.THINKING.value: "main.thinking",
+            TurnStatusMessageCode.INTERRUPTED.value: "main.interrupted",
+            TurnStatusMessageCode.COMPLETED.value: "main.finished",
+            TurnStatusMessageCode.TASK_ACCEPTED.value: "main.agent_task.accepted",
+        }.get(message_code, "common.ready")
+        return self._system.i18n.t(key)
 
     def _finish_tts_session(self, generation: int) -> None:
-        if generation != self._tts_generation:
+        if not self._session.finish_tts(generation):
             return
-        self._tts_active = False
         self._voice_input.release_tts_guard()
         self.uiChanged.emit()
+
+    # Compatibility accessors keep the bridge's existing Python-facing test and
+    # controller contract while the session model remains the sole state owner.
+    @property
+    def _status_text(self) -> str:
+        return self._session.status_text
+
+    @_status_text.setter
+    def _status_text(self, value: str) -> None:
+        self._session.status_text = value
+
+    @property
+    def _status_kind(self) -> str:
+        return self._session.status_kind
+
+    @_status_kind.setter
+    def _status_kind(self, value: str) -> None:
+        self._session.status_kind = value
+
+    @property
+    def _turn_running(self) -> bool:
+        return self._session.turn_running
+
+    @_turn_running.setter
+    def _turn_running(self, value: bool) -> None:
+        self._session.turn_running = value
+
+    @property
+    def _current_turn_id(self) -> str:
+        return self._session.current_turn_id
+
+    @_current_turn_id.setter
+    def _current_turn_id(self, value: str) -> None:
+        self._session.current_turn_id = value
+
+    @property
+    def _turn_generation(self) -> int:
+        return self._session.turn_generation
+
+    @_turn_generation.setter
+    def _turn_generation(self, value: int) -> None:
+        self._session.turn_generation = value
+
+    @property
+    def _active_turn_generation(self) -> int:
+        return self._session.active_turn_generation
+
+    @_active_turn_generation.setter
+    def _active_turn_generation(self, value: int) -> None:
+        self._session.active_turn_generation = value
+
+    @property
+    def _active_submission_id(self) -> str:
+        return self._session.active_submission_id
+
+    @_active_submission_id.setter
+    def _active_submission_id(self, value: str) -> None:
+        self._session.active_submission_id = value
+
+    @property
+    def _terminal_warning_generation(self) -> int:
+        return self._session.terminal_warning_generation
+
+    @_terminal_warning_generation.setter
+    def _terminal_warning_generation(self, value: int) -> None:
+        self._session.terminal_warning_generation = value
+
+    @property
+    def _shutdown_requested(self) -> bool:
+        return self._session.shutdown_requested
+
+    @_shutdown_requested.setter
+    def _shutdown_requested(self, value: bool) -> None:
+        self._session.shutdown_requested = value
+
+    @property
+    def _attachment_generation(self) -> int:
+        return self._session.attachment_generation
+
+    @_attachment_generation.setter
+    def _attachment_generation(self, value: int) -> None:
+        self._session.attachment_generation = value
+
+    @property
+    def _tts_generation(self) -> int:
+        return self._session.tts_generation
+
+    @_tts_generation.setter
+    def _tts_generation(self, value: int) -> None:
+        self._session.tts_generation = value
+
+    @property
+    def _tts_active(self) -> bool:
+        return self._session.tts_active
+
+    @_tts_active.setter
+    def _tts_active(self, value: bool) -> None:
+        self._session.tts_active = value
 
 
 def _event_int(payload: dict[str, object], key: str, default: int) -> int:

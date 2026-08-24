@@ -6,8 +6,8 @@ import "../components"
 
 OverlayShell {
     id: root
-    title: bridge.system.tr("history.dialog.title")
-    subtitle: bridge.system.tr("history.dialog.subtitle")
+    title: I18n.tr("history.dialog.title")
+    subtitle: I18n.tr("history.dialog.subtitle")
     glyph: "\uE81C"
     Component.onCompleted: bridge.conversation.refreshHistoryDates()
 
@@ -29,12 +29,12 @@ OverlayShell {
                     hoverEnabled: true
                     text: modelData
                     Accessible.name: text
-                    Accessible.description: bridge.system.tr("history.dialog.jump")
+                    Accessible.description: I18n.tr("history.dialog.jump")
                     contentItem: Column {
                         anchors.centerIn: parent
                         spacing: 6
                         Text { anchors.horizontalCenter:parent.horizontalCenter; text:modelData; color:Theme.text; font.family:Theme.font; font.pixelSize:15; font.weight:Font.DemiBold }
-                        Text { anchors.horizontalCenter:parent.horizontalCenter; text:bridge.system.tr("history.dialog.jump"); color:Theme.accent; font.family:Theme.font; font.pixelSize:10 }
+                        Text { anchors.horizontalCenter:parent.horizontalCenter; text:I18n.tr("history.dialog.jump"); color:Theme.accent; font.family:Theme.font; font.pixelSize:10 }
                     }
                     background: Rectangle { radius:16; color:historyDateButton.hovered?"#20E8799A":"#0DFFFFFF"; border.width:1; border.color:historyDateButton.hovered?"#45E8799A":Theme.border; scale:historyDateButton.down?0.97:1; Behavior on scale{NumberAnimation{duration:110;easing.type:Easing.OutCubic}} }
                     onClicked: { bridge.conversation.showHistoryDate(modelData); root.closeRequested() }
@@ -44,7 +44,7 @@ OverlayShell {
             Text {
                 visible: bridge.conversation.historyDates.length === 0
                 anchors.centerIn: parent
-                text: bridge.system.tr("history.dialog.unavailable")
+                text: I18n.tr("history.dialog.unavailable")
                 color: Theme.textMuted
                 font.family: Theme.font
                 font.pixelSize: 14

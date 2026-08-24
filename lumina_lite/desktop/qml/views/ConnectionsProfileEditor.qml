@@ -27,14 +27,11 @@ Surface {
     property alias subagentModelField: subagentModel
     property alias effortLevelField: effortLevel
     property bool loading: true
-    property bool dirty: false
-    property bool savePending: false
+    property bool dirty: bridge.connections.providerDraftDirty
+    property bool savePending: bridge.connections.providerSavePending
     property string storedApiKey: ""
-    property int sessionCounter: 0
-    property string sessionId: ""
-    property int revision: 0
-    property string pendingSaveSessionId: ""
-    property int pendingSaveRevision: -1
+    property string sessionId: bridge.connections.providerDraftSessionId
+    property int revision: bridge.connections.providerDraftRevision
     property bool advancedExpanded: false
     property var validationErrors: ({})
 
@@ -47,32 +44,15 @@ Surface {
     }
 
     function validateFields() {
-        const errors = {}
-        if (!profileName.text.trim())
-            errors.profileName = bridge.system.tr("connections.name_required")
-        function validateWholeNumber(fieldName, field, boundaryName) {
-            const minimum = controller.numericMinimum(boundaryName)
-            const maximum = controller.numericMaximum(boundaryName)
-            const raw = field.text.trim()
-            const value = Number(raw)
-            if (raw.length === 0 || !isFinite(value)
-                    || Math.floor(value) !== value
-                    || value < minimum || value > maximum)
-                errors[fieldName] = bridge.system.trv(
-                    "settings.validation.integer_range",
-                    {"field": field.label, "minimum": String(minimum), "maximum": String(maximum)}
-                )
-        }
-        validateWholeNumber("contextTokens", contextTokens, "context_window_tokens")
-        validateWholeNumber("outputTokens", outputTokens, "max_output_tokens")
-        validationErrors = errors
-        return Object.keys(errors).length === 0
+        const candidate = profileMap()
+        candidate.context_window_tokens = contextTokens.text.trim()
+        candidate.max_output_tokens = outputTokens.text.trim()
+        validationErrors = bridge.connections.validateProviderDraft(candidate)
+        return Object.keys(validationErrors).length === 0
     }
 
     function beginSession(item) {
-        sessionCounter += 1
-        sessionId = "provider-editor-" + sessionCounter
-        revision = 0
+        bridge.connections.beginProviderDraft(item.profile_id || "")
         setFields(item)
     }
 
@@ -101,41 +81,29 @@ Surface {
         lightModel.text = item.light_model || ""
         subagentModel.text = item.subagent_model || ""
         effortLevel.text = item.effort_level || ""
-        dirty = false
         profileLoadedTimer.restart()
     }
 
     function scheduleSave() {
         if (loading || providerId.text === "echo")
             return
-        revision += 1
-        dirty = true
-        if (!validateFields()) {
-            profileSaveTimer.stop()
+        if (!validateFields())
             return
-        }
-        profileSaveTimer.restart()
+        bridge.connections.stageProvider(profileMap(), false)
     }
 
     function persist() {
-        if (loading || !dirty || savePending)
+        if (loading)
             return true
         if (!validateFields())
             return false
-        const payload = profileMap()
-        payload["_edit_session_id"] = sessionId
-        payload["_edit_revision"] = revision
-        if (!bridge.connections.saveProvider(payload))
-            return false
-        savePending = true
-        pendingSaveSessionId = sessionId
-        pendingSaveRevision = revision
-        dirty = false
-        return true
+        if (dirty)
+            bridge.connections.stageProvider(profileMap(), true)
+        return bridge.connections.flushProviderDraft()
     }
 
     function retrySave() {
-        profileSaveTimer.restart()
+        bridge.connections.flushProviderDraft()
     }
 
     function profileMap() {
@@ -160,7 +128,6 @@ Surface {
         }
     }
 
-    Timer { id: profileSaveTimer; interval: 650; repeat: false; onTriggered: editor.persist() }
     Timer { id: profileLoadedTimer; interval: 0; repeat: false; onTriggered: editor.loading = false }
     Layout.fillWidth: true
     Layout.fillHeight: true
@@ -214,11 +181,11 @@ Surface {
                     maximumLength: controller.textMaximum("execution_api")
                     onTextChanged: controller.scheduleProfileSave()
                 }
-                SectionTitle { width: parent.width; title: bridge.system.tr("connections.provider.title"); subtitle: bridge.system.tr("connections.provider.subtitle") }
+                SectionTitle { width: parent.width; title: I18n.tr("connections.provider.title"); subtitle: I18n.tr("connections.provider.subtitle") }
                 LabeledField {
                     id: profileName
                     width: parent.width
-                    label: bridge.system.tr("connections.connection_name")
+                    label: I18n.tr("connections.connection_name")
                     readOnly: controller.profileIsReadOnly()
                     errorText: controller.profileValidationError("profileName")
                     field.maximumLength: controller.textMaximum("name")
@@ -228,7 +195,7 @@ Surface {
                     id: apiKey
                     objectName: "apiKeyField"
                     width: parent.width
-                    label: bridge.system.tr("connections.api_key")
+                    label: I18n.tr("connections.api_key")
                     echoMode: field.activeFocus ? TextInput.Password : TextInput.Normal
                     visible: providerId.text !== "echo"
                              && providerId.text !== "ollama"
@@ -251,7 +218,7 @@ Surface {
                     LabeledField {
                         id: chatModel
                         width:(parent.width-12)/2
-                        label:bridge.system.tr("connections.chat_model")
+                        label:I18n.tr("connections.chat_model")
                         visible: chatEndpoint.text.length > 0
                         readOnly: controller.profileIsReadOnly()
                         field.maximumLength: controller.textMaximum("chat_model")
@@ -260,7 +227,7 @@ Surface {
                     LabeledField {
                         id: executionModel
                         width:(parent.width-12)/2
-                        label:bridge.system.tr("connections.execution_model")
+                        label:I18n.tr("connections.execution_model")
                         visible: openaiBase.text.length > 0 || anthropicBase.text.length > 0
                         readOnly: controller.profileIsReadOnly()
                         field.maximumLength: controller.textMaximum("execution_model")
@@ -273,8 +240,8 @@ Surface {
                     spacing: 10
                     PrimaryButton {
                         text: bridge.connections.ollamaDiscoveryBusy
-                              ? bridge.system.tr("common.loading")
-                              : bridge.system.tr("connections.ollama.discover")
+                              ? I18n.tr("common.loading")
+                              : I18n.tr("connections.ollama.discover")
                         subtle: true
                         enabled: !bridge.connections.ollamaDiscoveryBusy
                         onClicked: bridge.connections.discoverOllamaModels(
@@ -289,15 +256,15 @@ Surface {
                 }
                 Column {
                     width: parent.width; spacing: 10; visible: providerId.text === "custom"
-                    SectionTitle { width: parent.width; title: bridge.system.tr("connections.custom.title"); subtitle: bridge.system.tr("connections.custom.subtitle") }
+                    SectionTitle { width: parent.width; title: I18n.tr("connections.custom.title"); subtitle: I18n.tr("connections.custom.subtitle") }
                     LabeledCombo {
                         id: executionApiChoice
                         width: parent.width
-                        label: bridge.system.tr("connections.execution_api")
+                        label: I18n.tr("connections.execution_api")
                         model: [
-                            {"label": bridge.system.tr("connections.execution_api.completions"), "value": "openai-completions"},
-                            {"label": bridge.system.tr("connections.execution_api.responses"), "value": "openai-responses"},
-                            {"label": bridge.system.tr("connections.execution_api.anthropic"), "value": "anthropic-messages"}
+                            {"label": I18n.tr("connections.execution_api.completions"), "value": "openai-completions"},
+                            {"label": I18n.tr("connections.execution_api.responses"), "value": "openai-responses"},
+                            {"label": I18n.tr("connections.execution_api.anthropic"), "value": "anthropic-messages"}
                         ]
                         combo.textRole: "label"
                         combo.valueRole: "value"
@@ -306,7 +273,7 @@ Surface {
                     LabeledField {
                         id: customChatEndpoint
                         width:parent.width
-                        label:bridge.system.tr("connections.custom.chat_endpoint")
+                        label:I18n.tr("connections.custom.chat_endpoint")
                         text: chatEndpoint.text
                         field.maximumLength: controller.textMaximum("chat_endpoint")
                         onTextChanged: if (visible) chatEndpoint.text = text
@@ -316,7 +283,7 @@ Surface {
                         LabeledField {
                             id: customOpenAiBase
                             width:(parent.width-12)/2
-                            label:bridge.system.tr("connections.custom.openai_base")
+                            label:I18n.tr("connections.custom.openai_base")
                             text: openaiBase.text
                             field.maximumLength: controller.textMaximum("openai_base_url")
                             onTextChanged: if (visible) openaiBase.text = text
@@ -324,7 +291,7 @@ Surface {
                         LabeledField {
                             id: customAnthropicBase
                             width:(parent.width-12)/2
-                            label:bridge.system.tr("connections.custom.anthropic_base")
+                            label:I18n.tr("connections.custom.anthropic_base")
                             text: anthropicBase.text
                             field.maximumLength: controller.textMaximum("anthropic_base_url")
                             onTextChanged: if (visible) anthropicBase.text = text
@@ -334,8 +301,8 @@ Surface {
                 PrimaryButton {
                     objectName: "connectionAdvancedToggle"
                     text: controller.advancedExpanded
-                          ? bridge.system.tr("connections.advanced.hide")
-                          : bridge.system.tr("connections.advanced.show")
+                          ? I18n.tr("connections.advanced.hide")
+                          : I18n.tr("connections.advanced.show")
                     glyph: controller.advancedExpanded ? "\uE70D" : "\uE70E"
                     subtle: true
                     onClicked: controller.advancedExpanded = !controller.advancedExpanded
@@ -346,8 +313,8 @@ Surface {
                     visible: controller.advancedExpanded
                     SectionTitle {
                         width: parent.width
-                        title: bridge.system.tr("connections.advanced.title")
-                        subtitle: bridge.system.tr("connections.advanced.subtitle")
+                        title: I18n.tr("connections.advanced.title")
+                        subtitle: I18n.tr("connections.advanced.subtitle")
                     }
                     Row {
                         width: parent.width
@@ -357,7 +324,7 @@ Surface {
                             id: contextTokens
                             objectName: "contextTokensField"
                             width: (parent.width-12)/2
-                            label: bridge.system.tr(
+                            label: I18n.tr(
                                 "connections.context_window_tokens"
                             )
                             readOnly: controller.profileIsReadOnly()
@@ -378,7 +345,7 @@ Surface {
                             id: outputTokens
                             objectName: "outputTokensField"
                             width: (parent.width-12)/2
-                            label: bridge.system.tr(
+                            label: I18n.tr(
                                 "connections.max_output_tokens"
                             )
                             readOnly: controller.profileIsReadOnly()
@@ -399,7 +366,7 @@ Surface {
                     Text {
                         width: parent.width
                         visible: anthropicBase.text.length > 0
-                        text: bridge.system.tr(
+                        text: I18n.tr(
                             "connections.advanced.claude_detail"
                         )
                         color: Theme.textMuted
@@ -414,7 +381,7 @@ Surface {
                         LabeledField {
                             id: heavyModel
                             width: (parent.width-12)/2
-                            label: bridge.system.tr(
+                            label: I18n.tr(
                                 "connections.heavy_model"
                             )
                             readOnly: controller.profileIsReadOnly()
@@ -424,7 +391,7 @@ Surface {
                         LabeledField {
                             id: balancedModel
                             width: (parent.width-12)/2
-                            label: bridge.system.tr(
+                            label: I18n.tr(
                                 "connections.balanced_model"
                             )
                             readOnly: controller.profileIsReadOnly()
@@ -439,7 +406,7 @@ Surface {
                         LabeledField {
                             id: lightModel
                             width: (parent.width-12)/2
-                            label: bridge.system.tr(
+                            label: I18n.tr(
                                 "connections.light_model"
                             )
                             readOnly: controller.profileIsReadOnly()
@@ -449,7 +416,7 @@ Surface {
                         LabeledField {
                             id: subagentModel
                             width: (parent.width-12)/2
-                            label: bridge.system.tr(
+                            label: I18n.tr(
                                 "connections.subagent_model"
                             )
                             readOnly: controller.profileIsReadOnly()
@@ -461,7 +428,7 @@ Surface {
                         id: effortLevel
                         width: parent.width
                         visible: anthropicBase.text.length > 0
-                        label: bridge.system.tr(
+                        label: I18n.tr(
                             "connections.effort_level"
                         )
                         readOnly: controller.profileIsReadOnly()
@@ -476,9 +443,9 @@ Surface {
         RowLayout {
             Layout.fillWidth: true
             spacing: 9
-            PrimaryButton { text: bridge.system.tr("connections.test_chat"); subtle: true; visible: chatEndpoint.text.length > 0; enabled: !bridge.connections.connectionTestBusy && !controller.profileSavePending; onClicked: bridge.connections.testProvider(controller.profileMap()) }
+            PrimaryButton { text: I18n.tr("connections.test_chat"); subtle: true; visible: chatEndpoint.text.length > 0; enabled: !bridge.connections.connectionTestBusy && !controller.profileSavePending; onClicked: bridge.connections.testProvider(controller.profileMap()) }
             PrimaryButton {
-                text: bridge.system.tr("connections.delete_connection")
+                text: I18n.tr("connections.delete_connection")
                 danger: true
                 visible: profileId.text.length > 0 && !profileId.text.startsWith("builtin:")
                 enabled: !controller.profileSavePending
@@ -489,7 +456,7 @@ Surface {
                 }
             }
             Item { Layout.fillWidth: true }
-            PrimaryButton { text: bridge.system.tr("common.close"); subtle: true; onClicked: controller.closeRequested() }
+            PrimaryButton { text: I18n.tr("common.close"); subtle: true; onClicked: controller.closeRequested() }
         }
     }
 }

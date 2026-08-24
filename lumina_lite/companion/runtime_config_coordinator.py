@@ -10,7 +10,6 @@ from lumina_lite.avatar.avatar_director import AvatarDirector
 from lumina_lite.avatar.sprite_player import SpritePlayer
 from lumina_lite.companion.agent_control import normalize_agent_mode
 from lumina_lite.companion.background_agent import BackgroundAgentCoordinator
-from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.runtime_memory import RuntimeMemoryController
 from lumina_lite.companion.runtime_service_graph import (
     RuntimeServiceGraph,
@@ -20,6 +19,7 @@ from lumina_lite.companion.runtime_service_graph import (
 from lumina_lite.companion.speech_runtime import SpeechRuntime
 from lumina_lite.config.exceptions import ConfigMutationBlockedError
 from lumina_lite.config.service import ConfigService
+from lumina_lite.contracts.events import EventBus, EventType
 from lumina_lite.diagnostics import append_config_audit
 
 logger = logging.getLogger("lumina_lite.runtime.config")

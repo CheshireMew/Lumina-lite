@@ -38,13 +38,13 @@ Surface {
     function tr(key) {
         if (root.uiLanguage === "__never__")
             return key
-        return bridge.system.tr(key)
+        return I18n.tr(key)
     }
 
     function trv(key, values) {
         if (root.uiLanguage === "__never__")
             return key
-        return bridge.system.trv(key, values)
+        return I18n.trv(key, values)
     }
 
     implicitHeight: compact ? 66 : fullBody.implicitHeight + 28

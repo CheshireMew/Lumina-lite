@@ -54,6 +54,7 @@ from lumina_lite.config.service import ConfigService
 from lumina_lite.memory.conversation_curator import ConversationCurator
 from lumina_lite.memory.markdown_store import MarkdownMemoryStore
 from lumina_lite.memory.memory_service import MemoryService
+from lumina_lite.providers.llm_scheduler import LLMRequestScheduler
 from lumina_lite.providers.registry import ProviderRegistry
 from lumina_lite.shutdown import ShutdownDeadline
 from tests.runtime_test_support import NoopLLMRequestLifecycle, role_envelope_for
@@ -649,7 +650,7 @@ def test_curator_rejects_non_finite_growth_without_advancing_cursor(
         memory=memory,
         role_state=role_state,
         provider=QueueProvider([response]),
-        llm_lock=threading.RLock(),
+        scheduler=LLMRequestScheduler(),
     )
 
     assert curator.process_available(context, force=True) == 0
@@ -685,7 +686,7 @@ def test_twenty_completed_turns_flow_from_repository_into_single_curator_batch(
         memory=memory,
         role_state=RoleStateStore(memory.root),
         provider=provider,
-        llm_lock=threading.RLock(),
+        scheduler=LLMRequestScheduler(),
     )
 
     assert curator.process_available(context, force=False) == 20
@@ -737,7 +738,7 @@ def test_curator_requires_three_implicit_user_turns_and_next_role_request_reads_
         memory=memory,
         role_state=role_state,
         provider=provider,
-        llm_lock=threading.RLock(),
+        scheduler=LLMRequestScheduler(),
     )
 
     assert curator.process_available(context, force=True) == 1
@@ -871,7 +872,7 @@ def test_curator_batch_failure_rolls_back_disk_and_live_caches(
         memory=memory,
         role_state=role_state,
         provider=QueueProvider([response]),
-        llm_lock=threading.RLock(),
+        scheduler=LLMRequestScheduler(),
     )
     monkeypatch.setattr(
         curator._state,

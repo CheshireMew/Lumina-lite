@@ -5,10 +5,10 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from lumina_lite.companion.agent_results import AgentTaskResult
-from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.response import CompanionResponse
 from lumina_lite.companion.role import ConversationTurnEnvelope
 from lumina_lite.companion.task_brief import TaskBrief
+from lumina_lite.contracts.events import EventBus, EventType
 from lumina_lite.observability import current_observability_context
 
 MAX_TASK_SUMMARY_RESULTS = 8

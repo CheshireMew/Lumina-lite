@@ -4,7 +4,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from lumina_lite.companion.events import EventBus, EventType
+from lumina_lite.contracts.events import EventBus, EventType
 
 
 class MemoryEventDispatcher:

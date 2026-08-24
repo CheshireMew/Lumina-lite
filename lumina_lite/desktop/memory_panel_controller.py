@@ -9,7 +9,7 @@ from lumina_lite.desktop.i18n import Translator
 from lumina_lite.desktop.memory_presentation import (
     format_memory_item_detail,
     memory_item_preview,
-    readable_memory_text,
+    present_memory_snapshot,
 )
 
 MEMORY_PAGE_SIZE = 50
@@ -296,10 +296,10 @@ class MemoryPanelController:
         curation_recovery = result.get("curation_recovery")
         page = result.get("page")
         if isinstance(snapshot, dict):
-            self._snapshot = {
-                str(key): readable_memory_text(str(value or ""))
-                for key, value in snapshot.items()
-            }
+            self._snapshot = present_memory_snapshot(
+                snapshot,
+                self._translator().t,
+            )
         if isinstance(curation_recovery, dict):
             reason_codes = curation_recovery.get("reason_codes")
             self._curation_recovery = {
@@ -337,12 +337,28 @@ class MemoryPanelController:
         tr = self._translator()
         category = str(item.get("category") or "")
         status = str(item.get("status") or "")
-        item["category_label"] = tr.t(f"main.memory.{category}") if category else ""
+        scope = str(item.get("scope_kind") or "global")
+        source = str(item.get("source") or "")
+        item["category_label"] = (
+            tr.t(f"main.memory.{category}")
+            if category in {"profile", "preference", "relationship", "instruction", "episode"}
+            else tr.t("memory.category.other")
+        )
         item["status_label"] = {
             "active": tr.t("memory.status_active"),
             "pending": tr.t("memory.status_pending"),
             "archived": tr.t("memory.status_archived"),
-        }.get(status, status)
+            "invalid": tr.t("memory.status_invalid"),
+        }.get(status, tr.t("memory.status_other"))
+        item["scope_label"] = {
+            "global": tr.t("memory.scope.global"),
+            "workspace": tr.t("memory.scope.workspace"),
+        }.get(scope, tr.t("memory.scope.other"))
+        item["source_label"] = {
+            "manual": tr.t("memory.source.manual"),
+            "curator": tr.t("memory.source.curator"),
+            "conversation": tr.t("memory.source.conversation"),
+        }.get(source, tr.t("memory.source.other"))
         item["display_time"] = str(item.get("updated_at") or item.get("created_at") or "")
         item["preview"] = memory_item_preview(str(item.get("content") or ""))
         item["detail"] = format_memory_item_detail(item, tr.t)

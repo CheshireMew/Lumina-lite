@@ -1,14 +1,15 @@
-from __future__ import annotations
+"""Compatibility exports for the former provider-owned speech limits."""
 
-SUPPORTED_VAD_FRAME_DURATIONS_MS = (10, 20, 30)
-MIN_SPEECH_FRAMES = 5
-MAX_SPEECH_DURATION_MS = 20_000
+from lumina_lite.contracts.speech import (
+    MAX_SPEECH_DURATION_MS,
+    MIN_SPEECH_FRAMES,
+    SUPPORTED_VAD_FRAME_DURATIONS_MS,
+    max_speech_frames,
+)
 
-
-def max_speech_frames(frame_duration_ms: int) -> int:
-    if frame_duration_ms not in SUPPORTED_VAD_FRAME_DURATIONS_MS:
-        raise ValueError(
-            "frame_duration_ms must be one of "
-            f"{SUPPORTED_VAD_FRAME_DURATIONS_MS}"
-        )
-    return MAX_SPEECH_DURATION_MS // frame_duration_ms
+__all__ = [
+    "MAX_SPEECH_DURATION_MS",
+    "MIN_SPEECH_FRAMES",
+    "SUPPORTED_VAD_FRAME_DURATIONS_MS",
+    "max_speech_frames",
+]

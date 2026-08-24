@@ -382,50 +382,45 @@ def _validate_cross_fields(data: dict[str, Any], invalid_fields: _InvalidFields)
 
 def _build_config(data: dict[str, Any], *, recovery: ConfigRecoveryStatus | None = None) -> AppConfig:
     app = data["app"]
-    agent = data.get("agent", {})
+    agent = data["agent"]
     memory = data["memory"]
     audio = data["audio"]
     ai = data["ai"]
     return AppConfig(
         app=AppSection(
-            name=str(app.get("name", "Lumina Lite")),
-            language=str(app.get("language", "zh-CN")),
-            data_dir=Path(app.get("data_dir", "./data")),
-            setup_completed=bool(app.get("setup_completed", False)),
+            name=str(app["name"]),
+            language=str(app["language"]),
+            data_dir=Path(app["data_dir"]),
+            setup_completed=bool(app["setup_completed"]),
         ),
         desktop=DesktopSection(**data["desktop"]),
         companion=CompanionSection(**data["companion"]),
         agent=AgentSection(
-            mode=str(agent.get("mode", "chat")),
-            cli_id=str(agent.get("cli_id", "lumina_cli")),
-            auth_mode=str(agent.get("auth_mode", "api")),
-            workspace_root=Path(agent.get("workspace_root", "agent-workspace")),
-            command_timeout_seconds=float(agent.get("command_timeout_seconds", 120.0)),
-            permission_mode=str(agent.get("permission_mode", "plan")),
+            mode=str(agent["mode"]),
+            cli_id=str(agent["cli_id"]),
+            auth_mode=str(agent["auth_mode"]),
+            workspace_root=Path(agent["workspace_root"]),
+            command_timeout_seconds=float(agent["command_timeout_seconds"]),
+            permission_mode=str(agent["permission_mode"]),
         ),
         memory=MemorySection(
-            path=Path(memory.get("path", "memory")),
-            recent_turn_limit=max(1, int(memory.get("recent_turn_limit", 20))),
+            path=Path(memory["path"]),
+            recent_turn_limit=int(memory["recent_turn_limit"]),
         ),
         audio=AudioSection(
-            input_device_id=str(audio.get("input_device_id", "")),
-            frame_duration_ms=int(audio.get("frame_duration_ms", 30)),
-            vad_aggressiveness=int(audio.get("vad_aggressiveness", 2)),
-            speech_start_threshold=float(audio.get("speech_start_threshold", 0.8)),
-            speech_end_threshold=float(audio.get("speech_end_threshold", 0.15)),
-            min_speech_frames=int(audio.get("min_speech_frames", 15)),
+            input_device_id=str(audio["input_device_id"]),
+            frame_duration_ms=int(audio["frame_duration_ms"]),
+            vad_aggressiveness=int(audio["vad_aggressiveness"]),
+            speech_start_threshold=float(audio["speech_start_threshold"]),
+            speech_end_threshold=float(audio["speech_end_threshold"]),
+            min_speech_frames=int(audio["min_speech_frames"]),
         ),
         ai=AiSection(
-            chat_profile_id=str(ai.get("chat_profile_id", "")),
-            execution_profile_id=str(ai.get("execution_profile_id", "")),
-            chat_verified_fingerprint=str(
-                ai.get("chat_verified_fingerprint", "")
-            ),
-            chat_verification_revision=max(
-                0,
-                int(ai.get("chat_verification_revision", 0)),
-            ),
-            profiles=tuple(ModelProviderProfile(**profile) for profile in ai.get("profiles", [])),
+            chat_profile_id=str(ai["chat_profile_id"]),
+            execution_profile_id=str(ai["execution_profile_id"]),
+            chat_verified_fingerprint=str(ai["chat_verified_fingerprint"]),
+            chat_verification_revision=int(ai["chat_verification_revision"]),
+            profiles=tuple(ModelProviderProfile(**profile) for profile in ai["profiles"]),
         ),
         providers=_build_providers(data["providers"]),
         config_recovery=recovery or ConfigRecoveryStatus(),
@@ -434,13 +429,13 @@ def _build_config(data: dict[str, Any], *, recovery: ConfigRecoveryStatus | None
 
 def _build_providers(data: dict[str, Any]) -> ProvidersSection:
     return ProvidersSection(
-        tts=str(data.get("tts", "edge")),
-        tts_voice=str(data.get("tts_voice", "zh-CN-XiaoxiaoNeural")),
-        tts_rate=str(data.get("tts_rate", "+0%")),
-        tts_pitch=str(data.get("tts_pitch", "+0Hz")),
-        stt=str(data.get("stt", "sensevoice")),
-        stt_device=str(data.get("stt_device", "auto")),
-        stt_model_dir=str(data.get("stt_model_dir", "models/sense-voice")),
+        tts=str(data["tts"]),
+        tts_voice=str(data["tts_voice"]),
+        tts_rate=str(data["tts_rate"]),
+        tts_pitch=str(data["tts_pitch"]),
+        stt=str(data["stt"]),
+        stt_device=str(data["stt_device"]),
+        stt_model_dir=str(data["stt_model_dir"]),
     )
 
 

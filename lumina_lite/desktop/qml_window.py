@@ -4,7 +4,7 @@ import logging
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QMetaObject, QObject, QRect, QSize, QTimer, QUrl
+from PySide6.QtCore import QObject, QRect, QSize, QTimer, QUrl
 from PySide6.QtGui import QGuiApplication, QImage, QScreen, QWindow
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
@@ -12,8 +12,8 @@ from PySide6.QtQuickControls2 import QQuickStyle
 from shiboken6 import isValid
 
 from lumina_lite.avatar.registry import AvatarResolution
-from lumina_lite.companion.events import EventType, RuntimeEvent
 from lumina_lite.companion.runtime_contracts import DesktopRuntimePort
+from lumina_lite.contracts.events import EventType, RuntimeEvent
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.control_window_state import (
     ControlWindowState,
@@ -38,13 +38,7 @@ class QmlControlWindow(QObject):
         "setup",
         "",
     )
-    _OVERLAY_STATE_PROPERTIES = {
-        "settingsView": ("tab",),
-        "connectionsView": ("selectedIndex",),
-        "memoryView": ("tab", "categoryFilter", "showArchived"),
-        "setupWizard": ("step",),
-    }
-
+    _PLAYBACK_SURFACE_ID = "control-window"
     def __init__(
         self,
         *,
@@ -57,7 +51,6 @@ class QmlControlWindow(QObject):
     ) -> None:
         super().__init__(parent)
         self._runtime = runtime
-        self._reload_pending = False
         self._shutting_down = False
         self._restoring_window_state = False
         self._normal_geometry: QRect | None = None
@@ -81,13 +74,18 @@ class QmlControlWindow(QObject):
             avatar_resolution=avatar_resolution,
             parent=self,
         )
+        playback.register_surface(self._PLAYBACK_SURFACE_ID)
+        self._playback = playback
         QQuickStyle.setStyle("Basic")
         self.bridge.system_bridge.windowActionRequested.connect(self._handle_window_action)
-        self.bridge.system_bridge.languageChanged.connect(self._schedule_qml_reload)
         self.engine, self.window = self._create_qml_window()
         self.window.setTitle(runtime.config.app.name)
         self._restore_initial_window_state()
         self._bind_window_state_tracking(self.window)
+        self._playback.set_surface_active(
+            self._PLAYBACK_SURFACE_ID,
+            self._window_drives_playback(self.window),
+        )
 
     def _create_qml_window(self) -> tuple[QQmlApplicationEngine, QQuickWindow]:
         engine = QQmlApplicationEngine(self)
@@ -99,136 +97,6 @@ class QmlControlWindow(QObject):
             engine.deleteLater()
             raise RuntimeError(f"Failed to load Lumina QML window: {qml_path}")
         return engine, roots[0]
-
-    def _schedule_qml_reload(self) -> None:
-        if self._reload_pending or self._shutting_down:
-            return
-        self._reload_pending = True
-        QTimer.singleShot(0, self._reload_qml)
-
-    def _reload_qml(self) -> None:
-        self._reload_pending = False
-        if self._shutting_down:
-            return
-        old_engine = self.engine
-        old_window = self.window
-        geometry = QRect(self._normal_geometry or old_window.geometry())
-        visibility = old_window.visibility()
-        was_visible = old_window.isVisible()
-        ui_state = self._capture_ui_state(old_window)
-        self._restoring_window_state = True
-        new_engine, new_window = self._create_qml_window()
-        new_window.setTitle(self.bridge.system_bridge.app_name)
-        self._apply_screen_constrained_geometry(new_window, preferred=geometry)
-        old_window.hide()
-        self.engine = new_engine
-        self.window = new_window
-        self._normal_geometry = QRect(new_window.geometry())
-        self._bind_window_state_tracking(new_window)
-        self._restore_ui_state(new_window, ui_state)
-        if was_visible:
-            if visibility == QWindow.Visibility.Maximized:
-                new_window.showMaximized()
-            elif visibility == QWindow.Visibility.Minimized:
-                new_window.showMinimized()
-            elif visibility == QWindow.Visibility.FullScreen:
-                new_window.showFullScreen()
-            else:
-                new_window.show()
-        self._restoring_window_state = False
-        self._schedule_window_state_save()
-        old_engine.deleteLater()
-
-    def _capture_ui_state(self, window: QQuickWindow) -> dict[str, object]:
-        state: dict[str, object] = {
-            "overlay": str(window.property("overlay") or ""),
-            "overlay_stack": _to_python_variant(window.property("overlayStack")) or [],
-            "motion_open": bool(window.property("motionOpen")),
-        }
-        composer = window.findChild(QObject, "messageComposer")
-        if composer is not None:
-            state["composer"] = {
-                "text": str(composer.property("text") or ""),
-                "cursor_position": int(composer.property("cursorPosition") or 0),
-                "active_focus": bool(composer.property("activeFocus")),
-            }
-        loader = window.findChild(QObject, "overlayLoader")
-        item = loader.property("item") if loader is not None else None
-        if isinstance(item, QObject):
-            item_name = item.objectName()
-            properties = self._OVERLAY_STATE_PROPERTIES.get(item_name, ())
-            state["overlay_item"] = {
-                "object_name": item_name,
-                "properties": {
-                    name: _to_python_variant(item.property(name)) for name in properties
-                },
-            }
-        return state
-
-    def _restore_ui_state(
-        self,
-        window: QQuickWindow,
-        state: dict[str, object],
-    ) -> None:
-        raw_overlay_stack = state.get("overlay_stack")
-        overlay_stack = (
-            list(raw_overlay_stack)
-            if isinstance(raw_overlay_stack, (list, tuple))
-            else []
-        )
-        window.setProperty("overlayStack", overlay_stack)
-        window.setProperty("overlay", str(state.get("overlay") or ""))
-        window.setProperty("motionOpen", bool(state.get("motion_open")))
-        composer_state = state.get("composer")
-        composer = window.findChild(QObject, "messageComposer")
-        if isinstance(composer_state, dict) and composer is not None:
-            text = str(composer_state.get("text") or "")
-            composer.setProperty("text", text)
-            cursor_position = max(
-                0,
-                min(int(composer_state.get("cursor_position") or 0), len(text)),
-            )
-            composer.setProperty("cursorPosition", cursor_position)
-            if bool(composer_state.get("active_focus")):
-                QTimer.singleShot(
-                    0,
-                    lambda target=composer: QMetaObject.invokeMethod(
-                        target,
-                        "forceActiveFocus",
-                    ),
-                )
-        overlay_state = state.get("overlay_item")
-        if isinstance(overlay_state, dict):
-            self._restore_overlay_item_state(window, overlay_state, attempts=8)
-
-    def _restore_overlay_item_state(
-        self,
-        window: QQuickWindow,
-        state: dict[str, object],
-        *,
-        attempts: int,
-    ) -> None:
-        if self._shutting_down or self.window is not window:
-            return
-        loader = window.findChild(QObject, "overlayLoader")
-        item = loader.property("item") if loader is not None else None
-        expected_name = str(state.get("object_name") or "")
-        if not isinstance(item, QObject) or item.objectName() != expected_name:
-            if attempts > 0:
-                QTimer.singleShot(
-                    10,
-                    lambda: self._restore_overlay_item_state(
-                        window,
-                        state,
-                        attempts=attempts - 1,
-                    ),
-                )
-            return
-        properties = state.get("properties")
-        if not isinstance(properties, dict):
-            return
-        for name, value in properties.items():
-            item.setProperty(str(name), value)
 
     def _restore_initial_window_state(self) -> None:
         state = self._window_state_store.load()
@@ -302,6 +170,11 @@ class QmlControlWindow(QObject):
             )
 
     def _handle_window_state_changed(self, window: QQuickWindow) -> None:
+        if window is self.window:
+            self._playback.set_surface_active(
+                self._PLAYBACK_SURFACE_ID,
+                self._window_drives_playback(window),
+            )
         if (
             self._shutting_down
             or self._restoring_window_state
@@ -317,6 +190,13 @@ class QmlControlWindow(QObject):
         elif visibility == QWindow.Visibility.Maximized:
             self._restore_maximized = True
         self._schedule_window_state_save()
+
+    @staticmethod
+    def _window_drives_playback(window: QQuickWindow) -> bool:
+        return window.visibility() not in {
+            QWindow.Visibility.Hidden,
+            QWindow.Visibility.Minimized,
+        }
 
     def _show_maximized_preserving_geometry(self) -> None:
         if self.window.visibility() == QWindow.Visibility.Windowed:
@@ -429,6 +309,7 @@ class QmlControlWindow(QObject):
             self._window_state_save_timer.stop()
         self._flush_window_state()
         self.bridge.request_shutdown()
+        self._playback.set_surface_active(self._PLAYBACK_SURFACE_ID, False)
         self.window.hide()
 
     def wait_for_shutdown(self, deadline: ShutdownDeadline) -> ShutdownReport:
@@ -492,8 +373,3 @@ def screen_for_window_geometry(
             best_screen = screen
             best_area = area
     return best_screen or fallback
-
-
-def _to_python_variant(value: object) -> object:
-    to_variant = getattr(value, "toVariant", None)
-    return to_variant() if callable(to_variant) else value

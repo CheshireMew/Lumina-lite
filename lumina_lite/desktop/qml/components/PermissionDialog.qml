@@ -21,7 +21,7 @@ FocusScope {
     readonly property string activeOptionText: activeOption.label || ""
     visible: !!(prompt && prompt.question_id)
     focus: visible
-    Accessible.name: prompt.title || bridge.system.tr("main.agent_permission.title")
+    Accessible.name: prompt.title || I18n.tr("main.agent_permission.title")
     Accessible.description: prompt.message || ""
     Accessible.role: Accessible.Dialog
 
@@ -141,7 +141,7 @@ FocusScope {
 
                     Text {
                         Layout.fillWidth: true
-                        text: bridge.system.tr("main.agent_permission.eyebrow")
+                        text: I18n.tr("main.agent_permission.eyebrow")
                         color: Theme.accent
                         font.family: Theme.font
                         font.pixelSize: 11
@@ -149,7 +149,7 @@ FocusScope {
                     }
                     Text {
                         Layout.fillWidth: true
-                        text: root.prompt.title || bridge.system.tr("main.agent_permission.title")
+                        text: root.prompt.title || I18n.tr("main.agent_permission.title")
                         color: Theme.text
                         font.family: Theme.font
                         font.pixelSize: 20
@@ -177,7 +177,7 @@ FocusScope {
                         }
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
-                            text: bridge.system.tr("main.agent_permission.request_source")
+                            text: I18n.tr("main.agent_permission.request_source")
                             color: Theme.textFaint
                             font.family: Theme.font
                             font.pixelSize: 11
@@ -186,7 +186,7 @@ FocusScope {
 
                     Text {
                         width: parent.width
-                        text: root.prompt.message || bridge.system.tr("main.agent_permission.default_question")
+                        text: root.prompt.message || I18n.tr("main.agent_permission.default_question")
                         color: Theme.text
                         font.family: Theme.font
                         font.pixelSize: 15
@@ -211,7 +211,7 @@ FocusScope {
 
                             Text {
                                 visible: permissionDetail.text.length > 0
-                                text: bridge.system.tr("main.agent_permission.action_detail")
+                                text: I18n.tr("main.agent_permission.action_detail")
                                 color: Theme.textFaint
                                 font.family: Theme.font
                                 font.pixelSize: 10
@@ -240,7 +240,7 @@ FocusScope {
                             }
                             Text {
                                 visible: workspacePath.text.length > 0
-                                text: bridge.system.tr("main.agent_permission.workspace")
+                                text: I18n.tr("main.agent_permission.workspace")
                                 color: Theme.textFaint
                                 font.family: Theme.font
                                 font.pixelSize: 10
@@ -298,7 +298,7 @@ FocusScope {
 
             Text {
                 Layout.fillWidth: true
-                text: bridge.system.tr("main.agent_permission.once_hint")
+                text: I18n.tr("main.agent_permission.once_hint")
                 color: Theme.textFaint
                 font.family: Theme.font
                 font.pixelSize: 10

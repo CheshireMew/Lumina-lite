@@ -440,25 +440,10 @@ class AgentTaskStore:
             timestamps["updated_at"] = now
             timestamps["finished_at"] = now
             if previous_status == "finalizing":
-                execution_ok = record.get("execution_ok")
-                recovered_status = (
-                    "completed" if execution_ok is True else "failed"
-                )
-                record.update(
-                    {
-                        "status": recovered_status,
-                        "phase_code": recovered_status,
-                        "presentation_error": (
-                            "应用在任务收尾阶段退出；实际任务不会自动重试，"
-                            "请查看会话历史和授权文件夹确认结果。"
-                        ),
-                        "cancel_requested": False,
-                        "permission_question_id": "",
-                        "permission_options": [],
-                        "timestamps": timestamps,
-                    }
-                )
-                self.save(record)
+                # Result execution is already durable and its publication
+                # outbox is recovered by BackgroundAgentCoordinator.  Keep
+                # this record finalizing until that idempotent publication is
+                # committed; never run the task itself again.
                 continue
             record.update(
                 {

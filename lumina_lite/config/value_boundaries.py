@@ -17,7 +17,7 @@ from lumina_lite.config.models import (
     ModelProviderProfile,
     ProvidersSection,
 )
-from lumina_lite.providers.stt.limits import (
+from lumina_lite.contracts.speech import (
     MIN_SPEECH_FRAMES,
     SUPPORTED_VAD_FRAME_DURATIONS_MS,
     max_speech_frames,

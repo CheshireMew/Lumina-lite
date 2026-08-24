@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from lumina_lite.companion.context_pack import ContextMessage
 from lumina_lite.companion.role.models import RoleEvidence
+from lumina_lite.contracts.context_pack import ContextMessage
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.memory.search_terms import extract_search_terms
 

@@ -19,7 +19,7 @@ from lumina_lite.desktop.config_recovery import config_recovery_location, config
 from lumina_lite.desktop.connection_service import ConnectionService
 from lumina_lite.desktop.i18n import Translator
 from lumina_lite.diagnostics import log_file_path
-from lumina_lite.providers.stt.limits import (
+from lumina_lite.contracts.speech import (
     SUPPORTED_VAD_FRAME_DURATIONS_MS,
     max_speech_frames,
 )
@@ -55,6 +55,12 @@ def build_settings_snapshot(
         )
     cli_definition = get_cli_definition(config.agent.cli_id)
     role_state = runtime.role_state_snapshot()
+    provider_labels = {
+        "none": tr.t("common.off"),
+        "edge": "Edge TTS",
+        "sapi": "Windows SAPI",
+        "sensevoice": "SenseVoice",
+    }
     return {
         "app": {
             "name": config.app.name,
@@ -79,6 +85,7 @@ def build_settings_snapshot(
         },
         "diagnostics": {"logPath": str(log_file_path(config.app.data_dir))},
         "providers": asdict(config.providers),
+        "providerLabels": provider_labels,
         "audio": asdict(config.audio),
         "agent": {
             **asdict(config.agent),
@@ -189,6 +196,7 @@ def build_setup_diagnostic_snapshot(
         if isinstance(voices_by_provider, dict)
         else []
     )
+    tts_enabled = runtime.config.providers.tts not in {"", "none"}
     workspace_ok = bool(setup.get("workspace_exists")) or not bool(
         setup.get("workspace_required")
     )
@@ -229,6 +237,25 @@ def build_setup_diagnostic_snapshot(
         missing_checks.append("execution")
     if not workspace_ok:
         missing_checks.append("workspace")
+    raw_agent = settings.get("agent")
+    agent_settings = raw_agent if isinstance(raw_agent, dict) else {}
+    raw_permission_options = agent_settings.get("permission_options")
+    permission_options = (
+        raw_permission_options if isinstance(raw_permission_options, list) else []
+    )
+    permission_label = next(
+        (
+            str(option.get("label") or "")
+            for option in permission_options
+            if isinstance(option, dict)
+            and option.get("value") == runtime.config.agent.permission_mode
+        ),
+        "",
+    )
+    raw_provider_labels = settings.get("providerLabels")
+    provider_labels = (
+        raw_provider_labels if isinstance(raw_provider_labels, dict) else {}
+    )
     return {
         "ready": not missing_checks,
         "missing_checks": missing_checks,
@@ -239,11 +266,20 @@ def build_setup_diagnostic_snapshot(
         "workspace_ok": workspace_ok,
         "selected_cli": selected_cli,
         "permission_mode": runtime.config.agent.permission_mode,
+        "permission_label": permission_label,
         "audio_device_count": len(actual_audio_devices),
         "selected_audio_device": runtime.config.audio.input_device_id or "auto",
         "tts_provider": runtime.config.providers.tts,
+        "tts_provider_label": str(
+            provider_labels.get(runtime.config.providers.tts)
+            or runtime.config.providers.tts
+        ),
         "tts_voice": runtime.config.providers.tts_voice,
-        "tts_voice_count": len(current_voices) if isinstance(current_voices, list) else 0,
+        "tts_voice_count": (
+            len(current_voices)
+            if tts_enabled and isinstance(current_voices, list)
+            else 0
+        ),
         "stt_provider": runtime.config.providers.stt,
     }
 

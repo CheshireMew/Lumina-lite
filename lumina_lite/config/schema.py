@@ -23,7 +23,7 @@ from lumina_lite.config.value_boundaries import (
     validate_section_value_boundaries,
 )
 from lumina_lite.config.voice_settings import valid_tts_pitch, valid_tts_rate
-from lumina_lite.providers.stt.limits import (
+from lumina_lite.contracts.speech import (
     SUPPORTED_VAD_FRAME_DURATIONS_MS,
     max_speech_frames,
 )

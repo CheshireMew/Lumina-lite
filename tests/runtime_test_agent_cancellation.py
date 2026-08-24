@@ -230,7 +230,7 @@ def test_background_agent_cancel_between_prepare_and_run_keeps_ack_without_compl
     def capture(event) -> None:
         seen.append(event.type)
         if event.type == EventType.TURN_STATUS:
-            turn_statuses.append(str(event.payload.get("message") or ""))
+            turn_statuses.append(str(event.payload.get("message_code") or ""))
         if event.type == EventType.AGENT_TASK_STATUS_CHANGED:
             task_statuses.append(str(event.payload.get("status") or ""))
 
@@ -301,7 +301,7 @@ def test_chat_interrupt_does_not_cancel_background_result_after_agent_return(
         if event.type == EventType.ASSISTANT_MESSAGE_FINISHED:
             finished_phases.append(str(event.payload.get("phase") or ""))
         if event.type == EventType.TURN_STATUS:
-            turn_statuses.append(str(event.payload.get("message") or ""))
+            turn_statuses.append(str(event.payload.get("message_code") or ""))
 
     events.subscribe(capture)
     providers = ProviderRegistry(config)

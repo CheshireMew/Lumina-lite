@@ -24,8 +24,8 @@ ColumnLayout {
             spacing: 10
             SectionTitle {
                 Layout.fillWidth: true
-                title: bridge.system.tr("connections.routing.title")
-                subtitle: bridge.system.tr("connections.routing.subtitle")
+                title: I18n.tr("connections.routing.title")
+                subtitle: I18n.tr("connections.routing.subtitle")
             }
             RowLayout {
                 Layout.fillWidth: true
@@ -35,12 +35,12 @@ ColumnLayout {
                     objectName: "chatAssignmentCombo"
                     Layout.fillWidth: true
                     Layout.preferredWidth: 240
-                    label: bridge.system.tr("connections.routing.chat")
+                    label: I18n.tr("connections.routing.chat")
                     model: controller.chatChoices
                     combo.textRole: "label"
                     combo.valueRole: "value"
                     combo.onActivated: {
-                        controller.routingChatProfileId = currentValue
+                        controller.updateRouting({"chat_profile_id": currentValue})
                         controller.saveRouting()
                     }
                 }
@@ -49,13 +49,16 @@ ColumnLayout {
                     objectName: "executionCliCombo"
                     Layout.fillWidth: true
                     Layout.preferredWidth: 220
-                    label: bridge.system.tr("connections.execution_cli")
+                    label: I18n.tr("connections.execution_cli")
                     model: controller.cliChoices
                     combo.textRole: "label"
                     combo.valueRole: "value"
                     combo.onActivated: {
-                        controller.routingCliId = currentValue
-                        controller.refreshExecutionOptions("", "")
+                        controller.updateRouting({
+                            "cli_id": currentValue,
+                            "auth_mode": "",
+                            "execution_profile_id": ""
+                        })
                         routingSaveTimer.restart()
                     }
                 }
@@ -64,12 +67,12 @@ ColumnLayout {
                     objectName: "executionAuthCombo"
                     Layout.fillWidth: true
                     Layout.preferredWidth: 220
-                    label: bridge.system.tr("connections.execution_auth")
+                    label: I18n.tr("connections.execution_auth")
                     model: controller.authChoices
                     combo.textRole: "label"
                     combo.valueRole: "value"
                     combo.onActivated: {
-                        controller.routingAuthMode = currentValue
+                        controller.updateRouting({"auth_mode": currentValue})
                         controller.saveRouting()
                     }
                 }
@@ -78,13 +81,13 @@ ColumnLayout {
                     objectName: "executionProfileCombo"
                     Layout.fillWidth: true
                     Layout.preferredWidth: 260
-                    label: bridge.system.tr("connections.routing.execution")
+                    label: I18n.tr("connections.routing.execution")
                     model: controller.executionChoices
                     combo.textRole: "label"
                     combo.valueRole: "value"
                     visible: controller.routingAuthMode === "api"
                     combo.onActivated: {
-                        controller.routingExecutionProfileId = currentValue
+                        controller.updateRouting({"execution_profile_id": currentValue})
                         controller.saveRouting()
                     }
                 }
@@ -102,7 +105,7 @@ ColumnLayout {
                     elide: Text.ElideMiddle
                 }
                 PrimaryButton {
-                    text: bridge.system.tr("connections.rescan_cli")
+                    text: I18n.tr("connections.rescan_cli")
                     subtle: true
                     enabled: !controller.selectedCliInfo().probing
                     onClicked: {
@@ -111,7 +114,7 @@ ColumnLayout {
                     }
                 }
                 PrimaryButton {
-                    text: bridge.system.tr("connections.install_cli")
+                    text: I18n.tr("connections.install_cli")
                     subtle: true
                     visible: !controller.selectedCliInfo().installed && controller.selectedCliInfo().install_available
                     onClicked: {

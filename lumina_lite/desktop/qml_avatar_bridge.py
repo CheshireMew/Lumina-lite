@@ -5,8 +5,8 @@ from collections.abc import Callable
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from lumina_lite.avatar.registry import AvatarResolution
-from lumina_lite.companion.events import EventType, RuntimeEvent
 from lumina_lite.companion.runtime_contracts import AvatarRuntimePort
+from lumina_lite.contracts.events import EventType, RuntimeEvent
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.avatar_presentation_controller import (
     MAX_AVATAR_VIEW_STATE_BYTES,
@@ -59,9 +59,48 @@ class QmlAvatarBridge(QObject):
     def avatarMotion(self) -> str:
         return self._avatar.motion
 
+    @Property(str, notify=metadataChanged)
+    def avatarMotionLabel(self) -> str:
+        motion = self._avatar.motion
+        translation_key = {
+            "idle": "motion.state.idle",
+            "speaking": "motion.state.speaking",
+            "listening": "motion.state.listening",
+            "thinking": "motion.state.thinking",
+            "happy": "motion.state.happy",
+            "sad": "motion.state.sad",
+            "sleepy": "motion.state.sleepy",
+            "wave": "motion.state.wave",
+        }.get(motion)
+        if translation_key is not None:
+            return self._system.i18n.t(translation_key)
+        for option in self._avatar.motion_options():
+            if option.get("value") == motion:
+                return str(option.get("label") or motion)
+        return motion.replace("_", " ").strip().title()
+
     @Property("QVariantList", notify=metadataChanged)  # type: ignore[arg-type]
     def motionOptions(self) -> list[dict[str, str]]:
-        return self._avatar.motion_options()
+        options = self._avatar.motion_options()
+        translations = {
+            "idle": "motion.state.idle",
+            "speaking": "motion.state.speaking",
+            "listening": "motion.state.listening",
+            "thinking": "motion.state.thinking",
+            "happy": "motion.state.happy",
+            "sad": "motion.state.sad",
+            "sleepy": "motion.state.sleepy",
+            "wave": "motion.state.wave",
+        }
+        return [
+            {
+                **option,
+                "label": self._system.i18n.t(translations[str(option["value"])])
+                if str(option.get("value") or "") in translations
+                else str(option.get("label") or option.get("value") or ""),
+            }
+            for option in options
+        ]
 
     @Property(float, notify=frameChanged)
     def avatarAnchorX(self) -> float:

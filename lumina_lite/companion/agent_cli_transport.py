@@ -33,8 +33,8 @@ from lumina_lite.companion.agent_process import (
     start_cli_process,
     write_process_input,
 )
-from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.execution_lifecycle import ExecutionLifecycle
+from lumina_lite.contracts.events import EventBus, EventType
 from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
 from lumina_lite.observability import current_observability_context
 from lumina_lite.subprocess_environment import (

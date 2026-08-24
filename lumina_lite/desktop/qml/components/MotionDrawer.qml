@@ -16,11 +16,11 @@ Surface {
         spacing: 10
         Row {
             width: parent.width
-            Text { text:bridge.system.tr("motion.title"); color:Theme.text; font.family:Theme.font; font.pixelSize:17; font.weight:Font.DemiBold; anchors.verticalCenter:parent.verticalCenter }
+            Text { text:I18n.tr("motion.title"); color:Theme.text; font.family:Theme.font; font.pixelSize:17; font.weight:Font.DemiBold; anchors.verticalCenter:parent.verticalCenter }
             Item { width:parent.width - parent.children[0].width - close.width; height:1 }
-            IconButton { id:close; glyph:"\uE711"; label:bridge.system.tr("common.close"); onClicked:root.closeRequested() }
+            IconButton { id:close; glyph:"\uE711"; label:I18n.tr("common.close"); onClicked:root.closeRequested() }
         }
-        Text { width:parent.width; text:bridge.system.tr("motion.help"); color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11; lineHeight:1.25; wrapMode:Text.Wrap }
+        Text { width:parent.width; text:I18n.tr("motion.help"); color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11; lineHeight:1.25; wrapMode:Text.Wrap }
         Repeater {
             model: bridge.avatar.motionOptions
             Button {

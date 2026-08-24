@@ -8,8 +8,12 @@ FocusScope {
     property string subtitle: ""
     property string statusText: ""
     property string glyph: "\uE713"
+    property bool closeAllowed: true
+    property bool closeOnBackdrop: true
+    property bool closeOnEscape: true
     property alias contentItem: content.data
     signal closeRequested()
+    signal closeBlocked()
     focus: visible
     Accessible.role: Accessible.Dialog
     Accessible.name: title
@@ -25,6 +29,17 @@ FocusScope {
             candidate = candidate.parent
         }
         return false
+    }
+
+    function requestClose() {
+        if (closeAllowed)
+            closeRequested()
+        else
+            closeBlocked()
+    }
+
+    function forceClose() {
+        closeRequested()
     }
 
     function containsOtherDialogItem(item) {
@@ -89,7 +104,8 @@ FocusScope {
     Keys.onPressed: event => {
         if (event.key === Qt.Key_Escape) {
             event.accepted = true
-            root.closeRequested()
+            if (root.closeOnEscape)
+                root.requestClose()
             return
         }
         if (event.key !== Qt.Key_Tab && event.key !== Qt.Key_Backtab)
@@ -114,7 +130,11 @@ FocusScope {
     Rectangle {
         anchors.fill: parent
         color: "#A0080A10"
-        MouseArea { anchors.fill: parent; onClicked: root.closeRequested() }
+        MouseArea {
+            anchors.fill: parent
+            enabled: root.closeOnBackdrop
+            onClicked: root.requestClose()
+        }
     }
 
     Surface {
@@ -188,8 +208,8 @@ FocusScope {
                     anchors.rightMargin: 20
                     anchors.verticalCenter: parent.verticalCenter
                     glyph: "\uE711"
-                    label: bridge.system.tr("common.close")
-                    onClicked: root.closeRequested()
+                    label: I18n.tr("common.close")
+                    onClicked: root.requestClose()
                 }
                 Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 1; color: Theme.border }
             }

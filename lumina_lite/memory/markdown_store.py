@@ -7,9 +7,10 @@ import os
 import re
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from lumina_lite.atomic_io import atomic_write_text
 from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
@@ -105,6 +106,8 @@ class MarkdownMemoryStore:
             str,
             tuple[MemoryFileStamp, MemoryIndexEntry],
         ] = OrderedDict()
+        self._source_snapshot_depth = 0
+        self._source_snapshot_entries: tuple[MemoryIndexEntry, ...] | None = None
         self._memory_boundary_issues: tuple[StorageBoundaryIssue, ...] = ()
 
     def ensure_initialized(self) -> None:
@@ -117,7 +120,28 @@ class MarkdownMemoryStore:
     def invalidate_caches(self) -> None:
         with self._lock:
             self._entry_cache.clear()
+            self._source_snapshot_entries = None
         self.history.invalidate_cache()
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[None]:
+        """Reuse one immutable Markdown projection across a logical read operation."""
+
+        with self._lock:
+            self._source_snapshot_depth += 1
+            if self._source_snapshot_depth == 1:
+                self._source_snapshot_entries = None
+                self._memory_boundary_issues = ()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._source_snapshot_depth = max(
+                    0,
+                    self._source_snapshot_depth - 1,
+                )
+                if self._source_snapshot_depth == 0:
+                    self._source_snapshot_entries = None
 
     def read_stable_sections(
         self,
@@ -689,9 +713,23 @@ class MarkdownMemoryStore:
         return latest
 
     def _begin_source_scan_locked(self) -> None:
+        if (
+            self._source_snapshot_depth > 0
+            and self._source_snapshot_entries is not None
+        ):
+            return
         self._memory_boundary_issues = ()
 
     def _iter_entries_locked(self) -> Iterable[MemoryIndexEntry]:
+        if self._source_snapshot_depth > 0:
+            if self._source_snapshot_entries is None:
+                self._source_snapshot_entries = tuple(
+                    item
+                    for path in self._iter_memory_paths_locked()
+                    if (item := self._entry_for_path_locked(path)) is not None
+                )
+            yield from self._source_snapshot_entries
+            return
         for path in self._iter_memory_paths_locked():
             item = self._entry_for_path_locked(path)
             if item is not None:
@@ -777,6 +815,7 @@ class MarkdownMemoryStore:
         path: Path,
         entry: MemoryIndexEntry,
     ) -> None:
+        self._source_snapshot_entries = None
         try:
             stat = path.stat()
             stamp = MemoryFileStamp(

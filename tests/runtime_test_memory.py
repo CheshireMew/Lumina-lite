@@ -10,6 +10,7 @@ from lumina_lite.memory.conversation_curation_state import (
 )
 from lumina_lite.memory.conversation_curator import ConversationCurator
 from lumina_lite.memory.evidence import MemoryEvidence
+from lumina_lite.providers.llm_scheduler import LLMRequestScheduler
 from lumina_lite.shutdown import ShutdownDeadline
 from tests.runtime_test_support import *  # noqa: F403
 
@@ -65,7 +66,7 @@ def _conversation_curator(memory, provider) -> ConversationCurator:
         memory=memory,
         role_state=RoleStateStore(memory.root),
         provider=provider,
-        llm_lock=threading.RLock(),
+        scheduler=LLMRequestScheduler(),
     )
 
 
@@ -585,6 +586,45 @@ def test_memory_dialog_hides_markdown_metadata_in_readable_sections() -> None:
     assert "confidence:" not in readable
 
 
+def test_memory_snapshot_presents_role_axes_as_localized_meaning_not_raw_storage() -> None:
+    import json
+
+    from lumina_lite.desktop.i18n import translator
+    from lumina_lite.desktop.memory_presentation import present_memory_snapshot
+
+    presented = present_memory_snapshot(
+        {
+            "character_state": "角色状态（派生视图）：\n- warmth: +0.00",
+            "relationship_state": "关系状态（派生视图）：\n- trust: +0.00",
+            "role_state": json.dumps(
+                {
+                    "character_axes": {
+                        "assertiveness": 0.0,
+                        "warmth": 0.6,
+                        "playfulness": -0.3,
+                        "candor": 0.0,
+                        "initiative": 0.2,
+                    },
+                    "relationship": {
+                        "familiarity": 0.0,
+                        "trust": 0.7,
+                        "friction": -0.4,
+                    },
+                },
+                ensure_ascii=False,
+            ),
+        },
+        translator("zh-CN").t,
+    )
+
+    assert "表达温度：很高" in presented["character_state"]
+    assert "信任程度：很高" in presented["relationship_state"]
+    assert "相处摩擦：偏低" in presented["relationship_state"]
+    assert "派生视图" not in presented["character_state"]
+    assert "+0.00" not in presented["relationship_state"]
+    assert "role_state" not in presented
+
+
 def test_memory_item_preview_collapses_multiline_content_and_limits_length() -> None:
     from lumina_lite.desktop.memory_presentation import memory_item_preview
 
@@ -619,12 +659,12 @@ def test_memory_dialog_formats_relationship_summary_separately() -> None:
 
     formatted = format_memory_snapshot(snapshot, translator("zh-CN").t)
 
-    assert "## 关系状态摘要" in formatted
-    assert "## 角色状态" in formatted
-    assert "## 关系状态" in formatted
+    assert "## 相处概况" in formatted
+    assert "## 角色现在的性格" in formatted
+    assert "## 你们当前的关系" in formatted
     assert "信任: +0.30" in formatted
     assert "共同目标:" in formatted
-    assert "## 关系状态" in formatted
+    assert "## 关系记忆" in formatted
     assert "共同目标：把 Lumina Lite 建成有记忆、有温度的 AI 虚拟伴侣。" in formatted
     assert "mem_" not in formatted
     assert "source:" not in formatted
@@ -737,8 +777,8 @@ def test_memory_dialog_formats_recent_episodes_as_separate_snapshot_section() ->
 
     formatted = format_memory_snapshot(snapshot, translator("zh-CN").t)
 
-    assert "## 最近事件" in formatted
-    assert "## 本次接续线索" in formatted
+    assert "## 最近共同经历" in formatted
+    assert "## 下次继续的话题" in formatted
     assert "整理项目状态；下一步：继续推进。" in formatted
     assert "共同任务摘要:" in formatted
     assert "整理项目状态" in formatted
@@ -765,9 +805,10 @@ def test_memory_dialog_formats_selected_memory_item_details() -> None:
     )
 
     assert "记忆 ID：mem_20260708_120000_000001" in detail
-    assert "类型：relationship" in detail
-    assert "状态：active" in detail
-    assert "来源：turn_20260708_120000_000001" in detail
+    assert "类型：关系" in detail
+    assert "状态：已启用" in detail
+    assert "来源：其他来源" in detail
+    assert "作用域：全局" in detail
     assert "事件类型：共同经历" in detail
     assert "内容：" in detail
     assert "第二行也应保留。" in detail
@@ -2789,7 +2830,7 @@ def test_conversation_curator_hard_budgets_real_large_sources(
         memory=memory,
         role_state=role_state,
         provider=provider,
-        llm_lock=threading.RLock(),
+        scheduler=LLMRequestScheduler(),
     )
 
     assert curator.process_available(context, force=True) == 20
@@ -2961,14 +3002,14 @@ def test_runtime_start_publishes_storage_corruption_notices_once(
             "agent_task_storage_corrupt",
             "conversation_curation_state_corrupt",
         }
-        assert notices["agent_task_storage_corrupt"]["files"] == [
+        assert notices["agent_task_storage_corrupt"]["details"]["files"] == [
             "task_corrupt.json"
         ]
-        assert notices["agent_task_storage_corrupt"]["count"] == 1
-        assert notices["conversation_curation_state_corrupt"]["files"] == [
+        assert notices["agent_task_storage_corrupt"]["details"]["count"] == 1
+        assert notices["conversation_curation_state_corrupt"]["details"]["files"] == [
             "conversation-state.json"
         ]
-        assert notices["conversation_curation_state_corrupt"]["count"] == 1
+        assert notices["conversation_curation_state_corrupt"]["details"]["count"] == 1
         assert all(
             "cancel_requested" not in json.dumps(payload, ensure_ascii=False)
             for payload in runtime_errors
@@ -3527,7 +3568,7 @@ def test_conversation_history_paginates_without_resetting_truth(tmp_path: Path) 
     assert len(memory.list_recent_turns(10)) == 3
 
 
-def test_current_turn_terminal_update_reads_only_its_history_day(
+def test_current_turn_terminal_update_reuses_its_validated_direct_location(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3580,7 +3621,10 @@ def test_current_turn_terminal_update_reads_only_its_history_day(
         context.turn_id,
         assistant_message="completed once",
     )
-    assert read_paths == [current_path]
+    assert read_paths == []
+    persisted = json.loads(current_path.read_text(encoding="utf-8"))
+    assert persisted["assistant_message"] == "completed once"
+    assert persisted["status"] == "completed"
 
 
 def test_clear_conversation_history_preserves_long_term_memory(tmp_path: Path) -> None:

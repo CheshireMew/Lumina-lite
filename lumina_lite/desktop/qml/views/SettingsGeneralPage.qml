@@ -45,7 +45,7 @@ ScrollView {
         const maximum = controller.numericMaximum("memory.recent_turn_limit")
         if (raw.length === 0 || !isFinite(value) || Math.floor(value) !== value
                 || value < minimum || value > maximum)
-            errors.recentLimit = bridge.system.trv(
+            errors.recentLimit = I18n.trv(
                 "settings.validation.integer_range",
                 {"field": recentLimit.label, "minimum": String(minimum), "maximum": String(maximum)}
             )
@@ -55,7 +55,7 @@ ScrollView {
     Column {
         width: page.width - 44
         spacing: 16
-        SectionTitle { width: parent.width; title: bridge.system.tr("settings.general.title"); subtitle: bridge.system.tr("settings.general.subtitle") }
+        SectionTitle { width: parent.width; title: I18n.tr("settings.general.title"); subtitle: I18n.tr("settings.general.subtitle") }
         Surface {
             id: setupAttentionCard
             objectName: "setupAttentionCard"
@@ -73,7 +73,7 @@ ScrollView {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 8
                 Text {
-                    text: bridge.system.tr("settings.setup_attention.title")
+                    text: I18n.tr("settings.setup_attention.title")
                     color: Theme.warning
                     font.family: Theme.font
                     font.pixelSize: 13
@@ -81,7 +81,7 @@ ScrollView {
                 }
                 Text {
                     width: parent.width
-                    text: bridge.system.tr("settings.setup_attention.detail")
+                    text: I18n.tr("settings.setup_attention.detail")
                     color: Theme.textMuted
                     font.family: Theme.font
                     font.pixelSize: 11
@@ -99,7 +99,7 @@ ScrollView {
                     wrapMode: Text.Wrap
                 }
                 PrimaryButton {
-                    text: bridge.system.tr("settings.run_diagnostics")
+                    text: I18n.tr("settings.run_diagnostics")
                     subtle: true
                     onClicked: {
                         controller.persist()
@@ -126,21 +126,21 @@ ScrollView {
         }
         LabeledCombo {
             id: language; width: parent.width
-            label: bridge.system.tr("common.language")
-            model: [{"label": bridge.system.tr("common.chinese"), "value": "zh-CN"}, {"label": bridge.system.tr("common.english"), "value": "en-US"}]
+            label: I18n.tr("common.language")
+            model: [{"label": I18n.tr("common.chinese"), "value": "zh-CN"}, {"label": I18n.tr("common.english"), "value": "en-US"}]
             combo.textRole: "label"; combo.valueRole: "value"
             combo.onActivated: controller.scheduleSave(true)
         }
-        LabeledField { id: dataDir; width: parent.width; label: bridge.system.tr("settings.data_dir"); readOnly: true }
+        LabeledField { id: dataDir; width: parent.width; label: I18n.tr("settings.data_dir"); readOnly: true }
         Row {
             width: parent.width
             spacing: 10
             LabeledField {
                 id: background
                 width: parent.width - backgroundButtons.width - 10
-                label: bridge.system.tr("settings.background_image")
+                label: I18n.tr("settings.background_image")
                 readOnly: true
-                placeholderText: bridge.system.tr("settings.default_background")
+                placeholderText: I18n.tr("settings.default_background")
             }
             Row {
                 id: backgroundButtons
@@ -148,7 +148,7 @@ ScrollView {
                 spacing: 8
                 PrimaryButton {
                     objectName: "chooseBackgroundButton"
-                    text: bridge.system.tr("settings.choose_background")
+                    text: I18n.tr("settings.choose_background")
                     subtle: true
                     onClicked: {
                         const selected = bridge.settings.chooseBackgroundImage(background.text)
@@ -160,7 +160,7 @@ ScrollView {
                 }
                 PrimaryButton {
                     objectName: "restoreBackgroundButton"
-                    text: bridge.system.tr("settings.restore_background")
+                    text: I18n.tr("settings.restore_background")
                     subtle: true
                     enabled: background.text.length > 0
                     onClicked: {
@@ -172,13 +172,13 @@ ScrollView {
         }
         Row {
             width: parent.width; spacing: 12
-            FormLabel { text: bridge.system.tr("settings.avatar_always_on_top"); anchors.verticalCenter: parent.verticalCenter }
-            Toggle { id: alwaysOnTop; label:bridge.system.tr("settings.avatar_always_on_top"); onToggled: controller.scheduleSave(true) }
+            FormLabel { text: I18n.tr("settings.avatar_always_on_top"); anchors.verticalCenter: parent.verticalCenter }
+            Toggle { id: alwaysOnTop; label:I18n.tr("settings.avatar_always_on_top"); onToggled: controller.scheduleSave(true) }
         }
         LabeledField {
             id: memoryPath
             width: parent.width
-            label: bridge.system.tr("settings.memory_path")
+            label: I18n.tr("settings.memory_path")
             field.maximumLength: controller.textMaximum("memory.path")
             field.onEditingFinished: controller.scheduleSave(false)
         }
@@ -186,7 +186,7 @@ ScrollView {
             id: recentLimit
             objectName: "recentLimitField"
             width: parent.width
-            label: bridge.system.tr("settings.recent_turn_limit")
+            label: I18n.tr("settings.recent_turn_limit")
             errorText: controller.validationError("recentLimit")
             field.validator: IntValidator {
                 bottom: controller.numericMinimum("memory.recent_turn_limit")
@@ -207,13 +207,13 @@ ScrollView {
                 Column {
                     width: parent.width - openLogButton.width - 16
                     spacing: 5
-                    Text { text: bridge.system.tr("settings.logs"); color: Theme.text; font.family: Theme.font; font.pixelSize: 13; font.weight: Font.DemiBold }
+                    Text { text: I18n.tr("settings.logs"); color: Theme.text; font.family: Theme.font; font.pixelSize: 13; font.weight: Font.DemiBold }
                     Text { width: parent.width; text: (controller.snapshot.diagnostics || {}).logPath || ""; color: Theme.textMuted; font.family: Theme.font; font.pixelSize: 11; elide: Text.ElideMiddle }
-                    Text { width: parent.width; text: bridge.system.tr("settings.logs.detail"); color: Theme.textMuted; font.family: Theme.font; font.pixelSize: 11; wrapMode: Text.Wrap }
+                    Text { width: parent.width; text: I18n.tr("settings.logs.detail"); color: Theme.textMuted; font.family: Theme.font; font.pixelSize: 11; wrapMode: Text.Wrap }
                 }
                 PrimaryButton {
                     id: openLogButton
-                    text: bridge.system.tr("settings.logs.open")
+                    text: I18n.tr("settings.logs.open")
                     subtle: true
                     anchors.verticalCenter: parent.verticalCenter
                     onClicked: bridge.system.openLogFolder()
@@ -222,8 +222,8 @@ ScrollView {
         }
         SectionTitle {
             width: parent.width
-            title: bridge.system.tr("settings.danger_zone")
-            subtitle: bridge.system.tr("settings.danger_zone.detail")
+            title: I18n.tr("settings.danger_zone")
+            subtitle: I18n.tr("settings.danger_zone.detail")
         }
         Surface {
             width: parent.width
@@ -240,15 +240,15 @@ ScrollView {
                 Column {
                     width: parent.width - historyActionButtons.width - 16
                     spacing: 5
-                    Text { text:bridge.system.tr("settings.clear_history"); color:Theme.text; font.family:Theme.font; font.pixelSize:13; font.weight:Font.DemiBold }
-                    Text { width:parent.width; text:bridge.system.tr("settings.clear_history.detail"); color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11; wrapMode:Text.Wrap }
+                    Text { text:I18n.tr("settings.clear_history"); color:Theme.text; font.family:Theme.font; font.pixelSize:13; font.weight:Font.DemiBold }
+                    Text { width:parent.width; text:I18n.tr("settings.clear_history.detail"); color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11; wrapMode:Text.Wrap }
                 }
                 Row {
                     id: historyActionButtons
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 8
                     PrimaryButton {
-                        text: bridge.system.tr(
+                        text: I18n.tr(
                             "settings.clear_history.open_archive"
                         )
                         subtle: true
@@ -257,7 +257,7 @@ ScrollView {
                     PrimaryButton {
                         id: clearHistoryButton
                         objectName: "clearHistoryButton"
-                        text: bridge.system.tr("settings.clear_history")
+                        text: I18n.tr("settings.clear_history")
                         danger: true
                         enabled: !bridge.conversation.turnRunning
                         onClicked: page.clearHistoryRequested()
@@ -265,6 +265,6 @@ ScrollView {
                 }
             }
         }
-        Item { width: 1; height: 72 }
+        Item { width: 1; height: 12 }
     }
 }

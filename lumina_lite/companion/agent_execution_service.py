@@ -18,7 +18,7 @@ from lumina_lite.companion.agent_verification import (
     requested_workspace_evidence_paths,
     verify_requested_workspace_outcomes,
 )
-from lumina_lite.companion.events import EventBus, EventType
+from lumina_lite.contracts.events import EventBus, EventType
 
 
 class AgentExecutionService:

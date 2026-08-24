@@ -55,13 +55,13 @@ ScrollView {
     Column {
         width: page.width - 44
         spacing: 16
-        SectionTitle { width: parent.width; title: bridge.system.tr("settings.character.title"); subtitle: bridge.system.tr("settings.character.subtitle") }
-        LabeledCombo { id: avatar; width: parent.width; label: bridge.system.tr("settings.character"); model: controller.snapshot.avatars || []; combo.textRole: "display_name"; combo.onActivated: controller.scheduleSave(true) }
+        SectionTitle { width: parent.width; title: I18n.tr("settings.character.title"); subtitle: I18n.tr("settings.character.subtitle") }
+        LabeledCombo { id: avatar; width: parent.width; label: I18n.tr("settings.character"); model: controller.snapshot.avatars || []; combo.textRole: "display_name"; combo.onActivated: controller.scheduleSave(true) }
         LabeledField {
             id: characterName
             objectName: "characterNameField"
             width: parent.width
-            label: bridge.system.tr("settings.character_name")
+            label: I18n.tr("settings.character_name")
             placeholderText: controller.selectedAvatarDefaultName()
             field.maximumLength: controller.textMaximum("companion.display_name")
             field.onEditingFinished: controller.scheduleSave(false)
@@ -69,11 +69,11 @@ ScrollView {
         LabeledField {
             id: userName
             width: parent.width
-            label: bridge.system.tr("settings.user_name")
+            label: I18n.tr("settings.user_name")
             field.maximumLength: controller.textMaximum("companion.user_name")
             field.onEditingFinished: controller.scheduleSave(false)
         }
-        FormLabel { text: bridge.system.tr("settings.system_prompt") }
+        FormLabel { text: I18n.tr("settings.system_prompt") }
         BoundedTextArea {
             id: systemPrompt; width: parent.width; height: 210
             color: Theme.text; placeholderTextColor: Theme.textFaint; wrapMode: TextArea.Wrap
@@ -85,7 +85,7 @@ ScrollView {
         Text {
             width: parent.width
             horizontalAlignment: Text.AlignRight
-            text: bridge.system.trv(
+            text: I18n.trv(
                 "settings.character_count",
                 {
                     "count": systemPrompt.text.length,
@@ -96,17 +96,17 @@ ScrollView {
             font.family: Theme.font
             font.pixelSize: 11
         }
-        SectionTitle { width: parent.width; title: bridge.system.tr("settings.personality.title"); subtitle: bridge.system.tr("settings.personality.subtitle") }
-        LabeledSlider { id: assertiveness; width: parent.width; label: bridge.system.tr("settings.personality.assertiveness"); onValueCommitted: controller.saveRoleAxes() }
-        LabeledSlider { id: warmth; width: parent.width; label: bridge.system.tr("settings.personality.warmth"); onValueCommitted: controller.saveRoleAxes() }
-        LabeledSlider { id: playfulness; width: parent.width; label: bridge.system.tr("settings.personality.playfulness"); onValueCommitted: controller.saveRoleAxes() }
-        LabeledSlider { id: candor; width: parent.width; label: bridge.system.tr("settings.personality.candor"); onValueCommitted: controller.saveRoleAxes() }
-        LabeledSlider { id: initiative; width: parent.width; label: bridge.system.tr("settings.personality.initiative"); onValueCommitted: controller.saveRoleAxes() }
-        FormLabel { text: bridge.system.tr("settings.personality.manual") }
+        SectionTitle { width: parent.width; title: I18n.tr("settings.personality.title"); subtitle: I18n.tr("settings.personality.subtitle") }
+        LabeledSlider { id: assertiveness; width: parent.width; label: I18n.tr("settings.personality.assertiveness"); onValueCommitted: controller.saveRoleAxes() }
+        LabeledSlider { id: warmth; width: parent.width; label: I18n.tr("settings.personality.warmth"); onValueCommitted: controller.saveRoleAxes() }
+        LabeledSlider { id: playfulness; width: parent.width; label: I18n.tr("settings.personality.playfulness"); onValueCommitted: controller.saveRoleAxes() }
+        LabeledSlider { id: candor; width: parent.width; label: I18n.tr("settings.personality.candor"); onValueCommitted: controller.saveRoleAxes() }
+        LabeledSlider { id: initiative; width: parent.width; label: I18n.tr("settings.personality.initiative"); onValueCommitted: controller.saveRoleAxes() }
+        FormLabel { text: I18n.tr("settings.personality.manual") }
         Text {
             width: parent.width
             visible: controller.manualTendencies().length === 0
-            text: bridge.system.tr("settings.personality.manual_empty")
+            text: I18n.tr("settings.personality.manual_empty")
             color: Theme.textMuted
             font.family: Theme.font
             font.pixelSize: 12
@@ -166,7 +166,7 @@ ScrollView {
                         spacing: 10
                         Text {
                             width: parent.width - archiveManualTendency.width - 10
-                            text: bridge.system.trv(
+                            text: I18n.trv(
                                 "settings.character_count",
                                 {
                                     "count": manualTendencyEditor.text.length,
@@ -179,7 +179,7 @@ ScrollView {
                         }
                         PrimaryButton {
                             id: archiveManualTendency
-                            text: bridge.system.tr(
+                            text: I18n.tr(
                                 "settings.personality.archive"
                             )
                             danger: true
@@ -193,7 +193,7 @@ ScrollView {
             }
         }
         FormLabel {
-            text: bridge.system.tr(
+            text: I18n.tr(
                 "settings.personality.manual_add"
             )
         }
@@ -203,7 +203,7 @@ ScrollView {
             width: parent.width
             height: 96
             color: Theme.text
-            placeholderText: bridge.system.tr(
+            placeholderText: I18n.tr(
                 "settings.personality.manual_placeholder"
             )
             placeholderTextColor: Theme.textFaint
@@ -229,7 +229,7 @@ ScrollView {
             spacing: 10
             Text {
                 width: parent.width - addManualTendency.width - 10
-                text: bridge.system.trv(
+                text: I18n.trv(
                     "settings.character_count",
                     {
                         "count": newManualTendency.text.length,
@@ -243,7 +243,7 @@ ScrollView {
             PrimaryButton {
                 id: addManualTendency
                 objectName: "addManualTendencyButton"
-                text: bridge.system.tr(
+                text: I18n.tr(
                     "settings.personality.add"
                 )
                 enabled: !bridge.settings.roleTendencyBusy
@@ -254,11 +254,11 @@ ScrollView {
                 )
             }
         }
-        FormLabel { text: bridge.system.tr("settings.personality.learned") }
+        FormLabel { text: I18n.tr("settings.personality.learned") }
         Text {
             width: parent.width
             visible: controller.learnedTendencies().length === 0
-            text: bridge.system.tr(
+            text: I18n.tr(
                 "settings.personality.learned_empty"
             )
             color: Theme.textMuted
@@ -297,7 +297,7 @@ ScrollView {
                     }
                 }
                 PrimaryButton {
-                    text: bridge.system.tr(
+                    text: I18n.tr(
                         "settings.personality.confirm_manual"
                     )
                     subtle: true
@@ -306,7 +306,7 @@ ScrollView {
                         modelData.content || ""
                     )
                     ToolTip.visible: hovered
-                    ToolTip.text: bridge.system.tr(
+                    ToolTip.text: I18n.tr(
                         "settings.personality.confirm_manual_detail"
                     )
                     hoverEnabled: true
@@ -314,10 +314,10 @@ ScrollView {
             }
         }
         PrimaryButton {
-            text: bridge.system.tr("settings.personality.reset")
+            text: I18n.tr("settings.personality.reset")
             danger: true
             onClicked: bridge.settings.resetAutomaticRoleGrowth()
         }
-        Item { width: 1; height: 72 }
+        Item { width: 1; height: 12 }
     }
 }

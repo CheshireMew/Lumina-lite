@@ -8,12 +8,12 @@ from uuid import uuid4
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
 from lumina_lite.companion.agent_task_contract import positive_int, task_phase_code
-from lumina_lite.companion.events import EventType, RuntimeEvent
 from lumina_lite.companion.runtime_contracts import AgentTaskRuntimePort
+from lumina_lite.contracts.events import EventType, RuntimeEvent
 from lumina_lite.desktop import presentation
+from lumina_lite.desktop.agent_view_model import AgentViewModel
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
-from lumina_lite.desktop.task_runner import DesktopTaskRunner
-from lumina_lite.desktop.workers import AgentCapabilityThread
+from lumina_lite.desktop.task_runner import DesktopTaskRunner, DesktopWorkLane
 from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
 
 logger = logging.getLogger("lumina_lite.desktop.agent")
@@ -43,28 +43,9 @@ class QmlAgentBridge(QObject):
         self._save_settings = save_settings
         self._append_system_message = append_system_message
         self._task_runner = task_runner
-        self._turn_state_history: list[dict[str, object]] = []
-        self._current_turn_state: dict[str, object] = {}
-        self._last_role_turn_payload: dict[str, object] = {}
-        self._last_context_pack_payload: dict[str, object] = {}
-        self._permission_prompt: dict[str, object] = {}
-        self._active_agent_task_snapshots: dict[str, dict[str, object]] = {}
-        self._agent_task_history: list[dict[str, object]] = []
-        self._agent_task_history_page = 1
-        self._agent_task_history_page_size = 3
-        self._agent_task_history_has_previous = False
-        self._agent_task_history_has_next = False
-        self._agent_task_history_loading = False
-        self._agent_task_history_generation = 0
-        self._selected_agent_task_id = ""
-        self._selected_agent_task_detail: dict[str, object] = {}
-        self._agent_task_detail_loading = False
-        self._agent_task_detail_generation = 0
-        self._shutdown_requested = False
+        self._view = AgentViewModel()
+        self._capability_task_token = ""
         self._load_agent_task_history(1)
-        self._capability_thread: AgentCapabilityThread | None = None
-        self._capability_generation = 0
-        self._capability_refresh_pending = False
         self._task_timer = QTimer(self)
         self._task_timer.setInterval(1000)
         self._task_timer.timeout.connect(self._tick_tasks)
@@ -189,6 +170,8 @@ class QmlAgentBridge(QObject):
             f"agent-cancel:{normalized}:{uuid4().hex}",
             lambda: self._runtime.cancel_agent_task(normalized),
             lambda _result: self._reload_agent_tasks(),
+            lane=DesktopWorkLane.PROBE,
+            deadline_seconds=15,
         )
         return True
 
@@ -248,6 +231,7 @@ class QmlAgentBridge(QObject):
                 normalized,
             ),
             finish,
+            lane=DesktopWorkLane.IO,
         )
         return True
 
@@ -272,25 +256,15 @@ class QmlAgentBridge(QObject):
             if self.agent_mode:
                 self.refresh_capabilities()
         elif event.type is EventType.TURN_STARTED:
-            self._current_turn_state = {
-                "turn_id": str(payload.get("turn_id") or ""),
-                "role_turn": {},
-                "context_packs": [],
-            }
+            self._view.start_turn(str(payload.get("turn_id") or ""))
             self.turnStateChanged.emit()
         elif event.type is EventType.ROLE_TURN_DECIDED:
-            if not self._event_matches_current_turn(payload):
+            if not self._view.record_role_turn(dict(payload)):
                 return
-            self._last_role_turn_payload = dict(payload)
-            self._current_turn_state["role_turn"] = dict(payload)
             self.turnStateChanged.emit()
         elif event.type is EventType.CONTEXT_PACK_BUILT:
-            if not self._event_matches_current_turn(payload):
+            if not self._view.record_context_pack(dict(payload)):
                 return
-            self._last_context_pack_payload = dict(payload)
-            contexts = self._current_turn_state.setdefault("context_packs", [])
-            if isinstance(contexts, list):
-                contexts.append(dict(payload))
             self.turnStateChanged.emit()
         elif event.type is EventType.USER_MESSAGE_RECORDED:
             if self._event_matches_current_turn(payload):
@@ -339,47 +313,42 @@ class QmlAgentBridge(QObject):
             self._capability_generation += 1
             self._capability_refresh_pending = False
             return
-        if self._capability_thread is not None and self._capability_thread.isRunning():
+        if (
+            self._capability_task_token
+            and self._task_runner.is_running(self._capability_task_token)
+        ):
             self._capability_generation += 1
             self._capability_refresh_pending = True
             return
         self._capability_generation += 1
         cli_id = str(self._runtime.config.agent.cli_id)
-        thread = AgentCapabilityThread(
-            runtime=self._runtime,
-            generation=self._capability_generation,
-            engine=cli_id,
+        generation = self._capability_generation
+        token = f"agent-capability:{generation}:{uuid4().hex}"
+        self._capability_task_token = token
+        self._task_runner.start(
+            token,
+            self._runtime.capability_snapshot,
+            lambda snapshot: self._handle_capability_snapshot(
+                generation,
+                cli_id,
+                snapshot,
+            ),
+            lane=DesktopWorkLane.PROBE,
+            deadline_seconds=30,
+            settled=lambda: self._settle_capability_task(token),
         )
-        self._capability_thread = thread
-        thread.snapshot_ready.connect(self._handle_capability_snapshot)
-        thread.finished.connect(lambda: self._clear_capability_thread(thread))
-        thread.start()
 
     def request_shutdown(self) -> None:
         if self._shutdown_requested:
             return
-        self._shutdown_requested = True
+        self._view.begin_shutdown()
         self._task_timer.stop()
-        self._capability_generation += 1
-        self._agent_task_history_generation += 1
-        self._agent_task_detail_generation += 1
-        self._agent_task_history_loading = False
-        self._agent_task_detail_loading = False
-        self._capability_refresh_pending = False
-        thread = self._capability_thread
-        if thread is not None and thread.isRunning():
-            thread.requestInterruption()
+        if self._capability_task_token:
+            self._task_runner.cancel(self._capability_task_token)
 
     def wait_for_shutdown(self, deadline: ShutdownDeadline) -> ShutdownReport:
-        thread = self._capability_thread
-        if thread is None or not thread.isRunning():
-            self._capability_thread = None
-            return ShutdownReport()
-        if thread.wait(deadline.remaining_milliseconds()):
-            if self._capability_thread is thread:
-                self._capability_thread = None
-            return ShutdownReport()
-        return ShutdownReport(("capability-probe",))
+        del deadline
+        return ShutdownReport()
 
     def _record_assistant_message(self, payload: dict[str, object]) -> None:
         phase = str(payload.get("phase") or "final")
@@ -420,35 +389,14 @@ class QmlAgentBridge(QObject):
         self.permissionChanged.emit()
 
     def _event_matches_current_turn(self, payload: dict[str, object]) -> bool:
-        current_turn_id = str(self._current_turn_state.get("turn_id") or "")
-        event_turn_id = str(payload.get("turn_id") or "")
-        return bool(current_turn_id and event_turn_id == current_turn_id)
+        return self._view.matches_current_turn(payload)
 
     def _record_turn_state_history(self) -> None:
-        entry = presentation.normalized_turn_state_entry(self._current_turn_state)
-        if entry:
-            self._turn_state_history.append(entry)
-            self._turn_state_history = self._turn_state_history[-8:]
-            self._current_turn_state = {}
+        if self._view.record_turn_history():
             self.turnStateChanged.emit()
 
     def _turn_state_history_for_display(self) -> list[dict[str, object]]:
-        history = list(self._turn_state_history)
-        current = presentation.normalized_turn_state_entry(self._current_turn_state)
-        if current:
-            history.append(current)
-        if history:
-            return history[-8:]
-        if self._last_role_turn_payload or self._last_context_pack_payload:
-            return [
-                {
-                    "role_turn": dict(self._last_role_turn_payload),
-                    "context_packs": [dict(self._last_context_pack_payload)]
-                    if self._last_context_pack_payload
-                    else [],
-                }
-            ]
-        return []
+        return self._view.turn_history_for_display()
 
     def _decorate_task(self, raw: dict[str, object]) -> dict[str, object]:
         item = dict(raw)
@@ -566,6 +514,7 @@ class QmlAgentBridge(QObject):
             f"agent-history:{generation}:{uuid4().hex}",
             load,
             finish_history_load,
+            lane=DesktopWorkLane.IO,
         )
 
     def _load_agent_task_detail(self, task_id: str) -> None:
@@ -613,6 +562,7 @@ class QmlAgentBridge(QObject):
             f"agent-detail:{generation}:{uuid4().hex}",
             load,
             finish,
+            lane=DesktopWorkLane.IO,
         )
 
     def _finish_agent_task_history_load(
@@ -679,11 +629,172 @@ class QmlAgentBridge(QObject):
         if message:
             self._append_system_message(message)
 
-    def _clear_capability_thread(self, thread: AgentCapabilityThread) -> None:
-        if self._capability_thread is thread:
-            self._capability_thread = None
+    def _settle_capability_task(self, token: str) -> None:
+        if self._capability_task_token == token:
+            self._capability_task_token = ""
         refresh_pending = self._capability_refresh_pending
         self._capability_refresh_pending = False
-        thread.deleteLater()
-        if refresh_pending and self.agent_mode:
+        if refresh_pending and self.agent_mode and not self._shutdown_requested:
             QTimer.singleShot(0, self.refresh_capabilities)
+
+    # The bridge exposes Qt properties and commands; all mutable view state is
+    # owned by AgentViewModel. These accessors preserve the established Python
+    # adapter surface without creating a second source of truth.
+    @property
+    def _turn_state_history(self) -> list[dict[str, object]]:
+        return self._view.turn_state_history
+
+    @_turn_state_history.setter
+    def _turn_state_history(self, value: list[dict[str, object]]) -> None:
+        self._view.turn_state_history = value
+
+    @property
+    def _current_turn_state(self) -> dict[str, object]:
+        return self._view.current_turn_state
+
+    @_current_turn_state.setter
+    def _current_turn_state(self, value: dict[str, object]) -> None:
+        self._view.current_turn_state = value
+
+    @property
+    def _last_role_turn_payload(self) -> dict[str, object]:
+        return self._view.last_role_turn_payload
+
+    @_last_role_turn_payload.setter
+    def _last_role_turn_payload(self, value: dict[str, object]) -> None:
+        self._view.last_role_turn_payload = value
+
+    @property
+    def _last_context_pack_payload(self) -> dict[str, object]:
+        return self._view.last_context_pack_payload
+
+    @_last_context_pack_payload.setter
+    def _last_context_pack_payload(self, value: dict[str, object]) -> None:
+        self._view.last_context_pack_payload = value
+
+    @property
+    def _permission_prompt(self) -> dict[str, object]:
+        return self._view.permission_prompt
+
+    @_permission_prompt.setter
+    def _permission_prompt(self, value: dict[str, object]) -> None:
+        self._view.permission_prompt = value
+
+    @property
+    def _active_agent_task_snapshots(self) -> dict[str, dict[str, object]]:
+        return self._view.active_task_snapshots
+
+    @_active_agent_task_snapshots.setter
+    def _active_agent_task_snapshots(
+        self,
+        value: dict[str, dict[str, object]],
+    ) -> None:
+        self._view.active_task_snapshots = value
+
+    @property
+    def _agent_task_history(self) -> list[dict[str, object]]:
+        return self._view.task_history
+
+    @_agent_task_history.setter
+    def _agent_task_history(self, value: list[dict[str, object]]) -> None:
+        self._view.task_history = value
+
+    @property
+    def _agent_task_history_page(self) -> int:
+        return self._view.task_history_page
+
+    @_agent_task_history_page.setter
+    def _agent_task_history_page(self, value: int) -> None:
+        self._view.task_history_page = value
+
+    @property
+    def _agent_task_history_page_size(self) -> int:
+        return self._view.task_history_page_size
+
+    @property
+    def _agent_task_history_has_previous(self) -> bool:
+        return self._view.task_history_has_previous
+
+    @_agent_task_history_has_previous.setter
+    def _agent_task_history_has_previous(self, value: bool) -> None:
+        self._view.task_history_has_previous = value
+
+    @property
+    def _agent_task_history_has_next(self) -> bool:
+        return self._view.task_history_has_next
+
+    @_agent_task_history_has_next.setter
+    def _agent_task_history_has_next(self, value: bool) -> None:
+        self._view.task_history_has_next = value
+
+    @property
+    def _agent_task_history_loading(self) -> bool:
+        return self._view.task_history_loading
+
+    @_agent_task_history_loading.setter
+    def _agent_task_history_loading(self, value: bool) -> None:
+        self._view.task_history_loading = value
+
+    @property
+    def _agent_task_history_generation(self) -> int:
+        return self._view.task_history_generation
+
+    @_agent_task_history_generation.setter
+    def _agent_task_history_generation(self, value: int) -> None:
+        self._view.task_history_generation = value
+
+    @property
+    def _selected_agent_task_id(self) -> str:
+        return self._view.selected_task_id
+
+    @_selected_agent_task_id.setter
+    def _selected_agent_task_id(self, value: str) -> None:
+        self._view.selected_task_id = value
+
+    @property
+    def _selected_agent_task_detail(self) -> dict[str, object]:
+        return self._view.selected_task_detail
+
+    @_selected_agent_task_detail.setter
+    def _selected_agent_task_detail(self, value: dict[str, object]) -> None:
+        self._view.selected_task_detail = value
+
+    @property
+    def _agent_task_detail_loading(self) -> bool:
+        return self._view.task_detail_loading
+
+    @_agent_task_detail_loading.setter
+    def _agent_task_detail_loading(self, value: bool) -> None:
+        self._view.task_detail_loading = value
+
+    @property
+    def _agent_task_detail_generation(self) -> int:
+        return self._view.task_detail_generation
+
+    @_agent_task_detail_generation.setter
+    def _agent_task_detail_generation(self, value: int) -> None:
+        self._view.task_detail_generation = value
+
+    @property
+    def _capability_generation(self) -> int:
+        return self._view.capability_generation
+
+    @_capability_generation.setter
+    def _capability_generation(self, value: int) -> None:
+        self._view.capability_generation = value
+
+    @property
+    def _capability_refresh_pending(self) -> bool:
+        return self._view.capability_refresh_pending
+
+    @_capability_refresh_pending.setter
+    def _capability_refresh_pending(self, value: bool) -> None:
+        self._view.capability_refresh_pending = value
+
+    @property
+    def _shutdown_requested(self) -> bool:
+        return self._view.shutdown_requested
+
+    @_shutdown_requested.setter
+    def _shutdown_requested(self, value: bool) -> None:
+        self._view.shutdown_requested = value

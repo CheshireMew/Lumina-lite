@@ -16,6 +16,7 @@ from lumina_lite.companion.failure_classification import (
 )
 from lumina_lite.config.lumina_cli_runtime import lumina_cli_command
 from lumina_lite.config.models import CliProviderConfig
+from lumina_lite.toml_values import escape_basic_string
 
 LUMINA_CLI_ENGINE = "lumina_cli"
 CLAUDE_CODE_ENGINE = "claude_code"
@@ -308,7 +309,7 @@ def _codex_permission_options(permission_mode: str) -> tuple[str, str]:
 
 
 def _toml_inline_string_value(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
+    return escape_basic_string(value)
 
 
 def _command_display(command: list[str]) -> str:

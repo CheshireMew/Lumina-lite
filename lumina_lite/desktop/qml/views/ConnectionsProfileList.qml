@@ -15,7 +15,7 @@ Surface {
         anchors.fill: parent
         anchors.margins: 10
         spacing: 8
-        Text { text: bridge.system.tr("connections.profiles"); color: Theme.textMuted; font.family: Theme.font; font.pixelSize: 11; font.weight: Font.DemiBold; Layout.leftMargin: 8; Layout.topMargin: 6 }
+        Text { text: I18n.tr("connections.profiles"); color: Theme.textMuted; font.family: Theme.font; font.pixelSize: 11; font.weight: Font.DemiBold; Layout.leftMargin: 8; Layout.topMargin: 6 }
         ListView {
             id: profileList
             Layout.fillWidth: true
@@ -28,17 +28,17 @@ Surface {
                 width: profileList.width
                 height: 54
                 hoverEnabled: true
-                text: modelData.name || bridge.system.tr("connections.unnamed_connection")
+                text: modelData.name || I18n.tr("connections.unnamed_connection")
                 Accessible.name: text
                 Accessible.description: modelData.api_key
-                    ? bridge.system.tr("connections.configured")
-                    : bridge.system.tr("connections.provider_preset")
+                    ? I18n.tr("connections.configured")
+                    : I18n.tr("connections.provider_preset")
                 Accessible.selected: index === controller.selectedIndex
                 contentItem: Column {
                     leftPadding: 10
                     anchors.verticalCenter: parent.verticalCenter
-                    Text { text: modelData.name || bridge.system.tr("connections.unnamed_connection"); color: index === controller.selectedIndex ? Theme.text : Theme.textMuted; font.family: Theme.font; font.pixelSize: 13; font.weight: index === controller.selectedIndex ? Font.DemiBold : Font.Normal; elide: Text.ElideRight; width: parent.width - 14 }
-                    Text { text: modelData.api_key ? bridge.system.tr("connections.configured") : bridge.system.tr("connections.provider_preset"); color: index === controller.selectedIndex ? Theme.accent : Theme.textFaint; font.family: Theme.font; font.pixelSize: 10 }
+                    Text { text: modelData.name || I18n.tr("connections.unnamed_connection"); color: index === controller.selectedIndex ? Theme.text : Theme.textMuted; font.family: Theme.font; font.pixelSize: 13; font.weight: index === controller.selectedIndex ? Font.DemiBold : Font.Normal; elide: Text.ElideRight; width: parent.width - 14 }
+                    Text { text: modelData.api_key ? I18n.tr("connections.configured") : I18n.tr("connections.provider_preset"); color: index === controller.selectedIndex ? Theme.accent : Theme.textFaint; font.family: Theme.font; font.pixelSize: 10 }
                 }
                 background: Rectangle { radius: 12; color: index === controller.selectedIndex ? "#20E8799A" : (profileButton.hovered ? "#0FFFFFFF" : "transparent"); border.width: index === controller.selectedIndex ? 1 : 0; border.color: "#35E8799A" }
                 onClicked: {
@@ -52,13 +52,13 @@ Surface {
         }
         PrimaryButton {
             Layout.fillWidth: true
-            text: bridge.system.tr("connections.new_connection")
+            text: I18n.tr("connections.new_connection")
             glyph: "\uE710"
             subtle: true
             onClicked: {
                 if (!controller.persistProfile())
                     return
-                controller.beginProfileSession({"provider_id":"custom","name":bridge.system.tr("connections.unnamed_connection")})
+                controller.beginProfileSession({"provider_id":"custom","name":I18n.tr("connections.unnamed_connection")})
             }
         }
     }

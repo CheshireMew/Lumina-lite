@@ -14,7 +14,7 @@ if (Test-Path -LiteralPath $windowsPython -PathType Leaf) {
 
 Push-Location $root
 try {
-    & $python -m pytest tests/test_lumina_lite_runtime.py -q
+    & $python -m pytest -q
     if ($LASTEXITCODE -ne 0) {
         throw "Lumina Lite tests failed with exit code $LASTEXITCODE"
     }

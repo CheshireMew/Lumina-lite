@@ -9,12 +9,14 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QRunnable, QThread, Signal, Slot
 
 from lumina_lite.companion.runtime_contracts import (
-    AgentTaskRuntimePort,
     ConversationRuntimePort,
     SpeechRuntimePort,
 )
 from lumina_lite.config.ai_connections import ResolvedChatConnection
-from lumina_lite.config.connection_test import ConnectionTestResult, test_openai_chat_connection
+from lumina_lite.connection_verification import (
+    ConnectionTestResult,
+    test_openai_chat_connection,
+)
 from lumina_lite.desktop import attachments
 from lumina_lite.observability import new_trace_id, observability_scope
 from lumina_lite.providers.stt.audio_capture import MicrophoneCapture
@@ -69,34 +71,6 @@ class TurnThread(QThread):
                 self._submission_id,
                 error,
             )
-
-
-class AgentCapabilityThread(QThread):
-    snapshot_ready = Signal(int, str, object)
-
-    def __init__(
-        self,
-        *,
-        runtime: AgentTaskRuntimePort,
-        generation: int,
-        engine: str,
-    ) -> None:
-        super().__init__()
-        self._runtime = runtime
-        self._generation = generation
-        self._engine = engine
-
-    def run(self) -> None:
-        if self.isInterruptionRequested():
-            return
-        try:
-            snapshot = self._runtime.capability_snapshot()
-        except Exception:
-            logger.exception("AGENT CAPABILITY SNAPSHOT FAILED | engine=%s", self._engine)
-            snapshot = {}
-        if self.isInterruptionRequested():
-            return
-        self.snapshot_ready.emit(self._generation, self._engine, snapshot)
 
 
 class _InterruptibleThread(QThread):
@@ -293,10 +267,17 @@ class WorkSignals(QObject):
 
 
 class WorkTask(QRunnable):
-    def __init__(self, token: str, work: Callable[[], object]) -> None:
+    def __init__(
+        self,
+        token: str,
+        work: Callable[[], object],
+        *,
+        cancelled: threading.Event | None = None,
+    ) -> None:
         super().__init__()
         self.token = token
         self._work = work
+        self._cancelled = cancelled or threading.Event()
         self._trace_id = new_trace_id("trace_work")
         self.signals = WorkSignals()
 
@@ -304,8 +285,16 @@ class WorkTask(QRunnable):
     def run(self) -> None:
         with observability_scope(trace_id=self._trace_id, operation=f"work:{self.token}"):
             try:
-                result = self._work()
-                error = ""
+                if self._cancelled.is_set():
+                    result = None
+                    error = "desktop_task_cancelled"
+                else:
+                    result = self._work()
+                    error = (
+                        "desktop_task_cancelled"
+                        if self._cancelled.is_set()
+                        else ""
+                    )
             except Exception as exc:
                 logger.exception("BACKGROUND WORK TASK FAILED | token=%s", self.token)
                 result = None

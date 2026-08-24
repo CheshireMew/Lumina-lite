@@ -6,8 +6,6 @@ from collections.abc import Callable
 from typing import Protocol
 
 from lumina_lite.companion.agent_control import runtime_command_from_message
-from lumina_lite.companion.context import CompanionContext
-from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
 from lumina_lite.companion.user_message import (
     USER_MESSAGE_CHARACTER_LIMIT,
@@ -16,13 +14,15 @@ from lumina_lite.companion.user_message import (
 )
 from lumina_lite.config.chat_availability import ChatAvailabilitySnapshot
 from lumina_lite.config.models import AppConfig
+from lumina_lite.contracts.context import CompanionContext
+from lumina_lite.contracts.events import EventBus, EventType
+from lumina_lite.contracts.providers import ProviderRequestError
 from lumina_lite.observability import (
     current_observability_context,
     new_trace_id,
     new_turn_id,
     observability_scope,
 )
-from lumina_lite.providers.types import ProviderRequestError
 
 logger = logging.getLogger("lumina_lite.runtime")
 

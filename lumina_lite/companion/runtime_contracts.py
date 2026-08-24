@@ -8,7 +8,7 @@ from lumina_lite.companion.agent_account import AgentAccountStatus
 from lumina_lite.companion.task_page import AgentTaskPage
 from lumina_lite.config.chat_availability import ChatAvailabilitySnapshot
 from lumina_lite.config.models import AppConfig
-from lumina_lite.providers.stt.sensevoice import ModelPreparationStatus
+from lumina_lite.contracts.speech import ModelPreparationStatus
 
 CapabilitySnapshot = dict[str, dict[str, object]]
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import subprocess
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -30,8 +32,31 @@ class CliCapabilityProbe:
         self._workspace_root = workspace_root
         self._command = command
         self._environment = environment
+        self._cache_lock = threading.RLock()
+        self._cached_status: dict[str, object] | None = None
+        self._cache_deadline = 0.0
 
-    def snapshot(self) -> dict[str, object]:
+    def snapshot(self, *, force: bool = False) -> dict[str, object]:
+        now = time.monotonic()
+        with self._cache_lock:
+            if (
+                not force
+                and self._cached_status is not None
+                and now < self._cache_deadline
+            ):
+                return dict(self._cached_status)
+            status = self._probe_snapshot()
+            ttl_seconds = 30.0 if bool(status.get("available")) else 5.0
+            self._cached_status = dict(status)
+            self._cache_deadline = time.monotonic() + ttl_seconds
+            return dict(status)
+
+    def invalidate(self) -> None:
+        with self._cache_lock:
+            self._cached_status = None
+            self._cache_deadline = 0.0
+
+    def _probe_snapshot(self) -> dict[str, object]:
         command = self._command()
         status: dict[str, object] = {
             "engine": self._engine,

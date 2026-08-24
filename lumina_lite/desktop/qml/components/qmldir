@@ -1,0 +1,22 @@
+singleton I18n 1.0 I18n.qml
+AgentAccountCard 1.0 AgentAccountCard.qml
+AvatarStage 1.0 AvatarStage.qml
+BoundedTextArea 1.0 BoundedTextArea.qml
+ChatBubble 1.0 ChatBubble.qml
+ChatPane 1.0 ChatPane.qml
+Field 1.0 Field.qml
+FormLabel 1.0 FormLabel.qml
+IconButton 1.0 IconButton.qml
+LabeledCombo 1.0 LabeledCombo.qml
+LabeledField 1.0 LabeledField.qml
+LabeledSlider 1.0 LabeledSlider.qml
+MotionDrawer 1.0 MotionDrawer.qml
+OverlayShell 1.0 OverlayShell.qml
+PermissionDialog 1.0 PermissionDialog.qml
+Pill 1.0 Pill.qml
+PrimaryButton 1.0 PrimaryButton.qml
+SectionTitle 1.0 SectionTitle.qml
+StyledCombo 1.0 StyledCombo.qml
+Surface 1.0 Surface.qml
+Toast 1.0 Toast.qml
+Toggle 1.0 Toggle.qml

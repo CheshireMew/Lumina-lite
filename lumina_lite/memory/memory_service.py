@@ -5,7 +5,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from lumina_lite.companion.events import EventBus
+from lumina_lite.contracts.events import EventBus
 from lumina_lite.memory.context_service import MemoryContextService
 from lumina_lite.memory.event_dispatcher import MemoryEventDispatcher
 from lumina_lite.memory.evidence import MemoryEvidence
@@ -58,6 +58,11 @@ class MemoryService:
     @contextmanager
     def defer_events(self) -> Iterator[None]:
         with self._event_dispatcher.defer():
+            yield
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[None]:
+        with self._store.read_snapshot():
             yield
 
     @property

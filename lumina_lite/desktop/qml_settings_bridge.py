@@ -12,7 +12,7 @@ from lumina_lite.desktop.config_mutation_queue import ConfigMutationOutcome
 from lumina_lite.desktop.qml_configuration_bridge import QmlConfigurationBridge
 from lumina_lite.desktop.qml_system_bridge import QmlSystemBridge
 from lumina_lite.desktop.settings_controller import DesktopSettingsController
-from lumina_lite.desktop.task_runner import DesktopTaskRunner
+from lumina_lite.desktop.task_runner import DesktopTaskRunner, DesktopWorkLane
 
 logger = logging.getLogger("lumina_lite.desktop.settings_bridge")
 
@@ -24,6 +24,7 @@ class QmlSettingsBridge(QObject):
     optionsChanged = Signal()
     settingsSaved = Signal(str)
     settingsSaveFailed = Signal(str)
+    draftChanged = Signal()
     roleTendencyOperationFinished = Signal(str, str, bool, str)
 
     def __init__(
@@ -43,6 +44,14 @@ class QmlSettingsBridge(QObject):
         self._controller = controller
         self._configuration = configuration
         self._shutdown_requested = False
+        self._draft_payload: dict[str, object] | None = None
+        self._draft_revision = 0
+        self._saved_revision = 0
+        self._enqueued_revision = 0
+        self._draft_timer = QTimer(self)
+        self._draft_timer.setSingleShot(True)
+        self._draft_timer.setInterval(450)
+        self._draft_timer.timeout.connect(self.flush_pending_draft)
         self._pending_role_axes: dict[str, object] | None = None
         self._role_tendency_operations_active = 0
 
@@ -50,19 +59,56 @@ class QmlSettingsBridge(QObject):
     def roleTendencyBusy(self) -> bool:
         return self._role_tendency_operations_active > 0
 
+    @Property(bool, notify=draftChanged)
+    def draftDirty(self) -> bool:
+        return self._draft_revision > self._saved_revision
+
+    @Property(bool, notify=draftChanged)
+    def draftSavePending(self) -> bool:
+        return self._configuration.contains("settings")
+
     @Slot(result="QVariantMap")
     def settingsSnapshot(self) -> dict[str, object]:
         return self._controller.settings_snapshot()
 
     @Slot("QVariantMap", result=bool)
     def saveSettings(self, values: dict[str, object]) -> bool:
-        payload = dict(values)
-        return self._configuration.enqueue(
+        return self.stageSettings(values, True)
+
+    @Slot("QVariantMap", bool, result=bool)
+    def stageSettings(self, values: dict[str, object], immediate: bool = False) -> bool:
+        if self._shutdown_requested:
+            return False
+        self._draft_payload = dict(values)
+        self._draft_revision += 1
+        self.draftChanged.emit()
+        if immediate:
+            self._draft_timer.stop()
+            return self.flush_pending_draft()
+        self._draft_timer.start()
+        return True
+
+    @Slot(result=bool)
+    def flushPendingDraft(self) -> bool:
+        return self.flush_pending_draft()
+
+    def flush_pending_draft(self) -> bool:
+        if self._draft_payload is None or self._draft_revision <= self._saved_revision:
+            return True
+        payload = dict(self._draft_payload)
+        revision = self._draft_revision
+        if revision <= self._enqueued_revision:
+            return True
+        accepted = self._configuration.enqueue(
             "settings",
             lambda: self._controller.save(payload),
-            self._finish_settings_save,
+            lambda outcome: self._finish_settings_save(revision, outcome),
             replace_pending=True,
         )
+        if accepted:
+            self._enqueued_revision = max(self._enqueued_revision, revision)
+        self.draftChanged.emit()
+        return accepted
 
     @Slot("QVariantMap", result=bool)
     def saveRoleAxes(self, values: dict[str, object]) -> bool:
@@ -81,6 +127,7 @@ class QmlSettingsBridge(QObject):
             "role-axes-save",
             lambda: self._runtime.set_manual_character_axes(values),
             self._role_axes_saved,
+            lane=DesktopWorkLane.IO,
         )
 
     def _role_axes_saved(self, _result: object) -> None:
@@ -177,6 +224,7 @@ class QmlSettingsBridge(QObject):
                     normalized_id,
                     result,
                 ),
+                lane=DesktopWorkLane.IO,
             )
         except Exception:
             self._role_tendency_operations_active -= 1
@@ -226,6 +274,7 @@ class QmlSettingsBridge(QObject):
             "role-growth-reset",
             self._runtime.reset_automatic_role_growth,
             lambda _result: self.optionsChanged.emit(),
+            lane=DesktopWorkLane.IO,
         )
         return True
 
@@ -265,14 +314,28 @@ class QmlSettingsBridge(QObject):
         if self._shutdown_requested:
             return
         self._shutdown_requested = True
+        self._draft_timer.stop()
         self._pending_role_axes = None
 
-    def _finish_settings_save(self, outcome: ConfigMutationOutcome) -> None:
+    def _finish_settings_save(
+        self,
+        revision: int,
+        outcome: ConfigMutationOutcome,
+    ) -> None:
         result = self._configuration.apply_settings_outcome(
             outcome,
             title=self._system.i18n.t("settings.title"),
         )
         if result is None:
+            if revision >= self._enqueued_revision:
+                self._enqueued_revision = self._saved_revision
             self.settingsSaveFailed.emit(outcome.error)
+            self.draftChanged.emit()
             return
+        self._saved_revision = max(self._saved_revision, revision)
+        if self._draft_revision <= self._saved_revision:
+            self._draft_payload = None
+        else:
+            self._draft_timer.start()
+        self.draftChanged.emit()
         self.settingsSaved.emit(result.path)

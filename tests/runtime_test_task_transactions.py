@@ -486,12 +486,14 @@ def test_latest_resume_record_is_not_limited_to_first_two_hundred_tasks(
     ("execution_ok", "expected_status"),
     ((True, "completed"), (False, "failed"), (None, "failed")),
 )
-def test_restart_never_marks_post_execution_finalization_as_retriable(
+def test_restart_recovers_post_execution_finalization_through_the_publication_commit(
     tmp_path: Path,
     execution_ok: bool | None,
     expected_status: str,
 ) -> None:
+    from lumina_lite.companion.agent_task_manager import AgentTaskManager
     from lumina_lite.companion.agent_task_store import AgentTaskStore
+    from lumina_lite.contracts.events import EventBus
 
     workspace = tmp_path / "workspace"
     root = tmp_path / "tasks"
@@ -507,11 +509,91 @@ def test_restart_never_marks_post_execution_finalization_as_retriable(
     recovered = recovered_store.get(str(record["task_id"]))
 
     assert recovered is not None
-    assert recovered["status"] == expected_status
-    assert "实际任务不会自动重试" in str(recovered["presentation_error"])
+    assert recovered["status"] == "finalizing"
     assert recovered_store.latest_resume_record(
         workspace_root=workspace
     ) is None
+    committed: list[str] = []
+    manager = AgentTaskManager(
+        events=EventBus(),
+        cancel_active_execution=lambda: True,
+        store=recovered_store,
+    )
+    assert manager.commit_finalization(
+        str(record["task_id"]),
+        lambda: committed.append("published"),
+    )
+    terminal = recovered_store.get(str(record["task_id"]))
+    assert terminal is not None
+    assert terminal["status"] == expected_status
+    assert terminal["presentation_committed"] is True
+    assert committed == ["published"]
+    manager.request_shutdown()
+    assert manager.wait_for_shutdown(
+        ShutdownDeadline.after_milliseconds(2_000)
+    ).ok
+
+
+def test_prepared_local_result_remains_recoverable_when_publication_crashes(
+    tmp_path: Path,
+) -> None:
+    from lumina_lite.companion.action_executor import ActionResult
+    from lumina_lite.companion.agent_results import AgentTaskResult
+    from lumina_lite.companion.agent_task_manager import (
+        AgentTaskManager,
+        AgentTaskWork,
+    )
+    from lumina_lite.companion.agent_task_store import AgentTaskStore
+    from lumina_lite.contracts.events import EventBus
+
+    root = tmp_path / "tasks"
+    prepared: list[str] = []
+    manager = AgentTaskManager(
+        events=EventBus(),
+        cancel_active_execution=lambda: True,
+        store=AgentTaskStore(root),
+    )
+    manager.submit(
+        AgentTaskWork(
+            task_id="task_prepared_publication_crash",
+            goal="完成后发布结果",
+            runner=lambda: AgentTaskResult(
+                goal="完成后发布结果",
+                results=[ActionResult(tool="test", ok=True, output="done")],
+            ),
+            prepare_result=lambda _result: prepared.append("staged") or object(),
+            on_finished=lambda _result: (_ for _ in ()).throw(
+                RuntimeError("injected_publication_crash")
+            ),
+            workspace_root=str(tmp_path),
+        )
+    )
+
+    assert manager.wait_for_idle(timeout=2)
+    recoverable = AgentTaskStore(root).get("task_prepared_publication_crash")
+    assert prepared == ["staged"]
+    assert recoverable is not None
+    assert recoverable["status"] == "finalizing"
+    assert recoverable["presentation_committed"] is False
+    _request_and_wait_for_manager_shutdown(manager)
+
+    recovered_store = AgentTaskStore(root)
+    recovered_manager = AgentTaskManager(
+        events=EventBus(),
+        cancel_active_execution=lambda: True,
+        store=recovered_store,
+    )
+    published: list[str] = []
+    assert recovered_manager.commit_finalization(
+        "task_prepared_publication_crash",
+        lambda: published.append("published"),
+    )
+    terminal = recovered_store.get("task_prepared_publication_crash")
+    assert published == ["published"]
+    assert terminal is not None
+    assert terminal["status"] == "completed"
+    assert terminal["presentation_committed"] is True
+    _request_and_wait_for_manager_shutdown(recovered_manager)
 
 
 def test_task_runner_never_starts_when_running_state_cannot_be_saved(

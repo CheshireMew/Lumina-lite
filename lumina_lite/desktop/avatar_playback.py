@@ -11,7 +11,7 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 
 from lumina_lite.avatar.frame_cache import shared_image_cache
-from lumina_lite.companion.events import EventType, RuntimeEvent
+from lumina_lite.contracts.events import EventType, RuntimeEvent
 from lumina_lite.desktop.avatar_frame_view import AvatarFrameView, parse_anchor
 from lumina_lite.desktop.event_bridge import QtEventBridge
 
@@ -91,7 +91,11 @@ class AvatarPlaybackController(QObject):
         self._completion_emitted = False
         self._decode_pool = QThreadPool()
         self._decode_pool.setMaxThreadCount(2)
-        self._bindings: dict[int, tuple[weakref.ReferenceType[AvatarFrameView], object]] = {}
+        self._bindings: dict[
+            int,
+            tuple[weakref.ReferenceType[AvatarFrameView], object, str | None],
+        ] = {}
+        self._managed_surfaces: dict[str, bool] = {}
         self._frame_timer = QTimer(self)
         self._frame_timer.timeout.connect(self._advance_frame)
         self._event_bridge = QtEventBridge(self)
@@ -117,28 +121,61 @@ class AvatarPlaybackController(QObject):
 
     def stop(self) -> None:
         self._frame_timer.stop()
-        self._load_generation += 1
-        self._cancel_load_tasks()
-        self._requested_paths.clear()
-        self._desired_paths.clear()
-        self._decoded_images.clear()
-        self._pixmaps.clear()
+        self._release_widget_images()
 
     def wait_for_done(self, timeout_ms: int) -> bool:
         return self._decode_pool.waitForDone(max(0, int(timeout_ms)))
 
-    def bind_view(self, view: AvatarFrameView, placeholder_factory: PlaceholderFactory) -> None:
+    def register_surface(self, surface_id: str) -> None:
+        normalized = surface_id.strip()
+        if not normalized:
+            raise ValueError("Avatar surface id cannot be empty.")
+        if normalized in self._managed_surfaces:
+            return
+        self._managed_surfaces[normalized] = False
+        if not self._timeline_active():
+            self._suspend_inactive_timeline()
+
+    def set_surface_active(self, surface_id: str, active: bool) -> None:
+        normalized = surface_id.strip()
+        if normalized not in self._managed_surfaces:
+            self.register_surface(normalized)
+        active = bool(active)
+        if self._managed_surfaces[normalized] == active:
+            return
+        self._managed_surfaces[normalized] = active
+        if not self._timeline_active():
+            self._suspend_inactive_timeline()
+            return
+        self._display_current_frame()
+        if self._widget_decode_active():
+            self._request_frame_window()
+        else:
+            self._release_widget_images()
+        self._start_timeline_if_needed()
+
+    def bind_view(
+        self,
+        view: AvatarFrameView,
+        placeholder_factory: PlaceholderFactory,
+        *,
+        surface_id: str | None = None,
+    ) -> None:
         key = id(view)
+        if surface_id is not None:
+            self.register_surface(surface_id)
         try:
             placeholder_ref: object = weakref.WeakMethod(placeholder_factory)
         except TypeError:
             placeholder_ref = placeholder_factory
-        self._bindings[key] = (weakref.ref(view), placeholder_ref)
+        self._bindings[key] = (weakref.ref(view), placeholder_ref, surface_id)
         view.destroyed.connect(lambda _object=None, key=key: self._bindings.pop(key, None))
-        self._display_current_frame(binding_keys=(key,))
+        if self._binding_is_active(key):
+            self._display_current_frame(binding_keys=(key,), emit_path=False)
 
     def post_event(self, event: RuntimeEvent) -> None:
-        self._event_bridge.post(event)
+        if event.type is EventType.AVATAR_MOTION_REQUESTED:
+            self._event_bridge.post(event)
 
     def handle_event(self, event: RuntimeEvent) -> bool:
         if event.type is not EventType.AVATAR_MOTION_REQUESTED:
@@ -146,7 +183,7 @@ class AvatarPlaybackController(QObject):
         payload = event.payload
         motion = str(payload.get("motion") or "idle")
         display_name = str(payload.get("display_name") or self._display_name).strip()
-        frame_paths = payload.get("frame_paths") or []
+        frame_paths: object = payload.get("frame_paths") or []
         if not isinstance(frame_paths, list):
             frame_paths = []
         frame_path = str(payload.get("frame_path") or "")
@@ -155,8 +192,8 @@ class AvatarPlaybackController(QObject):
         anchor_x, anchor_y = parse_anchor(payload.get("anchor"))
         self.set_frames(
             [str(path) for path in frame_paths],
-            fps=int(payload.get("fps") or 8),
-            frame_duration_ms=int(payload.get("frame_duration_ms") or 0),
+            fps=int(str(payload.get("fps") or 8)),
+            frame_duration_ms=int(str(payload.get("frame_duration_ms") or 0)),
             display_name=display_name or self._display_name,
             motion=motion,
             loop=bool(payload.get("loop", True)),
@@ -197,8 +234,6 @@ class AvatarPlaybackController(QObject):
         self._desired_paths.clear()
         self._decoded_images.clear()
         self._pixmaps.clear()
-        self.metadata_changed.emit(self._display_name, self._motion)
-        self._display_current_frame()
         if self._frame_paths:
             interval_ms = (
                 frame_duration_ms
@@ -206,11 +241,15 @@ class AvatarPlaybackController(QObject):
                 else int(1000 / max(1, fps))
             )
             self._frame_interval_ms = max(16, interval_ms)
-        if self._frame_paths:
+        self.metadata_changed.emit(self._display_name, self._motion)
+        if self._timeline_active():
+            self._display_current_frame()
+        if self._frame_paths and self._widget_decode_active():
             self._request_frame_window()
+        self._start_timeline_if_needed()
 
     def _advance_frame(self) -> None:
-        if not self._frame_paths:
+        if not self._frame_paths or not self._timeline_active():
             self._frame_timer.stop()
             return
         next_index = self._frame_index + 1
@@ -223,17 +262,20 @@ class AvatarPlaybackController(QObject):
                 return
             else:
                 next_index = 0
-        next_path = self._frame_paths[next_index]
-        if next_path not in self._decoded_images:
-            self._request_frame_window()
-            return
         self._frame_index = next_index
         self._display_current_frame()
-        self._request_frame_window()
+        if self._widget_decode_active():
+            self._request_frame_window()
 
-    def _display_current_frame(self, *, binding_keys: tuple[int, ...] | None = None) -> None:
+    def _display_current_frame(
+        self,
+        *,
+        binding_keys: tuple[int, ...] | None = None,
+        emit_path: bool = True,
+    ) -> None:
         frame_path = self._frame_paths[self._frame_index] if self._frame_paths else ""
-        self.frame_changed.emit(frame_path, self._anchor_x, self._anchor_y)
+        if emit_path:
+            self.frame_changed.emit(frame_path, self._anchor_x, self._anchor_y)
         pixmap = self._pixmaps.get(frame_path, QPixmap()) if frame_path else QPixmap()
         if frame_path and not pixmap.isNull():
             self._pixmaps.move_to_end(frame_path)
@@ -251,6 +293,8 @@ class AvatarPlaybackController(QObject):
         transition = self._motion_transition_pending and not pixmap.isNull()
         keys = binding_keys or tuple(self._bindings)
         for key in keys:
+            if not self._binding_is_active(key):
+                continue
             binding = self._bindings.get(key)
             if binding is None:
                 continue
@@ -307,13 +351,8 @@ class AvatarPlaybackController(QObject):
         )
         current_path = self._frame_paths[self._frame_index] if self._frame_paths else ""
         if frame_path == current_path:
-            self._display_current_frame()
-            timeline_required = len(self._frame_paths) > 1 or (
-                len(self._frame_paths) == 1 and not self._loop
-            )
-            if not self._timeline_started and timeline_required:
-                self._timeline_started = True
-                self._frame_timer.start(self._frame_interval_ms)
+            self._display_current_frame(emit_path=False)
+            self._start_timeline_if_needed()
 
     def _finish_frame_load(self, task: object) -> None:
         if isinstance(task, FrameLoadTask):
@@ -327,6 +366,8 @@ class AvatarPlaybackController(QObject):
             task.cancel()
 
     def _request_frame_window(self) -> None:
+        if not self._widget_decode_active():
+            return
         desired_paths = self._frame_window_paths()
         self._desired_paths = set(desired_paths)
         current_path = self._frame_paths[self._frame_index] if self._frame_paths else ""
@@ -340,6 +381,59 @@ class AvatarPlaybackController(QObject):
             return
         self._requested_paths.update(missing_paths)
         self._start_frame_load(self._load_generation, missing_paths)
+
+    def _start_timeline_if_needed(self) -> None:
+        timeline_required = len(self._frame_paths) > 1 or (
+            len(self._frame_paths) == 1 and not self._loop
+        )
+        if not self._timeline_active() or not timeline_required:
+            self._frame_timer.stop()
+            self._timeline_started = False
+            return
+        current_path = self._frame_paths[self._frame_index]
+        if (
+            not self._managed_surfaces
+            and self._widget_decode_active()
+            and current_path not in self._decoded_images
+        ):
+            self._frame_timer.stop()
+            self._timeline_started = False
+            return
+        self._timeline_started = True
+        self._frame_timer.start(self._frame_interval_ms)
+
+    def _timeline_active(self) -> bool:
+        if not self._managed_surfaces:
+            return True
+        return any(self._managed_surfaces.values())
+
+    def _binding_is_active(self, key: int) -> bool:
+        binding = self._bindings.get(key)
+        if binding is None:
+            return False
+        surface_id = binding[2]
+        if surface_id is None:
+            return True
+        return self._managed_surfaces.get(surface_id, False)
+
+    def _widget_decode_active(self) -> bool:
+        if not self._managed_surfaces:
+            return True
+        return any(self._binding_is_active(key) for key in tuple(self._bindings))
+
+    def _suspend_inactive_timeline(self) -> None:
+        self._frame_timer.stop()
+        self._timeline_started = False
+        self._release_widget_images()
+
+    def _release_widget_images(self) -> None:
+        self._load_generation += 1
+        self._cancel_load_tasks()
+        self._requested_paths.clear()
+        self._desired_paths.clear()
+        self._decoded_images.clear()
+        self._pixmaps.clear()
+        shared_image_cache.clear()
 
     def _frame_window_paths(self) -> list[str]:
         frame_count = len(self._frame_paths)

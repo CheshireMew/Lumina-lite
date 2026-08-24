@@ -10,6 +10,7 @@ from lumina_lite.config.file_io import CONFIG_MAX_BYTES, ConfigFileTooLargeError
 from lumina_lite.config.models import AppConfig
 from lumina_lite.config.paths import application_root
 from lumina_lite.config.value_boundaries import validate_config_value_boundaries
+from lumina_lite.toml_values import basic_string
 
 
 def save_config(
@@ -121,8 +122,7 @@ stt_model_dir = {_toml_string(stt_model_dir)}
 
 
 def _toml_string(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    return basic_string(value)
 
 
 def _data_path_spec(value: str | Path, data_dir: Path) -> str:

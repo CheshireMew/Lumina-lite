@@ -61,7 +61,7 @@ ScrollView {
             if (raw.length === 0 || !isFinite(value)
                     || (integerOnly && Math.floor(value) !== value)
                     || value < minimum || value > maximum) {
-                errors[fieldName] = bridge.system.trv(
+                errors[fieldName] = I18n.trv(
                     integerOnly
                         ? "settings.validation.integer_range"
                         : "settings.validation.number_range",
@@ -84,19 +84,19 @@ ScrollView {
                  controller.numericMinimum("audio.min_speech_frames"),
                  controller.minSpeechFramesMaximum(), true)
         if (startValue !== null && endValue !== null && endValue > startValue)
-            errors.speechEnd = bridge.system.tr("settings.validation.speech_order")
+            errors.speechEnd = I18n.tr("settings.validation.speech_order")
         return errors
     }
     clip: true
     Column {
         width: page.width - 44
         spacing: 15
-        SectionTitle { width: parent.width; title: bridge.system.tr("settings.voice.title"); subtitle: bridge.system.tr("settings.voice.subtitle") }
+        SectionTitle { width: parent.width; title: I18n.tr("settings.voice.title"); subtitle: I18n.tr("settings.voice.subtitle") }
         LabeledCombo {
             id: tts
             width: parent.width
-            label: bridge.system.tr("settings.tts_provider")
-            model: [{"label":bridge.system.tr("common.off"),"value":"none"},{"label":"Edge TTS","value":"edge"},{"label":"Windows SAPI","value":"sapi"}]
+            label: I18n.tr("settings.tts_provider")
+            model: [{"label":I18n.tr("common.off"),"value":"none"},{"label":"Edge TTS","value":"edge"},{"label":"Windows SAPI","value":"sapi"}]
             combo.textRole:"label"; combo.valueRole:"value"
             combo.onActivated: voiceSelectionTimer.restart()
         }
@@ -104,7 +104,7 @@ ScrollView {
             id: ttsVoice
             objectName: "ttsVoiceCombo"
             width: parent.width
-            label: bridge.system.tr("settings.tts_voice")
+            label: I18n.tr("settings.tts_voice")
             model: controller.voiceModel()
             combo.textRole: "label"; combo.valueRole: "value"
             combo.enabled: controller.voiceModel().length > 0
@@ -116,19 +116,19 @@ ScrollView {
             LabeledField {
                 id: ttsRate
                 width: (parent.width-12)/2
-                label: bridge.system.tr("settings.tts_rate")
+                label: I18n.tr("settings.tts_rate")
                 field.maximumLength: controller.textMaximum("providers.tts_rate")
                 field.onEditingFinished: controller.scheduleSave(false)
             }
             LabeledField {
                 id: ttsPitch
                 width: (parent.width-12)/2
-                label: bridge.system.tr("settings.tts_pitch")
+                label: I18n.tr("settings.tts_pitch")
                 field.maximumLength: controller.textMaximum("providers.tts_pitch")
                 field.onEditingFinished: controller.scheduleSave(false)
             }
         }
-        LabeledCombo { id: stt; width: parent.width; label: bridge.system.tr("settings.stt_provider"); model: [{"label":bridge.system.tr("common.off"),"value":"none"},{"label":"SenseVoice","value":"sensevoice"}]; combo.textRole:"label"; combo.valueRole:"value"; combo.onActivated: controller.scheduleSave(true) }
+        LabeledCombo { id: stt; width: parent.width; label: I18n.tr("settings.stt_provider"); model: [{"label":I18n.tr("common.off"),"value":"none"},{"label":"SenseVoice","value":"sensevoice"}]; combo.textRole:"label"; combo.valueRole:"value"; combo.onActivated: controller.scheduleSave(true) }
         Surface {
             id: speechModelCard
             width: parent.width
@@ -147,7 +147,7 @@ ScrollView {
                     spacing: 10
                     Text {
                         width: parent.width - speechModelPhase.width - 10
-                        text: bridge.system.tr("settings.speech_model.title")
+                        text: I18n.tr("settings.speech_model.title")
                         color: Theme.text
                         font.family: Theme.font
                         font.pixelSize: 14
@@ -163,7 +163,7 @@ ScrollView {
                 }
                 Text {
                     width: parent.width
-                    text: bridge.system.tr("settings.speech_model.description")
+                    text: I18n.tr("settings.speech_model.description")
                     color: Theme.textMuted
                     font.family: Theme.font
                     font.pixelSize: 12
@@ -176,7 +176,7 @@ ScrollView {
                     from: 0
                     to: 1
                     value: speechModelCard.speechModelStatus.progress || 0
-                    Accessible.name: bridge.system.tr("settings.speech_model.title")
+                    Accessible.name: I18n.tr("settings.speech_model.title")
                     Accessible.description: speechModelCard.speechModelStatus.progressText || ""
                 }
                 Text {
@@ -201,14 +201,14 @@ ScrollView {
                         visible: speechModelCard.speechModelStatus.canDownload
                         enabled: !bridge.configuration.busy
                         text: speechModelCard.speechModelStatus.resumable
-                            ? bridge.system.tr("settings.speech_model.resume")
-                            : bridge.system.tr("settings.speech_model.download")
+                            ? I18n.tr("settings.speech_model.resume")
+                            : I18n.tr("settings.speech_model.download")
                         onClicked: bridge.speech.prepare()
                     }
                     PrimaryButton {
                         visible: speechModelCard.speechModelStatus.canCancel
                         danger: true
-                        text: bridge.system.tr("settings.speech_model.cancel")
+                        text: I18n.tr("settings.speech_model.cancel")
                         onClicked: bridge.speech.cancelPreparation()
                     }
                 }
@@ -219,8 +219,8 @@ ScrollView {
             LabeledCombo {
                 id: sttDevice
                 width: (parent.width-12)/2
-                label: bridge.system.tr("settings.stt_device")
-                model: [{"label":bridge.system.tr("common.auto"),"value":"auto"},{"label":"CPU","value":"cpu"},{"label":"CUDA","value":"cuda"}]
+                label: I18n.tr("settings.stt_device")
+                model: [{"label":I18n.tr("common.auto"),"value":"auto"},{"label":"CPU","value":"cpu"},{"label":"CUDA","value":"cuda"}]
                 combo.textRole: "label"; combo.valueRole: "value"
                 combo.onActivated: controller.scheduleSave(true)
             }
@@ -228,7 +228,7 @@ ScrollView {
                 id: audioDevice
                 objectName: "audioDeviceCombo"
                 width: (parent.width-12)/2
-                label: bridge.system.tr("settings.audio_device")
+                label: I18n.tr("settings.audio_device")
                 model: controller.snapshot.audioDevices || []
                 combo.textRole: "label"; combo.valueRole: "value"
                 combo.onActivated: controller.scheduleSave(true)
@@ -237,7 +237,7 @@ ScrollView {
         LabeledField {
             id: sttModelDir
             width: parent.width
-            label: bridge.system.tr("settings.stt_model_dir")
+            label: I18n.tr("settings.stt_model_dir")
             field.maximumLength: controller.textMaximum("providers.stt_model_dir")
             field.onEditingFinished: controller.scheduleSave(false)
         }
@@ -246,7 +246,7 @@ ScrollView {
             LabeledCombo {
                 id: frameDuration
                 width:(parent.width-10)/2
-                label: bridge.system.tr("settings.frame_duration")
+                label: I18n.tr("settings.frame_duration")
                 model: [{"label":"10 ms","value":10},{"label":"20 ms","value":20},{"label":"30 ms","value":30}]
                 combo.textRole: "label"; combo.valueRole: "value"
                 combo.onActivated: {
@@ -261,7 +261,7 @@ ScrollView {
                 id: vadAggressiveness
                 objectName: "vadAggressivenessField"
                 width:(parent.width-10)/2
-                label: bridge.system.tr("settings.vad_aggressiveness")
+                label: I18n.tr("settings.vad_aggressiveness")
                 errorText: controller.validationError("vadAggressiveness")
                 field.validator: IntValidator {
                     bottom: controller.numericMinimum("audio.vad_aggressiveness")
@@ -276,7 +276,7 @@ ScrollView {
                 id: speechStart
                 objectName: "speechStartField"
                 width:(parent.width-20)/3
-                label: bridge.system.tr("settings.speech_start_threshold")
+                label: I18n.tr("settings.speech_start_threshold")
                 errorText: controller.validationError("speechStart")
                 field.validator: DoubleValidator {
                     bottom: controller.numericMinimum("audio.speech_start_threshold")
@@ -289,7 +289,7 @@ ScrollView {
                 id: speechEnd
                 objectName: "speechEndField"
                 width:(parent.width-20)/3
-                label: bridge.system.tr("settings.speech_end_threshold")
+                label: I18n.tr("settings.speech_end_threshold")
                 errorText: controller.validationError("speechEnd")
                 field.validator: DoubleValidator {
                     bottom: controller.numericMinimum("audio.speech_end_threshold")
@@ -302,7 +302,7 @@ ScrollView {
                 id: minSpeechFrames
                 objectName: "minSpeechFramesField"
                 width:(parent.width-20)/3
-                label: bridge.system.tr("settings.min_speech_frames")
+                label: I18n.tr("settings.min_speech_frames")
                 errorText: controller.validationError("minSpeechFrames")
                 field.validator: IntValidator {
                     bottom: controller.numericMinimum("audio.min_speech_frames")
@@ -311,6 +311,6 @@ ScrollView {
                 field.onEditingFinished: controller.scheduleSave(false)
             }
         }
-        Item { width: 1; height: 72 }
+        Item { width: 1; height: 12 }
     }
 }

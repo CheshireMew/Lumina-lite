@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from lumina_lite.avatar.sprite_player import SpritePlayer
-from lumina_lite.companion.events import EventBus, EventType
+from lumina_lite.contracts.events import EventBus, EventType
 
 
 class AvatarDirector:

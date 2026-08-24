@@ -9,27 +9,25 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Protocol
 
-from lumina_lite.companion.context import CompanionContext
-from lumina_lite.companion.context_pack import ContextPack
-from lumina_lite.companion.role.context_builder import (
-    estimate_context_pack_tokens,
-    estimate_tokens,
-    fit_text,
-)
-from lumina_lite.companion.role.models import (
+from lumina_lite.config.value_boundaries import MIN_CONTEXT_WINDOW_TOKENS
+from lumina_lite.contracts.context import CompanionContext
+from lumina_lite.contracts.context_pack import ContextPack
+from lumina_lite.contracts.providers import LLMProvider
+from lumina_lite.contracts.role_state import (
     CharacterState,
+    CuratorTendencyOperation,
     RelationshipState,
     RoleState,
     RoleTendencyEvidence,
     TendencySource,
 )
-from lumina_lite.companion.role.state_store import (
-    CuratorTendencyOperation,
-    RoleStateStore,
+from lumina_lite.contracts.token_budget import (
+    estimate_context_pack_tokens,
+    estimate_tokens,
+    fit_text,
 )
-from lumina_lite.config.value_boundaries import MIN_CONTEXT_WINDOW_TOKENS
 from lumina_lite.json_boundary import strict_json_loads
 from lumina_lite.memory.constants import EPISODE_TYPES, MEMORY_CATEGORIES
 from lumina_lite.memory.conversation_curation_state import (
@@ -43,7 +41,11 @@ from lumina_lite.memory.evidence import MemoryEvidence, normalize_memory_evidenc
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.memory.scope import workspace_scope_key
 from lumina_lite.observability import observability_scope
-from lumina_lite.providers.types import LLMProvider
+from lumina_lite.providers.llm_scheduler import (
+    LLMRequestCancelled,
+    LLMRequestClass,
+    LLMRequestScheduler,
+)
 
 logger = logging.getLogger("lumina_lite.conversation_curator")
 
@@ -110,19 +112,33 @@ class ConversationCurationPlan:
     tendency_operations: tuple[CuratorTendencyOperation, ...]
 
 
+class RoleStateStorePort(Protocol):
+    def read(self) -> RoleState: ...
+
+    def apply_curator_batch(
+        self,
+        *,
+        batch_id: str,
+        character_target: CharacterState | None,
+        relationship_target: RelationshipState | None,
+        tendency_operations: tuple[CuratorTendencyOperation, ...],
+        evidence: tuple[RoleTendencyEvidence, ...],
+    ) -> RoleState: ...
+
+
 class ConversationCurator:
     def __init__(
         self,
         *,
         memory: MemoryService,
-        role_state: RoleStateStore,
+        role_state: RoleStateStorePort,
         provider: LLMProvider,
-        llm_lock: Any,
+        scheduler: LLMRequestScheduler,
     ) -> None:
         self._memory = memory
         self._role_state = role_state
         self._provider = provider
-        self._llm_lock = llm_lock
+        self._scheduler = scheduler
         self._state = ConversationCurationStateStore(memory.root)
 
     def pending_turn_count(self) -> int:
@@ -269,7 +285,11 @@ class ConversationCurator:
                 session_id=context.session_id,
                 operation="conversation_curator",
             ):
-                with self._llm_lock:
+                with self._scheduler.request(
+                    LLMRequestClass.CURATION,
+                    self._provider,
+                    should_stop=should_stop,
+                ):
                     self._provider.start()
                     response = self._provider.generate_reply(context, pack)
                 if should_stop():
@@ -302,6 +322,8 @@ class ConversationCurator:
                         expected_state=curation_state,
                     )
                 return len(selected_turns)
+        except LLMRequestCancelled:
+            return 0
         except Exception:
             # The exception must cross mutation_transaction so its lazy
             # journal restores every source touched by this batch.

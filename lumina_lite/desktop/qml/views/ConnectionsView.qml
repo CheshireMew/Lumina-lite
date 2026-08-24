@@ -7,17 +7,18 @@ import "../components"
 OverlayShell {
     id: root
     objectName: "connectionsView"
-    title: bridge.system.tr("connections.title")
-    subtitle: bridge.system.tr("connections.subtitle")
+    title: I18n.tr("connections.title")
+    subtitle: I18n.tr("connections.subtitle")
     statusText: bridge.configuration.deferred
-                ? bridge.system.tr("settings.changes_deferred.status") : ""
+                ? I18n.tr("settings.changes_deferred.status") : ""
     glyph: "\uE968"
-    property var snapshot: ({})
-    property var items: []
-    property var chatChoices: []
-    property var executionChoices: []
-    property var cliChoices: []
-    property var authChoices: []
+    property var routingState: bridge.connections.routingViewState
+    property var snapshot: routingState.snapshot || ({})
+    property var items: routingState.items || []
+    property var chatChoices: routingState.chatChoices || []
+    property var executionChoices: routingState.executionChoices || []
+    property var cliChoices: routingState.cliChoices || []
+    property var authChoices: routingState.authChoices || []
     property var accountStatus: bridge.connections.agentAccountStatus
     property var extensionStatus: bridge.connections.agentExtensionStatus
     property alias chatAssignment: routingPanel.chatAssignmentControl
@@ -45,20 +46,17 @@ OverlayShell {
     property alias effortLevel: profileEditor.effortLevelField
     property int selectedIndex: 0
     property string pendingInstallCli: ""
-    property string routingChatProfileId: ""
-    property string routingCliId: ""
-    property string routingAuthMode: ""
-    property string routingExecutionProfileId: ""
+    property string routingChatProfileId: routingState.chatProfileId || ""
+    property string routingCliId: routingState.cliId || "lumina_cli"
+    property string routingAuthMode: routingState.authMode || "api"
+    property string routingExecutionProfileId: routingState.executionProfileId || ""
     property bool loadingRouting: true
     property alias loadingProfile: profileEditor.loading
     property alias profileDirty: profileEditor.dirty
     property alias profileSavePending: profileEditor.savePending
     property alias storedApiKey: profileEditor.storedApiKey
-    property alias editSessionCounter: profileEditor.sessionCounter
     property alias editSessionId: profileEditor.sessionId
     property alias editRevision: profileEditor.revision
-    property alias pendingSaveSessionId: profileEditor.pendingSaveSessionId
-    property alias pendingSaveRevision: profileEditor.pendingSaveRevision
     property string pendingDeleteId: ""
     property string pendingDeleteName: ""
     property alias advancedExpanded: profileEditor.advancedExpanded
@@ -70,8 +68,7 @@ OverlayShell {
     }
 
     function selectedCliInfo() {
-        for (const cli of snapshot.clis || []) if (cli.cli_id === routingCliId) return cli
-        return ({"name":bridge.system.tr("connections.execution_cli"),"installed":false,"probing":true,"install_available":false,"resolved_path":""})
+        return routingState.selectedCli || ({"name":I18n.tr("connections.execution_cli"),"installed":false,"probing":true,"install_available":false,"resolved_path":""})
     }
 
     function profileIsReadOnly() {
@@ -111,24 +108,24 @@ OverlayShell {
     function cliStatusText() {
         const cli = selectedCliInfo()
         if (cli.probing)
-            return bridge.system.trv("connections.cli.probing", {"name": cli.name})
+            return I18n.trv("connections.cli.probing", {"name": cli.name})
         if (cli.installed) {
-            if (cli.bundled) return bridge.system.trv("connections.cli.bundled", {"name": cli.name})
-            return bridge.system.trv("connections.cli.detected", {"name": cli.name, "version": cli.version ? " · " + cli.version : ""})
+            if (cli.bundled) return I18n.trv("connections.cli.bundled", {"name": cli.name})
+            return I18n.trv("connections.cli.detected", {"name": cli.name, "version": cli.version ? " · " + cli.version : ""})
         }
-        return bridge.system.trv("connections.cli.missing", {"name": cli.name})
+        return I18n.trv("connections.cli.missing", {"name": cli.name})
     }
 
     function extensionStatusText() {
         const status = extensionStatus || {}
         if (status.loading)
-            return bridge.system.tr("connections.extensions.loading")
+            return I18n.tr("connections.extensions.loading")
         if (!status.supported)
-            return bridge.system.tr("connections.extensions.unsupported")
+            return I18n.tr("connections.extensions.unsupported")
         if (!status.verified)
-            return bridge.system.tr("connections.extensions.unverified")
+            return I18n.tr("connections.extensions.unverified")
         const resources = status.runtime_resources || {}
-        return bridge.system.trv(
+        return I18n.trv(
             "connections.extensions.verified",
             {
                 "enabled": String(status.enabled || 0),
@@ -153,51 +150,22 @@ OverlayShell {
     }
 
     function refreshExecutionOptions(preferredAuth, preferredProfile) {
-        const cli = selectedCliInfo()
-        const nextAuthChoices = []
-        for (const mode of cli.auth_modes || [])
-            nextAuthChoices.push({"label": mode === "account" ? bridge.system.tr("connections.auth.account") : bridge.system.tr("connections.auth.api"), "value": mode})
-        const nextExecutionChoices = [{"label":bridge.system.tr("connections.not_selected"),"value":""}]
-        for (const profile of snapshot.profiles || []) {
-            if ((profile.supported_cli_ids || []).indexOf(routingCliId) >= 0)
-                nextExecutionChoices.push({"label":profile.name,"value":profile.profile_id})
-        }
-        authChoices = nextAuthChoices
-        executionChoices = nextExecutionChoices
-        const authIndex = findChoice(authChoices, preferredAuth || routingAuthMode)
-        const executionIndex = findChoice(executionChoices, preferredProfile || routingExecutionProfileId)
-        routingAuthMode = authChoices.length ? authChoices[authIndex].value : ""
-        routingExecutionProfileId = executionChoices.length ? executionChoices[executionIndex].value : ""
+        bridge.connections.updateRoutingDraft({
+            "cli_id": routingCliId,
+            "auth_mode": preferredAuth || routingAuthMode,
+            "execution_profile_id": preferredProfile || routingExecutionProfileId
+        })
         routingSelectionTimer.restart()
     }
 
-    function rebuildRoutingCatalog() {
-        const nextChatChoices = [{"label":bridge.system.tr("connections.not_selected"),"value":""}]
-        for (const item of snapshot.definitions || []) {
-            if (item.provider_id === "echo")
-                nextChatChoices.push({"label": item.name, "value": item.profile_id})
-        }
-        for (const profile of snapshot.profiles || []) {
-            if (profile.chat_supported)
-                nextChatChoices.push({"label": profile.name, "value": profile.profile_id})
-        }
-        const nextCliChoices = []
-        for (const cli of snapshot.clis || [])
-            nextCliChoices.push({"label":cli.name,"value":cli.cli_id,"installed":cli.installed})
-        chatChoices = nextChatChoices
-        cliChoices = nextCliChoices
+    function updateRouting(values) {
+        bridge.connections.updateRoutingDraft(values)
+        routingSelectionTimer.restart()
     }
 
     function load(selectId) {
         loadingRouting = true
-        snapshot = bridge.connections.providerSnapshot()
-        routingChatProfileId = snapshot.chatProfileId || ""
-        routingCliId = snapshot.cliId || "lumina_cli"
-        routingAuthMode = snapshot.authMode || "api"
-        routingExecutionProfileId = snapshot.executionProfileId || ""
-        items = snapshot.connectionItems || []
-        rebuildRoutingCatalog()
-        refreshExecutionOptions(routingAuthMode, routingExecutionProfileId)
+        bridge.connections.reloadConnectionView(false)
         routingSelectionTimer.restart()
         let target = 0
         const preferredId = selectId || routingChatProfileId || routingExecutionProfileId
@@ -220,17 +188,7 @@ OverlayShell {
     function saveRouting() {
         if (loadingRouting)
             return false
-        const supportedPermissions = selectedCliInfo().permission_modes || ["plan"]
-        let permission = snapshot.permissionMode || "plan"
-        if (supportedPermissions.indexOf(permission) < 0)
-            permission = supportedPermissions[0]
-        return bridge.connections.saveRoutingSettings({
-            "cli_id": routingCliId,
-            "auth_mode": routingAuthMode,
-            "permission_mode": permission,
-            "chat_profile_id": routingChatProfileId,
-            "execution_profile_id": routingAuthMode === "api" ? routingExecutionProfileId : ""
-        })
+        return bridge.connections.saveRoutingDraft()
     }
 
     function scheduleProfileSave() {
@@ -250,24 +208,16 @@ OverlayShell {
     Timer { id: accountFocusTimer; interval: 0; repeat: false; onTriggered: accountLoginCard.focusFirstAction() }
     Timer { id: routingSaveTimer; interval: 0; repeat: false; onTriggered: root.saveRouting() }
     Component.onCompleted: load("")
-    Component.onDestruction: root.persistProfile()
-    onCloseRequested: root.persistProfile()
+    onCloseRequested: bridge.connections.flushProviderDraft()
     Connections {
         target: bridge.connections
         function onOptionsChanged() { root.refreshCatalogs() }
+        function onRoutingViewChanged() { routingSelectionTimer.restart() }
         function onProviderSaveFinished(requestId, revision, sourceProfileId, ok, savedId, error) {
-            if (requestId !== root.pendingSaveSessionId || revision !== root.pendingSaveRevision)
+            if (requestId !== bridge.connections.providerDraftSessionId)
                 return
-            root.profileSavePending = false
-            root.pendingSaveSessionId = ""
-            root.pendingSaveRevision = -1
-            if (!ok) {
-                if (requestId === root.editSessionId)
-                    root.profileDirty = true
-                if (root.profileDirty)
-                    profileEditor.retrySave()
+            if (!ok)
                 return
-            }
             if (requestId === root.editSessionId) {
                 root.loadingProfile = true
                 profileId.text = savedId
@@ -276,8 +226,6 @@ OverlayShell {
                 root.loadingProfile = false
             }
             root.refreshCatalogs()
-            if (root.profileDirty || (requestId === root.editSessionId && root.editRevision > revision))
-                profileEditor.retrySave()
         }
         function onProviderDeleteFinished(ok, profileId, error) {
             if (ok)
@@ -286,11 +234,8 @@ OverlayShell {
     }
 
     function refreshCatalogs() {
-        const nextSnapshot = bridge.connections.providerSnapshot()
-        snapshot = nextSnapshot
-        items = nextSnapshot.connectionItems || []
-        rebuildRoutingCatalog()
-        refreshExecutionOptions(routingAuthMode, routingExecutionProfileId)
+        bridge.connections.reloadConnectionView(true)
+        routingSelectionTimer.restart()
     }
 
     contentItem: [
@@ -300,11 +245,11 @@ OverlayShell {
             anchors.centerIn: parent
             width: 420
             modal: true
-            title: bridge.system.tr("connections.install_cli.title")
+            title: I18n.tr("connections.install_cli.title")
             standardButtons: Dialog.Ok | Dialog.Cancel
             onAccepted: bridge.connections.installCli(root.pendingInstallCli)
             contentItem: Text {
-                text: bridge.system.trv("connections.install_cli.detail", {"name": root.selectedCliInfo().name || bridge.system.tr("connections.selected_cli")})
+                text: I18n.trv("connections.install_cli.detail", {"name": root.selectedCliInfo().name || I18n.tr("connections.selected_cli")})
                 color: Theme.text
                 font.family: Theme.font
                 font.pixelSize: 13
@@ -318,12 +263,12 @@ OverlayShell {
             anchors.centerIn: parent
             width: 440
             modal: true
-            title: bridge.system.tr("connections.delete_connection")
+            title: I18n.tr("connections.delete_connection")
             standardButtons: Dialog.Ok | Dialog.Cancel
             onAccepted: bridge.connections.deleteProvider(root.pendingDeleteId)
             contentItem: Text {
                 width: 400
-                text: bridge.system.trv("connections.delete_connection_confirm", {"name": root.pendingDeleteName})
+                text: I18n.trv("connections.delete_connection_confirm", {"name": root.pendingDeleteName})
                 color: Theme.text
                 font.family: Theme.font
                 font.pixelSize: 13
@@ -337,7 +282,7 @@ OverlayShell {
             width: Math.min(620, parent.width - 40)
             height: Math.min(540, parent.height - 40)
             modal: true
-            title: bridge.system.tr("connections.account_login.title")
+            title: I18n.tr("connections.account_login.title")
             standardButtons: Dialog.Close
             onOpened: accountFocusTimer.restart()
             contentItem: ScrollView {

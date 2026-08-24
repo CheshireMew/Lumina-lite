@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -9,11 +10,126 @@ from PySide6.QtGui import QDesktopServices, QGuiApplication
 
 from lumina_lite.companion.runtime_contracts import SystemRuntimePort
 from lumina_lite.desktop.i18n import Translator, translator
-from lumina_lite.desktop.task_runner import DesktopTaskRunner
+from lumina_lite.desktop.task_runner import DesktopTaskRunner, DesktopWorkLane
 from lumina_lite.diagnostics import create_diagnostic_bundle, log_file_path
 from lumina_lite.observability import new_trace_id, observability_scope
 
 LOG_VIEW_TAIL_BYTES = 400_000
+LOG_REFRESH_TASK_TOKEN = "log-tail-refresh"
+
+
+@dataclass(frozen=True, slots=True)
+class LogTailUpdate:
+    text: str
+    payload: str
+    trim_start: int
+    trim_count: int
+    reset: bool
+
+
+class IncrementalLogTailReader:
+    """Read only newly appended log bytes and keep one bounded display tail."""
+
+    def __init__(self, max_bytes: int = LOG_VIEW_TAIL_BYTES) -> None:
+        self._max_bytes = max(0, int(max_bytes))
+        self._identity: tuple[str, int, int] | None = None
+        self._offset = 0
+        self._tail = b""
+        self._notice_prefix = ""
+        self._text = ""
+
+    def read(self, path: str | Path, *, omitted_notice: str) -> LogTailUpdate | None:
+        target = Path(path)
+        try:
+            stat = target.stat()
+        except OSError:
+            if not self._text:
+                return None
+            return self._reset_empty()
+        identity = (str(target.resolve()), int(stat.st_dev), int(stat.st_ino))
+        if identity != self._identity or stat.st_size < self._offset:
+            return self._read_reset(target, stat.st_size, identity, omitted_notice)
+        if stat.st_size == self._offset:
+            return None
+        growth = stat.st_size - self._offset
+        if growth > self._max_bytes:
+            return self._read_reset(target, stat.st_size, identity, omitted_notice)
+        try:
+            with target.open("rb") as handle:
+                handle.seek(self._offset)
+                appended = handle.read(growth)
+        except OSError:
+            return None
+        if not appended:
+            return None
+        previous_notice = self._notice_prefix
+        combined = self._tail + appended
+        cut = max(0, len(combined) - self._max_bytes)
+        cut = _next_utf8_boundary(combined, cut)
+        removed = self._tail[: min(cut, len(self._tail))]
+        self._tail = combined[cut:]
+        self._offset += len(appended)
+        omitted = max(0, self._offset - len(self._tail))
+        self._notice_prefix = _log_notice(omitted, omitted_notice)
+        tail_text = self._tail.decode("utf-8", errors="replace")
+        self._text = self._notice_prefix + tail_text
+        if previous_notice != self._notice_prefix or cut > len(removed):
+            return LogTailUpdate(self._text, self._text, 0, 0, True)
+        return LogTailUpdate(
+            self._text,
+            appended.decode("utf-8", errors="replace"),
+            len(self._notice_prefix),
+            len(removed.decode("utf-8", errors="replace")),
+            False,
+        )
+
+    def _read_reset(
+        self,
+        target: Path,
+        size: int,
+        identity: tuple[str, int, int],
+        omitted_notice: str,
+    ) -> LogTailUpdate | None:
+        offset = max(0, size - self._max_bytes)
+        try:
+            with target.open("rb") as handle:
+                handle.seek(offset)
+                tail = handle.read(self._max_bytes)
+        except OSError:
+            return None
+        skipped = _next_utf8_boundary(tail, 0)
+        tail = tail[skipped:]
+        omitted = offset + skipped
+        self._identity = identity
+        self._offset = size
+        self._tail = tail
+        self._notice_prefix = _log_notice(omitted, omitted_notice)
+        self._text = self._notice_prefix + tail.decode("utf-8", errors="replace")
+        return LogTailUpdate(self._text, self._text, 0, 0, True)
+
+    def _reset_empty(self) -> LogTailUpdate:
+        self._identity = None
+        self._offset = 0
+        self._tail = b""
+        self._notice_prefix = ""
+        self._text = ""
+        return LogTailUpdate("", "", 0, 0, True)
+
+
+def _next_utf8_boundary(value: bytes, offset: int) -> int:
+    boundary = min(max(0, offset), len(value))
+    while boundary < len(value) and value[boundary] & 0xC0 == 0x80:
+        boundary += 1
+    return boundary
+
+
+def _log_notice(omitted: int, notice: str) -> str:
+    if omitted <= 0:
+        return ""
+    message = notice or (
+        f"… {omitted} earlier bytes omitted; open the log file for full content …"
+    )
+    return message + "\n\n"
 
 
 def agent_artifact_folder_from_link(
@@ -76,6 +192,7 @@ def read_log_tail(
 class QmlSystemBridge(QObject):
     uiChanged = Signal()
     logChanged = Signal()
+    logTailUpdated = Signal(str, int, int, bool)
     toastChanged = Signal()
     languageChanged = Signal()
     windowActionRequested = Signal(str)
@@ -92,7 +209,10 @@ class QmlSystemBridge(QObject):
         self._task_runner = task_runner
         self._i18n = translator(runtime.config.app.language)
         self._language = runtime.config.app.language
+        self._translation_revision = 0
         self._log_text = ""
+        self._log_tail_reader = IncrementalLogTailReader()
+        self._log_refresh_pending = False
         self._toast: dict[str, str] = {}
         self._diagnostic_export_confirmation_pending = False
 
@@ -111,6 +231,10 @@ class QmlSystemBridge(QObject):
     @Property(str, notify=languageChanged)
     def language(self) -> str:
         return self._language
+
+    @Property(int, notify=languageChanged)
+    def translationRevision(self) -> int:
+        return self._translation_revision
 
     @Property(str, notify=uiChanged)
     def backgroundSource(self) -> str:
@@ -172,14 +296,38 @@ class QmlSystemBridge(QObject):
 
     @Slot()
     def refreshLogs(self) -> None:
-        text = read_log_tail(
-            log_file_path(self._runtime.config.app.data_dir),
-            omitted_notice=self._i18n.t("main.logs.omitted", count=LOG_VIEW_TAIL_BYTES),
-        )
-        if text == self._log_text:
+        if self._task_runner.is_running(LOG_REFRESH_TASK_TOKEN):
+            self._log_refresh_pending = True
             return
-        self._log_text = text
+        self._start_log_refresh()
+
+    def _start_log_refresh(self) -> None:
+        path = log_file_path(self._runtime.config.app.data_dir)
+        notice = self._i18n.t("main.logs.omitted", count=LOG_VIEW_TAIL_BYTES)
+        self._log_refresh_pending = False
+        self._task_runner.start(
+            LOG_REFRESH_TASK_TOKEN,
+            lambda: self._log_tail_reader.read(path, omitted_notice=notice),
+            self._finish_log_refresh,
+            lane=DesktopWorkLane.IO,
+            settled=self._settle_log_refresh,
+        )
+
+    def _finish_log_refresh(self, result: Any) -> None:
+        if not isinstance(result, LogTailUpdate):
+            return
+        self._log_text = result.text
         self.logChanged.emit()
+        self.logTailUpdated.emit(
+            result.payload,
+            result.trim_start,
+            result.trim_count,
+            result.reset,
+        )
+
+    def _settle_log_refresh(self) -> None:
+        if self._log_refresh_pending:
+            self._start_log_refresh()
 
     @Slot(result=bool)
     def beginDiagnosticExportConfirmation(self) -> bool:
@@ -218,6 +366,7 @@ class QmlSystemBridge(QObject):
             "diagnostic-export",
             work,
             self._finish_diagnostic_export,
+            lane=DesktopWorkLane.IO,
         )
         return True
 
@@ -241,6 +390,7 @@ class QmlSystemBridge(QObject):
         if language_changed:
             self._language = language
             self._i18n = translator(language)
+            self._translation_revision += 1
             self.languageChanged.emit()
         if "app" in sections:
             self.refreshLogs()

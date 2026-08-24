@@ -35,7 +35,7 @@ ScrollView {
         const minimum = controller.numericMinimum("agent.command_timeout_seconds")
         const maximum = controller.numericMaximum("agent.command_timeout_seconds")
         if (raw.length === 0 || !isFinite(value) || value < minimum || value > maximum)
-            errors.timeout = bridge.system.trv(
+            errors.timeout = I18n.trv(
                 "settings.validation.number_range",
                 {"field": timeout.label, "minimum": String(minimum), "maximum": String(maximum)}
             )
@@ -45,15 +45,15 @@ ScrollView {
     Column {
         width: page.width - 44
         spacing: 16
-        SectionTitle { width: parent.width; title: bridge.system.tr("settings.agent.title"); subtitle: bridge.system.tr("settings.agent.subtitle") }
-        LabeledCombo { id: agentMode; width: parent.width; label: bridge.system.tr("settings.agent_mode"); model: [{"label":bridge.system.tr("main.mode.chat"),"value":"chat"},{"label":bridge.system.tr("main.mode.agent"),"value":"agent"}]; combo.textRole:"label"; combo.valueRole:"value"; combo.onActivated: controller.scheduleSave(true) }
+        SectionTitle { width: parent.width; title: I18n.tr("settings.agent.title"); subtitle: I18n.tr("settings.agent.subtitle") }
+        LabeledCombo { id: agentMode; width: parent.width; label: I18n.tr("settings.agent_mode"); model: [{"label":I18n.tr("main.mode.chat"),"value":"chat"},{"label":I18n.tr("main.mode.agent"),"value":"agent"}]; combo.textRole:"label"; combo.valueRole:"value"; combo.onActivated: controller.scheduleSave(true) }
         Row {
             width: parent.width
             spacing: 10
             LabeledField {
                 id: workspace
                 width: parent.width - chooseWorkspaceButton.width - 10
-                label: bridge.system.tr("settings.agent_workspace")
+                label: I18n.tr("settings.agent_workspace")
                 readOnly: true
                 field.maximumLength: controller.textMaximum("agent.workspace_root")
             }
@@ -61,7 +61,7 @@ ScrollView {
                 id: chooseWorkspaceButton
                 objectName: "chooseWorkspaceButton"
                 anchors.bottom: parent.bottom
-                text: bridge.system.tr("common.browse")
+                text: I18n.tr("common.browse")
                 subtle: true
                 onClicked: {
                     const selected = bridge.settings.chooseWorkspaceFolder(workspace.text)
@@ -76,7 +76,7 @@ ScrollView {
             id: timeout
             objectName: "agentTimeoutField"
             width: parent.width
-            label: bridge.system.tr("settings.agent_timeout")
+            label: I18n.tr("settings.agent_timeout")
             errorText: controller.validationError("timeout")
             field.validator: DoubleValidator {
                 bottom: controller.numericMinimum("agent.command_timeout_seconds")
@@ -86,7 +86,7 @@ ScrollView {
             field.onEditingFinished: controller.scheduleSave(false)
         }
         LabeledCombo {
-            id: permission; objectName: "agentPermissionField"; width: parent.width; label: bridge.system.tr("settings.agent_permission")
+            id: permission; objectName: "agentPermissionField"; width: parent.width; label: I18n.tr("settings.agent_permission")
             model: controller.snapshot.agent.permission_options || []
             combo.textRole:"label"; combo.valueRole:"value"
             combo.onActivated: controller.scheduleSave(true)
@@ -114,7 +114,7 @@ ScrollView {
                         font.pixelSize: 16
                     }
                     Text {
-                        text: bridge.system.trv("settings.permission_effective_for", {"cli": controller.snapshot.agent.cli_name || controller.snapshot.agent.cli_id || "Agent CLI"})
+                        text: I18n.trv("settings.permission_effective_for", {"cli": controller.snapshot.agent.cli_name || controller.snapshot.agent.cli_id || "Agent CLI"})
                         color: Theme.text
                         font.family: Theme.font
                         font.pixelSize: 13
@@ -124,7 +124,7 @@ ScrollView {
                 Text {
                     objectName: "agentPermissionDetail"
                     width: parent.width
-                    text: controller.selectedPermissionOption().detail || bridge.system.tr("settings.permission_detail_missing")
+                    text: controller.selectedPermissionOption().detail || I18n.tr("settings.permission_detail_missing")
                     color: Theme.textMuted
                     font.family: Theme.font
                     font.pixelSize: 12
@@ -133,7 +133,7 @@ ScrollView {
                 }
                 Text {
                     width: parent.width
-                    text: bridge.system.tr("settings.permission_workspace_rule")
+                    text: I18n.tr("settings.permission_workspace_rule")
                     color: Theme.gold
                     font.family: Theme.font
                     font.pixelSize: 11
@@ -142,6 +142,6 @@ ScrollView {
                 }
             }
         }
-        Item { width: 1; height: 72 }
+        Item { width: 1; height: 12 }
     }
 }

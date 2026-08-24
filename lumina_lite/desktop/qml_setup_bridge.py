@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from copy import deepcopy
+
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from lumina_lite.companion.runtime_contracts import RuntimeConfigPort
@@ -29,6 +31,7 @@ class QmlSetupBridge(QObject):
         self._system = system
         self._controller = controller
         self._configuration = configuration
+        self._diagnostic_snapshot: dict[str, object] | None = None
 
     @Property(bool, notify=changed)
     def required(self) -> bool:
@@ -36,7 +39,22 @@ class QmlSetupBridge(QObject):
 
     @Slot(result="QVariantMap")
     def diagnosticSnapshot(self) -> dict[str, object]:
-        return self._controller.setup_diagnostic_snapshot()
+        self._refresh_snapshot()
+        return deepcopy(self._snapshot())
+
+    @Property(bool, notify=changed)
+    def taskModeReady(self) -> bool:
+        return bool(self._snapshot().get("ready"))
+
+    @Property(str, notify=changed)
+    def taskModeRemediation(self) -> str:
+        raw_missing = self._snapshot().get("missing_checks")
+        missing = raw_missing if isinstance(raw_missing, list) else []
+        if "chat" in missing or "chat_verification" in missing:
+            return "connections"
+        if missing:
+            return "agent"
+        return ""
 
     @Slot(result=bool)
     def complete(self) -> bool:
@@ -52,11 +70,21 @@ class QmlSetupBridge(QObject):
         return True
 
     def notify_options_changed(self) -> None:
+        self._diagnostic_snapshot = None
         self.changed.emit()
 
     def handle_config_changed(self, sections: set[str]) -> None:
         if sections:
+            self._diagnostic_snapshot = None
             self.changed.emit()
+
+    def _snapshot(self) -> dict[str, object]:
+        if self._diagnostic_snapshot is None:
+            self._refresh_snapshot()
+        return self._diagnostic_snapshot or {}
+
+    def _refresh_snapshot(self) -> None:
+        self._diagnostic_snapshot = self._controller.setup_diagnostic_snapshot()
 
     def _finish_completion(self, outcome: ConfigMutationOutcome) -> None:
         result = self._configuration.apply_settings_outcome(

@@ -10,8 +10,8 @@ from pathlib import Path
 
 from lumina_lite.companion.agent_cli_protocol import CLI_LINE_TIMEOUT_SECONDS
 from lumina_lite.companion.agent_models import CliPermissionQuestion, CliRunState
-from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.workspace_policy import evaluate_tool_request
+from lumina_lite.contracts.events import EventBus, EventType
 from lumina_lite.observability import current_observability_context
 
 logger = logging.getLogger("lumina_lite.agent.permissions")

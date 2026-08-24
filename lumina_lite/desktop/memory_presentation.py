@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from typing import Protocol
 
 
@@ -54,13 +56,84 @@ def format_memory_snapshot(snapshot: dict[str, str], tr: TranslationFunction) ->
     return "\n\n".join(blocks) if blocks else snapshot.get("context", "").strip() or tr("memory.empty")
 
 
+def present_memory_snapshot(
+    snapshot: dict[object, object],
+    tr: TranslationFunction,
+) -> dict[str, str]:
+    presented = {
+        str(key): readable_memory_text(str(value or ""))
+        for key, value in snapshot.items()
+        if str(key) != "role_state"
+    }
+    raw_role_state = snapshot.get("role_state")
+    try:
+        role_state = json.loads(str(raw_role_state or "{}"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        role_state = {}
+    if not isinstance(role_state, dict):
+        return presented
+    character = role_state.get("character_axes")
+    relationship = role_state.get("relationship")
+    if isinstance(character, dict):
+        presented["character_state"] = _axis_summary(
+            character,
+            (
+                "assertiveness",
+                "warmth",
+                "playfulness",
+                "candor",
+                "initiative",
+            ),
+            tr,
+        )
+    if isinstance(relationship, dict):
+        presented["relationship_state"] = _axis_summary(
+            relationship,
+            ("familiarity", "trust", "friction"),
+            tr,
+        )
+    return presented
+
+
+def _axis_summary(
+    values: dict[object, object],
+    axes: tuple[str, ...],
+    tr: TranslationFunction,
+) -> str:
+    lines: list[str] = []
+    for axis in axes:
+        try:
+            value = float(values.get(axis, 0.0))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        level = (
+            "very_low"
+            if value <= -0.55
+            else "low"
+            if value < -0.15
+            else "neutral"
+            if value <= 0.15
+            else "high"
+            if value < 0.55
+            else "very_high"
+        )
+        lines.append(
+            tr(
+                "memory.axis.summary",
+                axis=tr(f"memory.axis.{axis}"),
+                level=tr(f"memory.axis.level.{level}"),
+            )
+        )
+    return "\n".join(lines)
+
+
 def format_memory_item_label(
     item: dict[str, str],
     *,
     pending_index: int | None = None,
     tr: TranslationFunction | None = None,
 ) -> str:
-    category = str(item.get("category") or "")
+    category = str(item.get("category_label") or item.get("category") or "")
     status = str(item.get("status") or "")
     content = " ".join(part.strip() for part in str(item.get("content") or "").splitlines() if part.strip())
     status_text = memory_status_label(status, tr)
@@ -88,12 +161,36 @@ def format_memory_item_detail(item: dict[str, object] | None, tr: TranslationFun
         return tr("memory.empty")
     content = str(item.get("content") or "").strip()
     episode_type = str(item.get("episode_type") or "").strip()
+    category = str(item.get("category") or "")
+    status = str(item.get("status") or "")
+    source = str(item.get("source") or "")
+    scope = str(item.get("scope_kind") or "global")
+    category_label = str(item.get("category_label") or "") or (
+        tr(f"main.memory.{category}")
+        if category in {"profile", "preference", "relationship", "instruction", "episode"}
+        else tr("memory.category.other")
+    )
+    status_label = str(item.get("status_label") or "") or {
+        "active": tr("memory.status_active"),
+        "pending": tr("memory.status_pending"),
+        "archived": tr("memory.status_archived"),
+        "invalid": tr("memory.status_invalid"),
+    }.get(status, tr("memory.status_other"))
+    source_label = str(item.get("source_label") or "") or {
+        "manual": tr("memory.source.manual"),
+        "curator": tr("memory.source.curator"),
+        "conversation": tr("memory.source.conversation"),
+    }.get(source, tr("memory.source.other"))
+    scope_label = str(item.get("scope_label") or "") or {
+        "global": tr("memory.scope.global"),
+        "workspace": tr("memory.scope.workspace"),
+    }.get(scope, tr("memory.scope.other"))
     lines = [
         f"{tr('memory.item_id')}：{item.get('id', '')}",
-        f"{tr('memory.item_category')}：{item.get('category', '')}",
-        f"{tr('memory.item_status')}：{item.get('status', '')}",
-        f"{tr('memory.item_source')}：{item.get('source', '')}",
-        f"{tr('memory.item_scope')}：{item.get('scope_kind', '')}",
+        f"{tr('memory.item_category')}：{category_label}",
+        f"{tr('memory.item_status')}：{status_label}",
+        f"{tr('memory.item_source')}：{source_label}",
+        f"{tr('memory.item_scope')}：{scope_label}",
         f"{tr('memory.item_created_at')}：{item.get('created_at', '')}",
         f"{tr('memory.item_updated_at')}：{item.get('updated_at', '')}",
     ]

@@ -11,9 +11,7 @@ from lumina_lite.avatar.avatar_director import AvatarDirector
 from lumina_lite.companion.agent_account import AgentAccountStatus
 from lumina_lite.companion.agent_task_store import AgentTaskStore
 from lumina_lite.companion.background_agent import BackgroundAgentCoordinator
-from lumina_lite.companion.context import CompanionContext
 from lumina_lite.companion.conversation_publisher import ConversationPublisher
-from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.foreground_turn import ForegroundTurnCoordinator
 from lumina_lite.companion.foreground_turn_session import ForegroundTurnSession
 from lumina_lite.companion.role.models import CharacterState
@@ -40,13 +38,21 @@ from lumina_lite.config.chat_availability import (
 )
 from lumina_lite.config.models import AppConfig
 from lumina_lite.config.service import ConfigService
+from lumina_lite.contracts.context import CompanionContext
+from lumina_lite.contracts.events import (
+    EventBus,
+    EventType,
+    TurnStatusMessageCode,
+    publish_runtime_error,
+)
+from lumina_lite.contracts.speech import ModelPreparationStatus
 from lumina_lite.diagnostics import log_runtime_event
 from lumina_lite.observability import (
     current_observability_context,
     new_trace_id,
     observability_scope,
 )
-from lumina_lite.providers.stt.sensevoice import ModelPreparationStatus
+from lumina_lite.providers.llm_scheduler import LLMRequestClass
 from lumina_lite.shutdown import ShutdownDeadline, ShutdownReport
 
 logger = logging.getLogger("lumina_lite.runtime")
@@ -113,7 +119,9 @@ class CompanionRuntime:
             session_id=self._session_id,
             turn_lock=self._turn_lock,
             service_graph_lock=self._service_graph_lock,
-            stop_llm=self._stop_llm,
+            cancel_curation_llm=lambda: self._services.providers.llm_scheduler.cancel(
+                LLMRequestClass.CURATION
+            ),
             foreground_turn_active=self._turn_active.is_set,
             background_tasks_active=lambda: bool(
                 self._background_agent.active_snapshots()
@@ -149,7 +157,7 @@ class CompanionRuntime:
             background_agent=self._background_agent,
             service_graph_lock=self._service_graph_lock,
             turn_lock=self._turn_lock,
-            stop_llm=self._stop_llm,
+            stop_llm=self._stop_all_llm,
             cancel_stt_model_preparation=self.cancel_stt_model_preparation,
             cancel_agent_account_login=self.cancel_agent_account_login,
         )
@@ -212,9 +220,15 @@ class CompanionRuntime:
 
     def interrupt(self) -> None:
         self._cancel_turns()
-        self._stop_llm()
+        self._cancel_foreground_llm()
         self._speech.invalidate_tts()
-        self._events.publish(EventType.TURN_STATUS, {"status": "idle", "message": "已中断"})
+        self._events.publish(
+            EventType.TURN_STATUS,
+            {
+                "status": "idle",
+                "message_code": TurnStatusMessageCode.INTERRUPTED.value,
+            },
+        )
         self._avatar.set_state("idle")
 
     def cancel_audio(self) -> None:
@@ -239,7 +253,13 @@ class CompanionRuntime:
         with self._turn_cancellation_lock:
             return cancellation_token != self._turn_cancellation_generation
 
-    def _stop_llm(self) -> None:
+    def _cancel_foreground_llm(self) -> None:
+        with self._service_graph_lock:
+            self._services.providers.llm_scheduler.cancel(
+                LLMRequestClass.FOREGROUND
+            )
+
+    def _stop_all_llm(self) -> None:
         with self._service_graph_lock:
             self._services.providers.llm.stop()
 
@@ -254,7 +274,7 @@ class CompanionRuntime:
         if not first_request:
             return
         self._cancel_turns()
-        self._stop_llm()
+        self._stop_all_llm()
         self.cancel_stt_model_preparation()
         self.cancel_agent_account_login()
         self._background_agent.request_shutdown()
@@ -271,7 +291,7 @@ class CompanionRuntime:
                 return
             self._shutdown_prepared = True
         self._cancel_turns()
-        self._stop_llm()
+        self._stop_all_llm()
         self.cancel_stt_model_preparation()
         self.cancel_agent_account_login()
         self._background_agent.request_shutdown()
@@ -438,17 +458,16 @@ class CompanionRuntime:
                 if str(item.get("path") or "")
             }
         )
-        self._events.publish(
-            EventType.RUNTIME_ERROR,
-            {
-                "kind": "conversation_curation_state_corrupt",
-                "message": (
-                    "对话整理进度记录已损坏。原文件已保留；显式重置前，"
-                    "后台整理不会运行，也不会重放旧对话。"
-                ),
-                "files": files,
-                "count": len(issues),
-            },
+        publish_runtime_error(
+            self._events,
+            kind="conversation_curation_state_corrupt",
+            scope="conversation_curation",
+            operation_id="startup_recovery",
+            message=(
+                "对话整理进度记录已损坏。原文件已保留；显式重置前，"
+                "后台整理不会运行，也不会重放旧对话。"
+            ),
+            details={"files": files, "count": len(issues)},
         )
 
     def create_memory_item(
@@ -494,9 +513,11 @@ class CompanionRuntime:
 
     def capability_snapshot(self) -> CapabilitySnapshot:
         with self._service_graph_lock:
-            status = self._services.providers.capability_status()
-            status["agent"] = self._services.agent_runtime.capability_status()
-            return status
+            providers = self._services.providers
+            agent_runtime = self._services.agent_runtime
+        status = providers.capability_status()
+        status["agent"] = agent_runtime.capability_status()
+        return status
 
     def agent_account_status(self) -> AgentAccountStatus:
         with self._service_graph_lock:

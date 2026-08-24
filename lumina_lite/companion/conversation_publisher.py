@@ -5,9 +5,6 @@ import re
 from collections.abc import Callable
 
 from lumina_lite.avatar.avatar_director import AvatarDirector
-from lumina_lite.companion.context import CompanionContext
-from lumina_lite.companion.context_pack import ContextPack
-from lumina_lite.companion.events import EventBus, EventType
 from lumina_lite.companion.role import ConversationTurnEnvelope
 from lumina_lite.companion.role.models import MemoryIntent, MemoryIntentAction
 from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
@@ -18,6 +15,9 @@ from lumina_lite.companion.turn_support import (
     publish_assistant_finished,
     role_history_metadata,
 )
+from lumina_lite.contracts.context import CompanionContext
+from lumina_lite.contracts.context_pack import ContextPack
+from lumina_lite.contracts.events import EventBus, EventType, TurnStatusMessageCode
 from lumina_lite.memory.evidence import MemoryEvidence
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.observability import current_observability_context
@@ -53,7 +53,10 @@ class ConversationPublisher:
         self._events.publish(EventType.ROLE_TURN_DECIDED, payload)
         self._events.publish(
             EventType.TURN_STATUS,
-            {"status": "thinking", "message": "正在思考"},
+            {
+                "status": "thinking",
+                "message_code": TurnStatusMessageCode.THINKING.value,
+            },
         )
         motion = motion_for_role_affect(role_turn.affect) or "idle"
         self._avatar.set_state(motion, loop=False)
@@ -128,7 +131,10 @@ class ConversationPublisher:
         )
         self._events.publish(
             EventType.TURN_STATUS,
-            {"status": "idle", "message": "完成"},
+            {
+                "status": "idle",
+                "message_code": TurnStatusMessageCode.COMPLETED.value,
+            },
         )
         return published_message
 

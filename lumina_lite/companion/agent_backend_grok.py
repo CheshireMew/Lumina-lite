@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -14,7 +13,6 @@ from lumina_lite.companion.agent_cli_protocol import (
     GROK_BUILD_ENGINE,
     GROK_CLI_ARGV_POLICY,
     _grok_acp_command,
-    _message_error_text,
     _permission_tool_detail,
 )
 from lumina_lite.companion.agent_cli_transport import CliProcessMonitor
@@ -28,9 +26,14 @@ from lumina_lite.companion.agent_process import (
     start_cli_process,
     write_json_process_message,
 )
+from lumina_lite.companion.agent_protocol_sessions import (
+    CapabilityProbeCache,
+    GrokAcpBootstrap,
+    require_rpc_result,
+)
 from lumina_lite.companion.cli_capability_probe import JsonRpcProcessProbe
-from lumina_lite.companion.events import EventBus
 from lumina_lite.config.models import CliProviderConfig
+from lumina_lite.contracts.events import EventBus
 from lumina_lite.json_boundary import JsonDocumentError, strict_json_loads
 from lumina_lite.subprocess_environment import (
     platform_process_command,
@@ -116,10 +119,7 @@ class GrokBuildBackend(ExternalCliBackendBase):
             auth_mode=auth_mode,
             permission_mode=permission_mode,
         )
-        self._acp_probe_cache: tuple[
-            float,
-            dict[str, object],
-        ] | None = None
+        self._acp_probe_cache = CapabilityProbeCache()
 
     def _command(self) -> list[str]:
         return _grok_acp_command(
@@ -229,14 +229,9 @@ class GrokBuildBackend(ExternalCliBackendBase):
         return status
 
     def _cached_acp_session(self, executable: str) -> dict[str, object]:
-        now = time.monotonic()
-        cached = self._acp_probe_cache
-        if cached is not None and now < cached[0]:
-            return dict(cached[1])
-        result = self._probe_acp_session(executable)
-        ttl = 300.0 if result.get("available") else 15.0
-        self._acp_probe_cache = (now + ttl, dict(result))
-        return result
+        return self._acp_probe_cache.get_or_probe(
+            lambda: self._probe_acp_session(executable)
+        )
 
     def _probe_acp_session(self, executable: str) -> dict[str, object]:
         if not executable:
@@ -263,62 +258,11 @@ class GrokBuildBackend(ExternalCliBackendBase):
                 env=self._process_env(),
                 timeout_seconds=12,
             ) as probe:
-                initialized = probe.request(
-                    "initialize",
-                    {
-                        "protocolVersion": 1,
-                        "clientCapabilities": {},
-                        "clientInfo": {
-                            "name": "lumina-lite-capability-probe",
-                            "title": "Lumina Lite",
-                            "version": "1",
-                        },
-                    },
-                )
-                init_result = self._acp_result(
-                    initialized,
-                    "initialize",
-                )
-                auth_methods = init_result.get("authMethods")
-                method_ids = {
-                    str(item.get("id") or "")
-                    for item in auth_methods
-                    if isinstance(item, dict)
-                } if isinstance(auth_methods, list) else set()
-                preferred_auth = (
-                    "xai.api_key"
-                    if self._cli_config.api_key
-                    else "grok.com"
-                )
-                if preferred_auth not in method_ids:
-                    raise RuntimeError(
-                        f"Grok ACP auth method is unavailable: "
-                        f"{preferred_auth}"
-                    )
-                self._acp_result(
-                    probe.request(
-                        "authenticate",
-                        {
-                            "methodId": preferred_auth,
-                            "_meta": {"headless": True},
-                        },
-                    ),
-                    "authenticate",
-                )
-                session = self._acp_result(
-                    probe.request(
-                        "session/new",
-                        {
-                            "cwd": str(probe_root),
-                            "mcpServers": [],
-                        },
-                    ),
-                    "session/new",
-                )
-                if not str(session.get("sessionId") or ""):
-                    raise RuntimeError(
-                        "Grok ACP session/new did not return a session id."
-                    )
+                GrokAcpBootstrap(
+                    request=probe.request,
+                    workspace_root=probe_root,
+                    api_key_configured=bool(self._cli_config.api_key),
+                ).open()
         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
             return {
                 "available": False,
@@ -536,50 +480,22 @@ class GrokBuildBackend(ExternalCliBackendBase):
             protocol="Grok ACP",
         )
         try:
-            init_response = self._acp_request(
-                monitor,
-                "initialize",
-                {
-                    "protocolVersion": 1,
-                    "clientCapabilities": {},
-                    "clientInfo": {"name": "lumina-lite", "title": "Lumina Lite", "version": "1"},
-                },
-            )
-            init_result = self._acp_result(init_response, "initialize")
-            auth_methods = init_result.get("authMethods")
-            method_ids = {
-                str(item.get("id") or "")
-                for item in auth_methods
-                if isinstance(item, dict)
-            } if isinstance(auth_methods, list) else set()
-            preferred_auth = "xai.api_key" if self._cli_config.api_key else "grok.com"
-            if preferred_auth not in method_ids:
-                raise RuntimeError("Run `grok login` first, or configure an xAI API key.")
-            self._acp_result(
-                self._acp_request(
+            session_id = GrokAcpBootstrap(
+                request=lambda method, params: self._acp_request(
                     monitor,
-                    "authenticate",
-                    {"methodId": preferred_auth, "_meta": {"headless": True}},
+                    method,
+                    params,
                 ),
-                "authenticate",
-            )
-            session_result = self._acp_result(
-                self._acp_request(
-                    monitor,
-                    "session/new",
-                    {"cwd": str(self._workspace_root), "mcpServers": []},
-                ),
-                "session/new",
-            )
-            session_id = str(session_result.get("sessionId") or "")
-            if not session_id:
-                raise RuntimeError("Grok ACP did not return a session id.")
-            prompt_result = self._acp_result(
+                workspace_root=self._workspace_root,
+                api_key_configured=bool(self._cli_config.api_key),
+            ).open()
+            prompt_result = require_rpc_result(
                 self._acp_request(
                     monitor,
                     "session/prompt",
                     {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
                 ),
+                "Grok ACP",
                 "session/prompt",
             )
             stop_reason = str(prompt_result.get("stopReason") or "")
@@ -615,14 +531,6 @@ class GrokBuildBackend(ExternalCliBackendBase):
             exit_error=f"Grok ACP exited during {method}.",
             timeout_command=["grok", "agent", "stdio"],
         )
-
-    @staticmethod
-    def _acp_result(response: dict[str, Any], method: str) -> dict[str, Any]:
-        if response.get("error"):
-            raise RuntimeError(f"Grok ACP {method} failed: {_message_error_text(response)}")
-        result = response.get("result")
-        return result if isinstance(result, dict) else {}
-
 
 def _grok_isolation_violations(
     payload: dict[str, Any],
