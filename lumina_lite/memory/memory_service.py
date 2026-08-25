@@ -85,8 +85,13 @@ class MemoryService:
     ) -> list[dict[str, object]]:
         return self.turns.list_recent(limit, before=before)
 
-    def search_history_turns(self, query: str, limit: int = 5) -> list[dict[str, object]]:
-        return self.turns.search(query, limit)
+    def search_history_turns(
+        self,
+        query: str,
+        limit: int = 5,
+        **filters: str,
+    ) -> list[dict[str, object]]:
+        return self.turns.search(query, limit, **filters)
 
     def history_dates(self) -> list[str]:
         return self.turns.dates()

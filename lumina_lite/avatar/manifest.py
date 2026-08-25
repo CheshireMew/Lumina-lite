@@ -38,6 +38,7 @@ class AvatarManifest:
     default_motion: str
     fallback_image: Path | None
     motions: dict[str, MotionSpec] = field(default_factory=dict)
+    affect_motions: dict[str, str] = field(default_factory=dict)
 
 
 def load_avatar_manifest(path: str | Path) -> AvatarManifest:
@@ -52,7 +53,7 @@ def load_avatar_manifest(path: str | Path) -> AvatarManifest:
         raise ValueError(f"Avatar manifest must be a JSON object: {manifest_path}")
     _reject_unknown_fields(
         data,
-        {"avatar_id", "display_name", "default_motion", "fallback_image", "motions"},
+        {"avatar_id", "display_name", "default_motion", "fallback_image", "motions", "affect_motions"},
         manifest_path=manifest_path,
         field="root",
     )
@@ -183,12 +184,32 @@ def load_avatar_manifest(path: str | Path) -> AvatarManifest:
         if fallback
         else None
     )
+    raw_affect_motions = data.get("affect_motions", {})
+    if not isinstance(raw_affect_motions, dict):
+        raise ValueError(
+            f"Invalid avatar manifest {manifest_path}: affect_motions must be an object"
+        )
+    allowed_affects = {
+        "neutral", "happy", "sad", "sleepy", "thinking", "listening", "serious"
+    }
+    affect_motions: dict[str, str] = {}
+    for raw_affect, raw_motion in raw_affect_motions.items():
+        if raw_affect not in allowed_affects:
+            raise ValueError(
+                f"Invalid avatar manifest {manifest_path}: unknown affect {raw_affect!r}"
+            )
+        if not isinstance(raw_motion, str) or raw_motion not in motions:
+            raise ValueError(
+                f"Invalid avatar manifest {manifest_path}: affect {raw_affect!r} references an unknown motion"
+            )
+        affect_motions[raw_affect] = raw_motion
     return AvatarManifest(
         avatar_id=avatar_id,
         display_name=display_name,
         default_motion=default_motion,
         fallback_image=fallback_path,
         motions=motions,
+        affect_motions=affect_motions,
     )
 
 

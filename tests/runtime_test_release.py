@@ -566,6 +566,32 @@ def test_frozen_lumina_cli_resolves_from_pyinstaller_resource_root(
     assert cli_runtime.lumina_cli_runtime_available() is True
 
 
+def test_lumina_cli_does_not_fall_back_to_legacy_javascript_entry(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import lumina_lite.config.lumina_cli_runtime as cli_runtime
+
+    application_root = tmp_path / "app"
+    legacy_entry = (
+        application_root
+        / "lumina-cli"
+        / "packages"
+        / "cli"
+        / "dist"
+        / "cli.js"
+    )
+    legacy_entry.parent.mkdir(parents=True)
+    legacy_entry.write_text("// obsolete runtime entry\n", encoding="utf-8")
+
+    monkeypatch.delenv("LUMINA_LITE_CLI_EXECUTABLE", raising=False)
+    monkeypatch.delenv("LUMINA_CLI_DEV_ROOT", raising=False)
+    monkeypatch.setattr(cli_runtime.sys, "frozen", False, raising=False)
+    monkeypatch.setattr(cli_runtime, "application_root", lambda: application_root)
+
+    assert cli_runtime.lumina_cli_command() == ()
+
+
 def test_local_commands_require_the_project_virtual_environment() -> None:
     start = (ROOT / "scripts" / "start_lite.ps1").read_text(encoding="utf-8-sig")
     test = (ROOT / "scripts" / "test_lite.ps1").read_text(encoding="utf-8-sig")

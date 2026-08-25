@@ -6,11 +6,15 @@ from collections.abc import Callable
 
 from lumina_lite.avatar.avatar_director import AvatarDirector
 from lumina_lite.companion.role import ConversationTurnEnvelope
-from lumina_lite.companion.role.models import MemoryIntent, MemoryIntentAction
+from lumina_lite.companion.role.models import (
+    CommitmentIntent,
+    CommitmentIntentAction,
+    MemoryIntent,
+    MemoryIntentAction,
+)
 from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
 from lumina_lite.companion.turn_support import (
     message_event_context,
-    motion_for_role_affect,
     new_message_id,
     publish_assistant_finished,
     role_history_metadata,
@@ -21,8 +25,10 @@ from lumina_lite.contracts.events import EventBus, EventType, TurnStatusMessageC
 from lumina_lite.memory.evidence import MemoryEvidence
 from lumina_lite.memory.memory_service import MemoryService
 from lumina_lite.observability import current_observability_context
+from lumina_lite.storage_transaction import storage_transaction
 
 MEMORY_WRITE_FAILURE_SPEECH = "这条记忆没有写入成功，请稍后再试。"
+COMMITMENT_WRITE_FAILURE_SPEECH = "这件事没有保存成功，请稍后再试。"
 logger = logging.getLogger("lumina_lite.runtime.conversation_publisher")
 
 
@@ -58,8 +64,7 @@ class ConversationPublisher:
                 "message_code": TurnStatusMessageCode.THINKING.value,
             },
         )
-        motion = motion_for_role_affect(role_turn.affect) or "idle"
-        self._avatar.set_state(motion, loop=False)
+        self._avatar.set_affect(role_turn.affect, loop=False)
         return self._avatar.state
 
     def finish_direct_reply(
@@ -79,7 +84,38 @@ class ConversationPublisher:
             else None
         )
         published_message = assistant_message
-        if role_envelope is not None and role_envelope.memory_intent is not None:
+        if role_envelope is not None and role_envelope.commitment_intent is not None:
+            try:
+                continuity_change_kind = ""
+                with storage_transaction():
+                    continuity_change_kind = self._apply_commitment_intent(
+                        services,
+                        role_envelope.commitment_intent,
+                        turn_id=turn_id,
+                        workspace_root=context.workspace_root,
+                    )
+                    if not services.turns.complete(
+                        context,
+                        assistant_message,
+                        role_metadata=role_metadata,
+                    ):
+                        raise RuntimeError(f"turn_not_pending:{turn_id}")
+                self._events.publish(
+                    EventType.CONTINUITY_CHANGED,
+                    {"kind": continuity_change_kind},
+                )
+            except Exception as intent_error:
+                logger.exception("COMMITMENT INTENT WRITE FAILED")
+                published_message = COMMITMENT_WRITE_FAILURE_SPEECH
+                if not services.turns.complete(
+                    context,
+                    published_message,
+                    role_metadata=role_metadata,
+                ):
+                    raise RuntimeError(
+                        f"turn_not_pending:{turn_id}"
+                    ) from intent_error
+        elif role_envelope is not None and role_envelope.memory_intent is not None:
             memory = services.memory
             try:
                 with memory.mutation_transaction():
@@ -184,6 +220,71 @@ class ConversationPublisher:
         if not ok:
             raise RuntimeError("memory_intent_not_applied")
 
+    def _apply_commitment_intent(
+        self,
+        services: RuntimeServiceGraph,
+        intent: CommitmentIntent,
+        *,
+        turn_id: str,
+        workspace_root: str,
+    ) -> str:
+        continuity = services.continuity
+        if intent.action is CommitmentIntentAction.CREATE:
+            continuity.create_commitment(
+                title=intent.title,
+                notes=intent.notes,
+                due_at=intent.due_at,
+                remind_at=intent.remind_at,
+                recurrence=intent.recurrence or "none",
+                status="pending",
+                kind=intent.kind or "task",
+                source_turn_id=turn_id,
+                workspace_scope_key=workspace_root or "global",
+            )
+            return "commitment_created_from_conversation"
+        current = next(
+            (
+                item
+                for item in continuity.commitments(include_archived=True)
+                if str(item.get("commitment_id") or "") == intent.commitment_id
+            ),
+            None,
+        )
+        if current is None:
+            raise RuntimeError("unknown_commitment")
+        status = str(current.get("status") or "")
+        if intent.action is CommitmentIntentAction.CONFIRM:
+            if status != "pending":
+                raise RuntimeError("commitment_not_pending")
+            continuity.set_commitment_status(intent.commitment_id, "active")
+            return "commitment_confirmed"
+        if status == "archived":
+            raise RuntimeError("commitment_is_archived")
+        if intent.action is CommitmentIntentAction.COMPLETE:
+            continuity.set_commitment_status(intent.commitment_id, "completed")
+            return "commitment_completed"
+        if intent.action is CommitmentIntentAction.ARCHIVE:
+            continuity.set_commitment_status(intent.commitment_id, "archived")
+            return "commitment_archived"
+        if intent.action is CommitmentIntentAction.SNOOZE:
+            if status != "active":
+                raise RuntimeError("commitment_not_active")
+            continuity.update_commitment(
+                intent.commitment_id,
+                remind_at=intent.remind_at,
+            )
+            return "commitment_snoozed"
+        continuity.update_commitment(
+            intent.commitment_id,
+            title=intent.title or None,
+            notes=intent.notes or None,
+            due_at=intent.due_at or None,
+            remind_at=intent.remind_at or None,
+            recurrence=intent.recurrence or None,
+            kind=intent.kind or None,
+        )
+        return "commitment_updated"
+
     def publish_context_pack_debug(self, pack: ContextPack, *, phase: str) -> None:
         self._events.publish(
             EventType.CONTEXT_PACK_BUILT,
@@ -227,6 +328,11 @@ class ConversationPublisher:
                 "memory_intent": (
                     envelope.memory_intent.to_dict()
                     if envelope.memory_intent is not None
+                    else None
+                ),
+                "commitment_intent": (
+                    envelope.commitment_intent.to_dict()
+                    if envelope.commitment_intent is not None
                     else None
                 ),
                 "turn_id": current_observability_context().turn_id,

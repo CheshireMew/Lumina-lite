@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import base64
+import json
 from pathlib import Path
 
 import pytest
 
 from lumina_lite.avatar.importer import AvatarImportError, AvatarPackageImporter
+from lumina_lite.avatar.manifest import load_avatar_manifest
 from lumina_lite.avatar.registry import (
     list_available_avatars,
     resolve_available_avatar,
 )
+from lumina_lite.avatar.sprite_player import SpritePlayer
 
 _PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -86,3 +89,65 @@ def test_avatar_importer_rejects_unsafe_avatar_id_before_staging(
         AvatarPackageImporter(tmp_path / "data").inspect(source)
 
     assert not (tmp_path / "data" / "avatars" / ".staging").exists()
+
+
+def test_avatar_importer_reports_every_motion_and_persists_affect_mapping(
+    tmp_path: Path,
+) -> None:
+    data_root = tmp_path / "data"
+    source = _package(tmp_path)
+    wave = source / "wave"
+    wave.mkdir()
+    (wave / "0001.png").write_bytes(_PNG_1X1)
+    (wave / "0003.png").write_bytes(_PNG_1X1)
+    manifest_path = source / "avatar.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["motions"]["wave"] = {
+        "path": "wave",
+        "fps": 12,
+        "loop": False,
+        "fallback": "idle",
+    }
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    importer = AvatarPackageImporter(data_root)
+
+    preview = importer.inspect(source)
+    mapping = {affect: "idle" for affect in preview.affect_mapping}
+    mapping["happy"] = "wave"
+    installed = importer.import_package(source, affect_mapping=mapping)
+
+    motions = {str(item["name"]): item for item in preview.motions}
+    assert set(motions) == {"idle", "wave"}
+    assert motions["wave"]["missing_frames"] == [2]
+    assert motions["wave"]["missing_frame_count"] == 1
+    assert motions["wave"]["preview_path"].endswith("wave\\0001.png")
+    assert installed.affect_mapping == mapping
+    installed_manifest = load_avatar_manifest(
+        data_root / "avatars" / "imported_friend" / "avatar.json"
+    )
+    assert SpritePlayer(installed_manifest).motion_for_affect("happy") == "wave"
+
+
+def test_avatar_importer_previews_motion_fallback_frame(tmp_path: Path) -> None:
+    source = _package(tmp_path)
+    manifest_path = source / "avatar.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["motions"]["empty"] = {
+        "path": "empty",
+        "fps": 8,
+        "loop": True,
+        "fallback": "idle",
+    }
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    preview = AvatarPackageImporter(tmp_path / "data").inspect(source)
+
+    motions = {str(item["name"]): item for item in preview.motions}
+    assert motions["empty"]["fallback_used"] is True
+    assert motions["empty"]["preview_path"].endswith("idle\\0001.png")

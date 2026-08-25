@@ -197,9 +197,10 @@ class BackgroundAgentCoordinator:
         *,
         page: int = 1,
         page_size: int = 50,
+        workspace_root: str = "",
     ) -> AgentTaskPage:
         return self._tasks.task_history(
-            workspace_root=self._workspace_root(),
+            workspace_root=workspace_root or self._workspace_root(),
             page=page,
             page_size=page_size,
         )

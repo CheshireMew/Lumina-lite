@@ -22,9 +22,13 @@ def _lumina_cli_root() -> Path:
 
 def _require_lumina_cli(monkeypatch: pytest.MonkeyPatch) -> Path:
     root = _lumina_cli_root().resolve()
-    entry = root / "packages" / "cli" / "dist" / "cli.js"
-    if not entry.is_file():
-        pytest.skip("independent Lumina CLI build is not available")
+    required_files = (
+        root / "packages" / "cli" / "dist" / "lumina.exe",
+        root / "packages" / "coding-agent" / "dist" / "lumina-agent.exe",
+        root / "packages" / "cli" / "dist" / "lumina-sandbox.ps1",
+    )
+    if not all(path.is_file() for path in required_files):
+        pytest.skip("complete native Lumina CLI build is not available")
     monkeypatch.setenv("LUMINA_CLI_DEV_ROOT", str(root))
     return root
 
@@ -170,4 +174,3 @@ def test_lite_disconnect_waits_for_same_client_and_resumes_without_second_truth(
     assert record["id"] == task_id
     assert target.read_text(encoding="utf-8") == "resumed"
     second.close()
-

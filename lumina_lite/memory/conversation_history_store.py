@@ -327,10 +327,39 @@ class ConversationHistoryStore:
         self,
         query: str,
         limit: int = 5,
+        *,
+        date_from: str = "",
+        date_to: str = "",
+        kind: str = "all",
+        workspace_root: str = "",
     ) -> list[dict[str, Any]]:
         terms = extract_search_terms(query, min_ascii_length=2)
-        if not terms or limit <= 0:
+        if limit <= 0:
             return []
+        start_day = _normalized_search_day(date_from, field_name="date_from")
+        end_day = _normalized_search_day(date_to, field_name="date_to")
+        normalized_kind = str(kind or "all").strip().lower()
+        if normalized_kind not in {"all", "conversation", "memory", "task"}:
+            raise ValueError("invalid_history_kind")
+        if start_day and end_day and start_day > end_day:
+            raise ValueError("invalid_history_date_range")
+        if not terms:
+            selected: list[dict[str, Any]] = []
+            with self._lock:
+                for located in self._iter_located_turns_locked(reverse=True):
+                    if not _matches_history_filters(
+                        located.item,
+                        date_from=start_day,
+                        date_to=end_day,
+                        kind=normalized_kind,
+                        workspace_root=workspace_root,
+                    ):
+                        continue
+                    selected.append(dict(located.item))
+                    if len(selected) >= limit:
+                        break
+            selected.reverse()
+            return selected
         matches: list[tuple[int, str, str, dict[str, Any]]] = []
         with self._lock:
             self._ensure_search_index_locked()
@@ -343,6 +372,14 @@ class ConversationHistoryStore:
             for key in candidate_keys:
                 document = self._search_documents.get(key)
                 if document is None:
+                    continue
+                if not _matches_history_filters(
+                    document.item,
+                    date_from=start_day,
+                    date_to=end_day,
+                    kind=normalized_kind,
+                    workspace_root=workspace_root,
+                ):
                     continue
                 score = sum(1 for term in terms if term in document.searchable)
                 if not score:
@@ -989,6 +1026,55 @@ def _decode_page_cursor(
     if index < 0:
         return None
     return name, index
+
+
+def _normalized_search_day(value: str, *, field_name: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError as exc:
+        raise ValueError(f"invalid_history_{field_name}") from exc
+
+
+def _matches_history_filters(
+    item: dict[str, Any],
+    *,
+    date_from: str,
+    date_to: str,
+    kind: str,
+    workspace_root: str,
+) -> bool:
+    raw_time = str(item.get("time") or "")
+    try:
+        local_day = datetime.fromisoformat(raw_time).astimezone().date().isoformat()
+    except ValueError:
+        return False
+    if date_from and local_day < date_from:
+        return False
+    if date_to and local_day > date_to:
+        return False
+    raw_workspace = str(workspace_root or "").strip()
+    if raw_workspace:
+        expected_workspace = os.path.normcase(os.path.normpath(raw_workspace))
+        actual_workspace = os.path.normcase(
+            os.path.normpath(str(item.get("workspace_root") or ""))
+        )
+        if actual_workspace != expected_workspace:
+            return False
+    has_task = bool(
+        isinstance(item.get("task_result"), dict)
+        or str(item.get("role_turn_route") or "") in {"task", "task_control"}
+    )
+    has_memory = isinstance(item.get("role_memory_intent"), dict)
+    if kind == "task" and not has_task:
+        return False
+    if kind == "memory" and not has_memory:
+        return False
+    if kind == "conversation" and (has_task or has_memory):
+        return False
+    return True
 
 
 def _history_day(created_at: datetime) -> str:

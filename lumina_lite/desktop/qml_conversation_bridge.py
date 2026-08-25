@@ -71,6 +71,7 @@ class QmlConversationBridge(QObject):
         )
         self._history_search_results: list[dict[str, object]] = []
         self._history_search_query = ""
+        self._history_search_filters: dict[str, str] = {}
         self._history_search_generation = 0
         self._voice_input = VoiceInputController(
             runtime=runtime,
@@ -191,6 +192,33 @@ class QmlConversationBridge(QObject):
     def historySearchQuery(self) -> str:
         return self._history_search_query
 
+    @Property(bool, notify=historySearchChanged)
+    def historySearchActive(self) -> bool:
+        return bool(self._history_search_query or self._history_search_filters)
+
+    @Property("QVariantList", notify=historySearchChanged)  # type: ignore[arg-type]
+    def historyWorkspaceOptions(self) -> list[dict[str, str]]:
+        roots: list[dict[str, str]] = [
+            {"label": self._system.i18n.t("history.filter.workspace.all"), "value": ""}
+        ]
+        seen: set[str] = set()
+        current = str(self._runtime.config.agent.workspace_root)
+        if current:
+            roots.append({"label": current, "value": current})
+            seen.add(current.casefold())
+        snapshot_method = getattr(self._runtime, "workspace_profiles_snapshot", None)
+        snapshot = snapshot_method() if callable(snapshot_method) else {}
+        raw_profiles = snapshot.get("profiles") if isinstance(snapshot, dict) else []
+        for item in raw_profiles if isinstance(raw_profiles, list) else []:
+            if not isinstance(item, dict):
+                continue
+            value = str(item.get("workspace_root") or "")
+            if not value or value.casefold() in seen:
+                continue
+            seen.add(value.casefold())
+            roots.append({"label": str(item.get("name") or value), "value": value})
+        return roots
+
     @Slot(str, result=bool)
     def sendMessage(self, text: str) -> bool:
         return self._start_message_turn(text, parent_trace_id="")
@@ -274,20 +302,40 @@ class QmlConversationBridge(QObject):
 
     @Slot(str)
     def searchHistory(self, query: str) -> None:
+        self.searchHistoryFiltered(query, {})
+
+    @Slot(str, "QVariantMap")
+    def searchHistoryFiltered(
+        self,
+        query: str,
+        raw_filters: dict[str, object],
+    ) -> None:
         normalized = query.strip()
+        filters = {
+            key: str(raw_filters.get(key) or "").strip()
+            for key in ("date_from", "date_to", "kind", "workspace_root")
+            if str(raw_filters.get(key) or "").strip()
+        }
+        if filters.get("kind") == "all":
+            filters.pop("kind")
         self._history_search_generation += 1
         generation = self._history_search_generation
         self._history_search_query = normalized
-        if not normalized:
+        self._history_search_filters = filters
+        if not normalized and not filters:
             self._history_search_results = []
             self.historySearchChanged.emit()
             return
         token = f"history-search:{generation}"
         self._task_runner.start(
             token,
-            lambda: self._runtime.search_history(normalized, limit=50),
-            lambda result, expected=normalized, expected_generation=generation: self._finish_history_search(
-                expected_generation, expected, result
+            lambda: self._runtime.search_history(
+                normalized,
+                limit=50,
+                filters=filters,
+            ),
+            lambda result, expected=normalized, expected_filters=dict(filters), expected_generation=generation: self._finish_history_search(
+                expected_generation, expected, expected_filters, result
             ),
             lane=DesktopWorkLane.IO,
         )
@@ -311,11 +359,13 @@ class QmlConversationBridge(QObject):
         self,
         expected_generation: int,
         expected: str,
+        expected_filters: dict[str, str],
         result: object,
     ) -> None:
         if (
             expected_generation != self._history_search_generation
             or expected != self._history_search_query
+            or expected_filters != self._history_search_filters
         ):
             return
         self._history_search_results = (

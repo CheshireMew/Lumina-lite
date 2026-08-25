@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 
 from lumina_lite.companion.agent_control import (
     agent_mode_enabled,
@@ -120,6 +121,14 @@ class ForegroundTurnCoordinator:
                 "cli_id": config.agent.cli_id,
                 "permission_mode": config.agent.permission_mode,
                 "shell_enabled": self._services().agent_runtime.shell_enabled,
+            },
+            "continuity_controls": {
+                "current_local_time": datetime.now().astimezone().isoformat(),
+                "commitments": self._services().continuity.commitments()[:30],
+                "rules": {
+                    "new_items_start_pending": True,
+                    "confirmation_activates_reminders": True,
+                },
             },
         }
         recent_task_results = _recent_task_results(

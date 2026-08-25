@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Property, QObject, Signal, Slot
+from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 from PySide6.QtWidgets import QFileDialog
 
 from lumina_lite.avatar.registry import AvatarResolution
@@ -233,9 +233,11 @@ class QmlAvatarBridge(QObject):
         source = str(self._import_preview.get("source_dir") or "")
         if not source or self.avatarImportBusy:
             return False
+        mapping = self._import_preview.get("affect_mapping")
+        affect_mapping = dict(mapping) if isinstance(mapping, dict) else {}
         self._task_runner.start(
             "avatar-import",
-            lambda: self._runtime.import_avatar_package(source),
+            lambda: self._runtime.import_avatar_package(source, affect_mapping),
             self._finish_avatar_import,
             lane=DesktopWorkLane.IO,
             settled=self.importChanged.emit,
@@ -245,7 +247,42 @@ class QmlAvatarBridge(QObject):
 
     def _finish_import_preview(self, result: object) -> None:
         self._import_preview = dict(result) if isinstance(result, dict) else {}
+        raw_motions = self._import_preview.get("motions")
+        if isinstance(raw_motions, (list, tuple)):
+            self._import_preview["motions"] = [
+                {
+                    **dict(item),
+                    "preview_url": QUrl.fromLocalFile(
+                        str(item.get("preview_path") or "")
+                    ).toString()
+                    if str(item.get("preview_path") or "")
+                    else "",
+                }
+                for item in raw_motions
+                if isinstance(item, dict)
+            ]
         self.importChanged.emit()
+
+    @Slot(str, str, result=bool)
+    def setAvatarImportAffectMotion(self, affect: str, motion: str) -> bool:
+        raw_motions = self._import_preview.get("motions")
+        motion_names = {
+            str(item.get("name") or "")
+            for item in raw_motions
+            if isinstance(item, dict)
+        } if isinstance(raw_motions, list) else set()
+        normalized_affect = str(affect or "").strip().lower()
+        normalized_motion = str(motion or "").strip()
+        if normalized_affect not in {
+            "neutral", "happy", "sad", "sleepy", "thinking", "listening", "serious"
+        } or normalized_motion not in motion_names:
+            return False
+        raw_mapping = self._import_preview.get("affect_mapping")
+        mapping = dict(raw_mapping) if isinstance(raw_mapping, dict) else {}
+        mapping[normalized_affect] = normalized_motion
+        self._import_preview["affect_mapping"] = mapping
+        self.importChanged.emit()
+        return True
 
     def _finish_avatar_import(self, result: object) -> None:
         payload = dict(result) if isinstance(result, dict) else {}

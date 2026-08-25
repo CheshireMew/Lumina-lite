@@ -10,7 +10,7 @@ from uuid import uuid4
 from lumina_lite.avatar.avatar_director import AvatarDirector
 from lumina_lite.avatar.importer import AvatarPackageImporter
 from lumina_lite.companion.agent_account import AgentAccountStatus
-from lumina_lite.companion.agent_task_store import AgentTaskStore
+from lumina_lite.companion.agent_task_store import AgentTaskStore, same_workspace
 from lumina_lite.companion.background_agent import BackgroundAgentCoordinator
 from lumina_lite.companion.continuity_runtime import ContinuityRuntimeController
 from lumina_lite.companion.conversation_publisher import ConversationPublisher
@@ -38,6 +38,7 @@ from lumina_lite.config.chat_availability import (
     ChatAvailabilitySnapshot,
     test_provider_enabled,
 )
+from lumina_lite.config.cli_catalog import cli_definitions
 from lumina_lite.config.models import AppConfig
 from lumina_lite.config.service import ConfigService
 from lumina_lite.contracts.context import CompanionContext
@@ -416,8 +417,13 @@ class CompanionRuntime:
         query: str,
         *,
         limit: int = 50,
+        filters: dict[str, str] | None = None,
     ) -> list[dict[str, object]]:
-        return self._runtime_memory.search_history(query, limit=limit)
+        return self._runtime_memory.search_history(
+            query,
+            limit=limit,
+            filters=filters,
+        )
 
     def history_dates(self) -> list[str]:
         return self._runtime_memory.history_dates()
@@ -545,9 +551,16 @@ class CompanionRuntime:
         importer = AvatarPackageImporter(self.config.app.data_dir)
         return importer.inspect(source_dir).as_dict()
 
-    def import_avatar_package(self, source_dir: str) -> dict[str, object]:
+    def import_avatar_package(
+        self,
+        source_dir: str,
+        affect_mapping: dict[str, str] | None = None,
+    ) -> dict[str, object]:
         importer = AvatarPackageImporter(self.config.app.data_dir)
-        result = importer.import_package(source_dir).as_dict()
+        result = importer.import_package(
+            source_dir,
+            affect_mapping=affect_mapping,
+        ).as_dict()
         self._events.publish(EventType.AVATAR_PACKAGE_IMPORTED, result)
         return result
 
@@ -575,6 +588,7 @@ class CompanionRuntime:
         due_at: str = "",
         remind_at: str = "",
         recurrence: str = "none",
+        kind: str = "task",
         source_turn_id: str = "",
         workspace_scope_key: str = "global",
     ) -> dict[str, object]:
@@ -585,6 +599,7 @@ class CompanionRuntime:
                 due_at=due_at,
                 remind_at=remind_at,
                 recurrence=recurrence,  # type: ignore[arg-type]
+                kind=kind,  # type: ignore[arg-type]
                 source_turn_id=source_turn_id,
                 workspace_scope_key=workspace_scope_key,
             )
@@ -600,7 +615,7 @@ class CompanionRuntime:
         commitment_id: str,
         changes: dict[str, object],
     ) -> dict[str, object]:
-        allowed = {"title", "notes", "due_at", "remind_at", "recurrence"}
+        allowed = {"title", "notes", "due_at", "remind_at", "recurrence", "kind"}
         if set(changes) - allowed:
             raise ValueError("unknown_commitment_field")
         with self._service_graph_lock:
@@ -661,6 +676,30 @@ class CompanionRuntime:
             permission_mode=config.agent.permission_mode,
             execution_profile_id=config.ai.execution_profile_id,
         )
+        def recent_tasks(workspace_root: str) -> list[dict[str, object]]:
+            page = self._background_agent.task_history(
+                workspace_root=workspace_root,
+                page=1,
+                page_size=3,
+            )
+            raw_history = page.get("items")
+            history = raw_history if isinstance(raw_history, list) else []
+            selected = [
+                {
+                    "task_id": str(item.get("task_id") or ""),
+                    "goal": str(item.get("goal") or ""),
+                    "status": str(item.get("status") or ""),
+                    "updated_at": str(item.get("updated_at") or item.get("created_at") or ""),
+                }
+                for item in history
+                if isinstance(item, dict)
+                and same_workspace(
+                    str(item.get("workspace_root") or ""),
+                    workspace_root,
+                )
+            ]
+            return selected[:3]
+
         return {
             "active_profile_id": active.profile_id if active is not None else "",
             "profiles": [
@@ -668,9 +707,31 @@ class CompanionRuntime:
                     **item.to_dict(),
                     "active": active is not None and item.profile_id == active.profile_id,
                     "workspace_exists": Path(item.workspace_root).is_dir(),
+                    "recent_tasks": recent_tasks(item.workspace_root),
                 }
                 for item in profiles
             ],
+            "cli_options": [
+                {
+                    "label": definition.name,
+                    "value": definition.cli_id,
+                    "auth_modes": list(definition.auth_modes),
+                    "permission_modes": [
+                        item.mode for item in definition.permission_modes
+                    ],
+                }
+                for definition in cli_definitions()
+            ],
+            "execution_profile_options": [
+                {"label": profile.name, "value": profile.profile_id}
+                for profile in config.ai.profiles
+            ],
+            "defaults": {
+                "cli_id": config.agent.cli_id,
+                "auth_mode": config.agent.auth_mode,
+                "permission_mode": config.agent.permission_mode,
+                "execution_profile_id": config.ai.execution_profile_id,
+            },
         }
 
     def create_workspace_profile(

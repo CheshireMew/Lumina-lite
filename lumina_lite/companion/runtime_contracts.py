@@ -113,6 +113,7 @@ class ConversationRuntimePort(RuntimeConfigPort, Protocol):
         query: str,
         *,
         limit: int = 50,
+        filters: dict[str, str] | None = None,
     ) -> list[dict[str, object]]:
         ...
 
@@ -392,7 +393,11 @@ class AvatarRuntimePort(RuntimeConfigPort, Protocol):
     def preview_avatar_import(self, source_dir: str) -> dict[str, object]:
         ...
 
-    def import_avatar_package(self, source_dir: str) -> dict[str, object]:
+    def import_avatar_package(
+        self,
+        source_dir: str,
+        affect_mapping: dict[str, str] | None = None,
+    ) -> dict[str, object]:
         ...
 
     def play_avatar_motion(

@@ -16,27 +16,38 @@ from lumina_lite.memory.storage_boundaries import (
     ensure_payload_within_boundary,
     read_bounded_bytes,
 )
+from lumina_lite.storage_transaction import journal_replace
 
-CONTINUITY_SCHEMA_VERSION = 1
-CONTINUITY_HEADER_PREFIX = "<!-- lumina-continuity-v1\n"
+CONTINUITY_SCHEMA_VERSION = 2
+CONTINUITY_HEADER_PREFIX = "<!-- lumina-continuity-v2\n"
+LEGACY_CONTINUITY_HEADER_PREFIX = "<!-- lumina-continuity-v1\n"
 CONTINUITY_HEADER_SUFFIX = "\n-->"
 MAX_CONTINUITY_FILE_BYTES = 4 * MIB
 MAX_COMMITMENTS = 2_000
 MAX_REVIEWS = 260
+MAX_TIMELINE_ENTRIES = 1_000
 MAX_DELIVERIES = 1_000
 MAX_TITLE_CHARACTERS = 240
 MAX_NOTES_CHARACTERS = 8_000
 MAX_REVIEW_CHARACTERS = 24_000
 
-CommitmentStatus = Literal["active", "completed", "archived"]
-Recurrence = Literal["none", "daily", "weekly", "monthly"]
+CommitmentStatus = Literal["pending", "active", "completed", "archived"]
+CommitmentKind = Literal["task", "reminder", "anniversary"]
+Recurrence = Literal["none", "daily", "weekly", "monthly", "yearly"]
 DeliveryStatus = Literal[
     "staged",
     "enriched",
     "history_committed",
     "presented",
 ]
-DeliveryKind = Literal["reminder", "check_in", "weekly_review", "welcome_back"]
+DeliveryKind = Literal[
+    "reminder",
+    "check_in",
+    "morning_check_in",
+    "evening_check_in",
+    "weekly_review",
+    "welcome_back",
+]
 ReviewStatus = Literal["pending", "confirmed", "archived"]
 
 _DELIVERY_ORDER: dict[DeliveryStatus, int] = {
@@ -103,6 +114,10 @@ class ContinuitySettings:
     max_proactive_per_day: int = 2
     check_in_after_hours: int = 24
     welcome_back_after_hours: int = 8
+    morning_enabled: bool = False
+    morning_time: str = "09:00"
+    evening_enabled: bool = False
+    evening_time: str = "20:30"
     weekly_review_enabled: bool = True
     weekly_review_day: int = 6
     weekly_review_hour: int = 18
@@ -117,6 +132,16 @@ class ContinuitySettings:
             self,
             "quiet_end",
             _clock(self.quiet_end, field_name="quiet_end"),
+        )
+        object.__setattr__(
+            self,
+            "morning_time",
+            _clock(self.morning_time, field_name="morning_time"),
+        )
+        object.__setattr__(
+            self,
+            "evening_time",
+            _clock(self.evening_time, field_name="evening_time"),
         )
         if not 0 <= self.max_proactive_per_day <= 12:
             raise ValueError("invalid_max_proactive_per_day")
@@ -171,6 +196,7 @@ class Commitment:
     title: str
     notes: str = ""
     status: CommitmentStatus = "active"
+    kind: CommitmentKind = "task"
     due_at: str = ""
     remind_at: str = ""
     recurrence: Recurrence = "none"
@@ -207,9 +233,11 @@ class Commitment:
                 limit=MAX_NOTES_CHARACTERS,
             ),
         )
-        if self.status not in {"active", "completed", "archived"}:
+        if self.status not in {"pending", "active", "completed", "archived"}:
             raise ValueError("invalid_commitment_status")
-        if self.recurrence not in {"none", "daily", "weekly", "monthly"}:
+        if self.kind not in {"task", "reminder", "anniversary"}:
+            raise ValueError("invalid_commitment_kind")
+        if self.recurrence not in {"none", "daily", "weekly", "monthly", "yearly"}:
             raise ValueError("invalid_commitment_recurrence")
         for name in (
             "due_at",
@@ -304,6 +332,58 @@ class ContinuityReview:
 
 
 @dataclass(frozen=True, slots=True)
+class RelationshipTimelineEntry:
+    entry_id: str
+    occurred_at: str
+    title: str
+    content: str
+    source_kind: Literal["weekly_review"] = "weekly_review"
+    source_id: str = ""
+    created_at: str = ""
+
+    def __post_init__(self) -> None:
+        _bounded_text(self.entry_id, field_name="timeline_entry_id", limit=96, required=True)
+        parse_datetime(self.occurred_at, field_name="occurred_at", optional=False)
+        object.__setattr__(
+            self,
+            "title",
+            _bounded_text(
+                self.title,
+                field_name="timeline_title",
+                limit=MAX_TITLE_CHARACTERS,
+                required=True,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "content",
+            _bounded_text(
+                self.content,
+                field_name="timeline_content",
+                limit=MAX_REVIEW_CHARACTERS,
+                required=True,
+            ),
+        )
+        if self.source_kind != "weekly_review":
+            raise ValueError("invalid_timeline_source_kind")
+        _bounded_text(self.source_id, field_name="timeline_source_id", limit=160, required=True)
+        parse_datetime(self.created_at, field_name="created_at", optional=False)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            field_name: getattr(self, field_name)
+            for field_name in self.__dataclass_fields__
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> RelationshipTimelineEntry:
+        if not isinstance(value, dict):
+            raise ValueError("invalid_timeline_entry")
+        _require_exact_fields(value, cls)
+        return cls(**value)
+
+
+@dataclass(frozen=True, slots=True)
 class ContinuityDelivery:
     delivery_id: str
     kind: DeliveryKind
@@ -319,7 +399,14 @@ class ContinuityDelivery:
 
     def __post_init__(self) -> None:
         _bounded_text(self.delivery_id, field_name="delivery_id", limit=96, required=True)
-        if self.kind not in {"reminder", "check_in", "weekly_review", "welcome_back"}:
+        if self.kind not in {
+            "reminder",
+            "check_in",
+            "morning_check_in",
+            "evening_check_in",
+            "weekly_review",
+            "welcome_back",
+        }:
             raise ValueError("invalid_delivery_kind")
         _bounded_text(self.source_id, field_name="delivery_source_id", limit=160)
         if self.status not in _DELIVERY_ORDER:
@@ -356,12 +443,15 @@ class ContinuityState:
     settings: ContinuitySettings = field(default_factory=ContinuitySettings)
     commitments: tuple[Commitment, ...] = ()
     reviews: tuple[ContinuityReview, ...] = ()
+    timeline: tuple[RelationshipTimelineEntry, ...] = ()
     deliveries: tuple[ContinuityDelivery, ...] = ()
     last_interaction_at: str = ""
     last_proactive_at: str = ""
     proactive_day: str = ""
     proactive_count: int = 0
     last_weekly_review_period: str = ""
+    last_morning_day: str = ""
+    last_evening_day: str = ""
 
     def __post_init__(self) -> None:
         if type(self.revision) is not int or self.revision < 0:
@@ -370,10 +460,13 @@ class ContinuityState:
             raise ValueError("too_many_commitments")
         if len(self.reviews) > MAX_REVIEWS:
             raise ValueError("too_many_reviews")
+        if len(self.timeline) > MAX_TIMELINE_ENTRIES:
+            raise ValueError("too_many_timeline_entries")
         if len(self.deliveries) > MAX_DELIVERIES:
             raise ValueError("too_many_deliveries")
         _unique_ids((item.commitment_id for item in self.commitments), "commitment")
         _unique_ids((item.review_id for item in self.reviews), "review")
+        _unique_ids((item.entry_id for item in self.timeline), "timeline_entry")
         _unique_ids((item.delivery_id for item in self.deliveries), "delivery")
         parse_datetime(self.last_interaction_at, field_name="last_interaction_at")
         parse_datetime(self.last_proactive_at, field_name="last_proactive_at")
@@ -389,6 +482,13 @@ class ContinuityState:
             field_name="last_weekly_review_period",
             limit=32,
         )
+        for field_name in ("last_morning_day", "last_evening_day"):
+            day = getattr(self, field_name)
+            if day:
+                try:
+                    datetime.strptime(day, "%Y-%m-%d")
+                except ValueError as exc:
+                    raise ValueError(f"invalid_{field_name}") from exc
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -397,30 +497,38 @@ class ContinuityState:
             "settings": self.settings.to_dict(),
             "commitments": [item.to_dict() for item in self.commitments],
             "reviews": [item.to_dict() for item in self.reviews],
+            "timeline": [item.to_dict() for item in self.timeline],
             "deliveries": [item.to_dict() for item in self.deliveries],
             "last_interaction_at": self.last_interaction_at,
             "last_proactive_at": self.last_proactive_at,
             "proactive_day": self.proactive_day,
             "proactive_count": self.proactive_count,
             "last_weekly_review_period": self.last_weekly_review_period,
+            "last_morning_day": self.last_morning_day,
+            "last_evening_day": self.last_evening_day,
         }
 
     @classmethod
     def from_dict(cls, value: object) -> ContinuityState:
         if not isinstance(value, dict):
             raise ValueError("continuity_root_must_be_object")
+        if value.get("schema_version") == 1:
+            value = _migrate_v1_state(value)
         expected = {
             "schema_version",
             "revision",
             "settings",
             "commitments",
             "reviews",
+            "timeline",
             "deliveries",
             "last_interaction_at",
             "last_proactive_at",
             "proactive_day",
             "proactive_count",
             "last_weekly_review_period",
+            "last_morning_day",
+            "last_evening_day",
         }
         if set(value) != expected:
             raise ValueError("invalid_continuity_fields")
@@ -428,20 +536,29 @@ class ContinuityState:
             raise ValueError("unsupported_continuity_schema")
         commitments = value.get("commitments")
         reviews = value.get("reviews")
+        timeline = value.get("timeline")
         deliveries = value.get("deliveries")
-        if not isinstance(commitments, list) or not isinstance(reviews, list) or not isinstance(deliveries, list):
+        if (
+            not isinstance(commitments, list)
+            or not isinstance(reviews, list)
+            or not isinstance(timeline, list)
+            or not isinstance(deliveries, list)
+        ):
             raise ValueError("invalid_continuity_collections")
         return cls(
             revision=value["revision"],
             settings=ContinuitySettings.from_dict(value["settings"]),
             commitments=tuple(Commitment.from_dict(item) for item in commitments),
             reviews=tuple(ContinuityReview.from_dict(item) for item in reviews),
+            timeline=tuple(RelationshipTimelineEntry.from_dict(item) for item in timeline),
             deliveries=tuple(ContinuityDelivery.from_dict(item) for item in deliveries),
             last_interaction_at=str(value.get("last_interaction_at") or ""),
             last_proactive_at=str(value.get("last_proactive_at") or ""),
             proactive_day=str(value.get("proactive_day") or ""),
             proactive_count=value.get("proactive_count"),
             last_weekly_review_period=str(value.get("last_weekly_review_period") or ""),
+            last_morning_day=str(value.get("last_morning_day") or ""),
+            last_evening_day=str(value.get("last_evening_day") or ""),
         )
 
 
@@ -465,11 +582,21 @@ class ContinuityStore:
                 ).decode("utf-8")
             except (OSError, UnicodeDecodeError, StorageBoundaryError) as exc:
                 raise ValueError("continuity_source_unreadable") from exc
-            start = source.find(CONTINUITY_HEADER_PREFIX)
-            end = source.find(CONTINUITY_HEADER_SUFFIX, start + len(CONTINUITY_HEADER_PREFIX))
-            if start != 0 or end < 0:
+            prefix = next(
+                (
+                    candidate
+                    for candidate in (
+                        CONTINUITY_HEADER_PREFIX,
+                        LEGACY_CONTINUITY_HEADER_PREFIX,
+                    )
+                    if source.startswith(candidate)
+                ),
+                "",
+            )
+            end = source.find(CONTINUITY_HEADER_SUFFIX, len(prefix))
+            if not prefix or end < 0:
                 raise ValueError("continuity_header_missing")
-            raw = source[len(CONTINUITY_HEADER_PREFIX) : end]
+            raw = source[len(prefix) : end]
             try:
                 payload = strict_json_loads(raw)
             except JsonDocumentError as exc:
@@ -493,24 +620,33 @@ class ContinuityStore:
             payload,
             max_bytes=MAX_CONTINUITY_FILE_BYTES,
         )
+        journal_replace(
+            self.path,
+            reader=lambda path: read_bounded_bytes(
+                path,
+                max_bytes=MAX_CONTINUITY_FILE_BYTES,
+            ),
+        )
         atomic_write_text(self.path, source)
 
 
 class ContinuityService:
     def __init__(self, store: ContinuityStore) -> None:
         self.store = store
+        self._lock = threading.RLock()
 
     def snapshot(self) -> dict[str, object]:
         return self.store.read().to_dict()
 
     def update_settings(self, **changes: object) -> ContinuitySettings:
-        state = self.store.read()
-        unknown = set(changes) - set(ContinuitySettings.__dataclass_fields__)
-        if unknown:
-            raise ValueError("unknown_continuity_setting")
-        settings = replace(state.settings, **changes)
-        self.store.save(replace(state, settings=settings), expected_revision=state.revision)
-        return settings
+        with self._lock:
+            state = self.store.read()
+            unknown = set(changes) - set(ContinuitySettings.__dataclass_fields__)
+            if unknown:
+                raise ValueError("unknown_continuity_setting")
+            settings = replace(state.settings, **changes)
+            self.store.save(replace(state, settings=settings), expected_revision=state.revision)
+            return settings
 
     def create_commitment(
         self,
@@ -520,6 +656,8 @@ class ContinuityService:
         due_at: str = "",
         remind_at: str = "",
         recurrence: Recurrence = "none",
+        status: CommitmentStatus = "active",
+        kind: CommitmentKind = "task",
         source_turn_id: str = "",
         workspace_scope_key: str = "global",
         now: datetime | None = None,
@@ -530,6 +668,8 @@ class ContinuityService:
             commitment_id=f"commitment_{uuid4().hex[:16]}",
             title=title,
             notes=notes,
+            status=status,
+            kind=kind,
             due_at=(iso_utc(parse_datetime(due_at, field_name="due_at", optional=False)) if due_at else ""),
             remind_at=(iso_utc(parse_datetime(remind_at, field_name="remind_at", optional=False)) if remind_at else ""),
             recurrence=recurrence,
@@ -538,11 +678,12 @@ class ContinuityService:
             created_at=timestamp,
             updated_at=timestamp,
         )
-        state = self.store.read()
-        self.store.save(
-            replace(state, commitments=(*state.commitments, commitment)),
-            expected_revision=state.revision,
-        )
+        with self._lock:
+            state = self.store.read()
+            self.store.save(
+                replace(state, commitments=(*state.commitments, commitment)),
+                expected_revision=state.revision,
+            )
         return commitment
 
     def update_commitment(
@@ -554,22 +695,25 @@ class ContinuityService:
         due_at: str | None = None,
         remind_at: str | None = None,
         recurrence: Recurrence | None = None,
+        kind: CommitmentKind | None = None,
         now: datetime | None = None,
     ) -> Commitment:
-        state = self.store.read()
-        current = _find_commitment(state, commitment_id)
-        timestamp = iso_utc(now)
-        updated = replace(
-            current,
-            title=current.title if title is None else title,
-            notes=current.notes if notes is None else notes,
-            due_at=current.due_at if due_at is None else _normalized_optional_datetime(due_at, "due_at"),
-            remind_at=current.remind_at if remind_at is None else _normalized_optional_datetime(remind_at, "remind_at"),
-            recurrence=current.recurrence if recurrence is None else recurrence,
-            updated_at=timestamp,
-        )
-        self._replace_commitment(state, updated)
-        return updated
+        with self._lock:
+            state = self.store.read()
+            current = _find_commitment(state, commitment_id)
+            timestamp = iso_utc(now)
+            updated = replace(
+                current,
+                title=current.title if title is None else title,
+                notes=current.notes if notes is None else notes,
+                due_at=current.due_at if due_at is None else _normalized_optional_datetime(due_at, "due_at"),
+                remind_at=current.remind_at if remind_at is None else _normalized_optional_datetime(remind_at, "remind_at"),
+                recurrence=current.recurrence if recurrence is None else recurrence,
+                kind=current.kind if kind is None else kind,
+                updated_at=timestamp,
+            )
+            self._replace_commitment(state, updated)
+            return updated
 
     def set_commitment_status(
         self,
@@ -578,17 +722,18 @@ class ContinuityService:
         *,
         now: datetime | None = None,
     ) -> Commitment:
-        state = self.store.read()
-        current = _find_commitment(state, commitment_id)
-        timestamp = iso_utc(now)
-        updated = replace(
-            current,
-            status=status,
-            completed_at=(timestamp if status == "completed" else ""),
-            updated_at=timestamp,
-        )
-        self._replace_commitment(state, updated)
-        return updated
+        with self._lock:
+            state = self.store.read()
+            current = _find_commitment(state, commitment_id)
+            timestamp = iso_utc(now)
+            updated = replace(
+                current,
+                status=status,
+                completed_at=(timestamp if status == "completed" else ""),
+                updated_at=timestamp,
+            )
+            self._replace_commitment(state, updated)
+            return updated
 
     def commitments(self, *, include_archived: bool = False) -> list[dict[str, object]]:
         values = [
@@ -605,12 +750,22 @@ class ContinuityService:
             ),
         )
 
-    def record_interaction(self, *, now: datetime | None = None) -> None:
-        state = self.store.read()
-        self.store.save(
-            replace(state, last_interaction_at=iso_utc(now)),
-            expected_revision=state.revision,
-        )
+    def record_interaction(
+        self,
+        *,
+        now: datetime | None = None,
+    ) -> ContinuityDelivery | None:
+        """Record a real user return and atomically stage its welcome, if due."""
+
+        moment = now or utc_now()
+        with self._lock:
+            state = self.store.read()
+            delivery, next_state = _welcome_back_transition(state, moment)
+            self.store.save(
+                replace(next_state, last_interaction_at=iso_utc(moment)),
+                expected_revision=state.revision,
+            )
+            return delivery
 
     def collect_due_deliveries(
         self,
@@ -621,97 +776,116 @@ class ContinuityService:
         moment = now or utc_now()
         if moment.tzinfo is None or moment.utcoffset() is None:
             raise ValueError("timezone_aware_datetime_required")
-        state = self.store.read()
-        settings = state.settings
-        if not settings.proactive_enabled or settings.is_quiet(moment):
-            return ()
-        local_day = moment.astimezone().date().isoformat()
-        count = state.proactive_count if state.proactive_day == local_day else 0
-        available = max(0, settings.max_proactive_per_day - count)
-        if not available:
-            return ()
-        deliveries: list[ContinuityDelivery] = []
-        commitments = list(state.commitments)
-        for index, item in enumerate(commitments):
-            if len(deliveries) >= available or item.status != "active":
-                continue
-            notify_at = item.notification_time()
-            if notify_at is None or notify_at > moment:
-                continue
-            last_notified = parse_datetime(
-                item.last_notified_at,
-                field_name="last_notified_at",
-            )
-            if last_notified is not None and last_notified >= notify_at:
-                continue
-            delivery = _new_delivery(
-                "reminder",
-                source_id=item.commitment_id,
-                facts={
-                    "title": item.title,
-                    "notes": item.notes,
-                    "due_at": item.due_at,
-                    "remind_at": item.remind_at,
-                    "recurrence": item.recurrence,
-                    "source_turn_id": item.source_turn_id,
-                },
-                now=moment,
-            )
-            deliveries.append(delivery)
-            next_due = _advance_schedule(item.due_at, item.recurrence, moment)
-            next_reminder = _advance_schedule(
-                item.remind_at,
-                item.recurrence,
-                moment,
-            )
-            commitments[index] = replace(
-                item,
-                last_notified_at=iso_utc(moment),
-                due_at=next_due,
-                remind_at=next_reminder,
-                updated_at=iso_utc(moment),
-            )
-        if len(deliveries) < available and settings.weekly_review_enabled:
-            period = _weekly_period(moment)
-            local = moment.astimezone()
-            if (
-                local.weekday() == settings.weekly_review_day
-                and local.hour >= settings.weekly_review_hour
-                and state.last_weekly_review_period != period
-            ):
-                deliveries.append(
-                    _new_delivery(
-                        "weekly_review",
-                        source_id=period,
-                        facts=dict(weekly_facts or {"period": period}),
-                        now=moment,
-                    )
+        with self._lock:
+            state = self.store.read()
+            settings = state.settings
+            if not settings.proactive_enabled or settings.is_quiet(moment):
+                return ()
+            local_day = moment.astimezone().date().isoformat()
+            count = state.proactive_count if state.proactive_day == local_day else 0
+            available = max(0, settings.max_proactive_per_day - count)
+            if not available:
+                return ()
+            deliveries: list[ContinuityDelivery] = []
+            commitments = list(state.commitments)
+            for index, item in enumerate(commitments):
+                if len(deliveries) >= available or item.status != "active":
+                    continue
+                notify_at = item.notification_time()
+                if notify_at is None or notify_at > moment:
+                    continue
+                last_notified = parse_datetime(
+                    item.last_notified_at,
+                    field_name="last_notified_at",
                 )
-                state = replace(state, last_weekly_review_period=period)
-        if len(deliveries) < available and _check_in_due(state, moment):
-            deliveries.append(
-                _new_delivery(
-                    "check_in",
-                    source_id=iso_utc(moment),
+                if last_notified is not None and last_notified >= notify_at:
+                    continue
+                delivery = _new_delivery(
+                    "reminder",
+                    source_id=item.commitment_id,
                     facts={
-                        "last_interaction_at": state.last_interaction_at,
-                        "hours_since_interaction": _hours_since(state.last_interaction_at, moment),
+                        "title": item.title,
+                        "notes": item.notes,
+                        "kind": item.kind,
+                        "due_at": item.due_at,
+                        "remind_at": item.remind_at,
+                        "recurrence": item.recurrence,
+                        "source_turn_id": item.source_turn_id,
                     },
                     now=moment,
                 )
+                deliveries.append(delivery)
+                next_due = _advance_schedule(item.due_at, item.recurrence, moment)
+                next_reminder = _advance_schedule(
+                    item.remind_at,
+                    item.recurrence,
+                    moment,
+                )
+                commitments[index] = replace(
+                    item,
+                    last_notified_at=iso_utc(moment),
+                    due_at=next_due,
+                    remind_at=next_reminder,
+                    updated_at=iso_utc(moment),
+                )
+            if len(deliveries) < available and settings.weekly_review_enabled:
+                period = _weekly_period(moment)
+                local = moment.astimezone()
+                if (
+                    local.weekday() == settings.weekly_review_day
+                    and local.hour >= settings.weekly_review_hour
+                    and state.last_weekly_review_period != period
+                ):
+                    deliveries.append(
+                        _new_delivery(
+                            "weekly_review",
+                            source_id=period,
+                            facts=dict(weekly_facts or {"period": period}),
+                            now=moment,
+                        )
+                    )
+                    state = replace(state, last_weekly_review_period=period)
+            for kind, marker_field in (
+                ("morning_check_in", "last_morning_day"),
+                ("evening_check_in", "last_evening_day"),
+            ):
+                if len(deliveries) >= available:
+                    break
+                if not _daily_moment_due(state, moment, kind):
+                    continue
+                deliveries.append(
+                    _new_delivery(
+                        kind,
+                        source_id=f"{kind}:{local_day}",
+                        facts={"local_day": local_day, "local_time": moment.astimezone().isoformat()},
+                        now=moment,
+                    )
+                )
+                state = replace(state, **{marker_field: local_day})
+            if not deliveries and _check_in_due(state, moment):
+                deliveries.append(
+                    _new_delivery(
+                        "check_in",
+                        source_id=iso_utc(moment),
+                        facts={
+                            "last_interaction_at": state.last_interaction_at,
+                            "hours_since_interaction": _hours_since(state.last_interaction_at, moment),
+                        },
+                        now=moment,
+                    )
+                )
+            if not deliveries:
+                return ()
+            next_state = replace(
+                state,
+                commitments=tuple(commitments),
+                deliveries=_bounded_deliveries((*state.deliveries, *deliveries)),
+                last_proactive_at=iso_utc(moment),
+                proactive_day=local_day,
+                proactive_count=count + len(deliveries),
             )
-        if not deliveries:
-            return ()
-        next_state = replace(
-            state,
-            commitments=tuple(commitments),
-            deliveries=_bounded_deliveries((*state.deliveries, *deliveries)),
-            last_proactive_at=iso_utc(moment),
-            proactive_day=local_day,
-            proactive_count=count + len(deliveries),
-        )
-        self.store.save(next_state, expected_revision=state.revision)
-        return tuple(deliveries)
+            self.store.save(next_state, expected_revision=state.revision)
+            return tuple(deliveries)
 
     def stage_welcome_back(
         self,
@@ -719,52 +893,13 @@ class ContinuityService:
         now: datetime | None = None,
     ) -> ContinuityDelivery | None:
         moment = now or utc_now()
-        state = self.store.read()
-        settings = state.settings
-        if (
-            not settings.proactive_enabled
-            or settings.is_quiet(moment)
-            or not state.last_interaction_at
-        ):
-            return None
-        hours = _hours_since(state.last_interaction_at, moment)
-        if hours < settings.welcome_back_after_hours:
-            return None
-        local_day = moment.astimezone().date().isoformat()
-        count = state.proactive_count if state.proactive_day == local_day else 0
-        if count >= settings.max_proactive_per_day:
-            return None
-        existing = next(
-            (
-                item
-                for item in reversed(state.deliveries)
-                if item.kind == "welcome_back"
-                and item.created_at > state.last_interaction_at
-            ),
-            None,
-        )
-        if existing is not None:
-            return None
-        delivery = _new_delivery(
-            "welcome_back",
-            source_id=state.last_interaction_at,
-            facts={
-                "last_interaction_at": state.last_interaction_at,
-                "hours_since_interaction": hours,
-            },
-            now=moment,
-        )
-        self.store.save(
-            replace(
-                state,
-                deliveries=_bounded_deliveries((*state.deliveries, delivery)),
-                last_proactive_at=iso_utc(moment),
-                proactive_day=local_day,
-                proactive_count=count + 1,
-            ),
-            expected_revision=state.revision,
-        )
-        return delivery
+        with self._lock:
+            state = self.store.read()
+            delivery, next_state = _welcome_back_transition(state, moment)
+            if delivery is None:
+                return None
+            self.store.save(next_state, expected_revision=state.revision)
+            return delivery
 
     def pending_deliveries(self) -> tuple[ContinuityDelivery, ...]:
         return tuple(
@@ -781,20 +916,21 @@ class ContinuityService:
         affect: str,
         now: datetime | None = None,
     ) -> ContinuityDelivery:
-        state = self.store.read()
-        current = _find_delivery(state, delivery_id)
-        if _DELIVERY_ORDER[current.status] >= _DELIVERY_ORDER["enriched"]:
-            return current
-        updated = replace(
-            current,
-            status="enriched",
-            speech=speech,
-            affect=affect,
-            updated_at=iso_utc(now),
-            error="",
-        )
-        self._replace_delivery(state, updated)
-        return updated
+        with self._lock:
+            state = self.store.read()
+            current = _find_delivery(state, delivery_id)
+            if _DELIVERY_ORDER[current.status] >= _DELIVERY_ORDER["enriched"]:
+                return current
+            updated = replace(
+                current,
+                status="enriched",
+                speech=speech,
+                affect=affect,
+                updated_at=iso_utc(now),
+                error="",
+            )
+            self._replace_delivery(state, updated)
+            return updated
 
     def advance_delivery(
         self,
@@ -805,19 +941,20 @@ class ContinuityService:
         error: str = "",
         now: datetime | None = None,
     ) -> ContinuityDelivery:
-        state = self.store.read()
-        current = _find_delivery(state, delivery_id)
-        if _DELIVERY_ORDER[status] < _DELIVERY_ORDER[current.status]:
-            return current
-        updated = replace(
-            current,
-            status=status,
-            history_turn_id=history_turn_id or current.history_turn_id,
-            error=error,
-            updated_at=iso_utc(now),
-        )
-        self._replace_delivery(state, updated)
-        return updated
+        with self._lock:
+            state = self.store.read()
+            current = _find_delivery(state, delivery_id)
+            if _DELIVERY_ORDER[status] < _DELIVERY_ORDER[current.status]:
+                return current
+            updated = replace(
+                current,
+                status=status,
+                history_turn_id=history_turn_id or current.history_turn_id,
+                error=error,
+                updated_at=iso_utc(now),
+            )
+            self._replace_delivery(state, updated)
+            return updated
 
     def create_review_from_delivery(
         self,
@@ -827,42 +964,62 @@ class ContinuityService:
         source_turn_ids: tuple[str, ...],
         now: datetime | None = None,
     ) -> ContinuityReview:
-        state = self.store.read()
-        delivery = _find_delivery(state, delivery_id)
-        if delivery.kind != "weekly_review":
-            raise ValueError("delivery_is_not_weekly_review")
-        existing = next(
-            (item for item in state.reviews if item.review_id == f"review_{delivery.source_id}"),
-            None,
-        )
-        if existing is not None:
-            return existing
-        moment = now or utc_now()
-        start, end = _period_bounds(moment)
-        review = ContinuityReview(
-            review_id=f"review_{delivery.source_id}",
-            period_start=iso_utc(start),
-            period_end=iso_utc(end),
-            content=content,
-            source_turn_ids=source_turn_ids,
-            created_at=iso_utc(moment),
-            updated_at=iso_utc(moment),
-        )
-        self.store.save(
-            replace(state, reviews=_bounded_reviews((*state.reviews, review))),
-            expected_revision=state.revision,
-        )
-        return review
+        with self._lock:
+            state = self.store.read()
+            delivery = _find_delivery(state, delivery_id)
+            if delivery.kind != "weekly_review":
+                raise ValueError("delivery_is_not_weekly_review")
+            existing = next(
+                (item for item in state.reviews if item.review_id == f"review_{delivery.source_id}"),
+                None,
+            )
+            if existing is not None:
+                return existing
+            moment = now or utc_now()
+            start, end = _period_bounds(moment)
+            review = ContinuityReview(
+                review_id=f"review_{delivery.source_id}",
+                period_start=iso_utc(start),
+                period_end=iso_utc(end),
+                content=content,
+                source_turn_ids=source_turn_ids,
+                created_at=iso_utc(moment),
+                updated_at=iso_utc(moment),
+            )
+            self.store.save(
+                replace(state, reviews=_bounded_reviews((*state.reviews, review))),
+                expected_revision=state.revision,
+            )
+            return review
 
     def set_review_status(self, review_id: str, status: ReviewStatus) -> ContinuityReview:
-        state = self.store.read()
-        current = next((item for item in state.reviews if item.review_id == review_id), None)
-        if current is None:
-            raise ValueError("unknown_review")
-        updated = replace(current, status=status, updated_at=iso_utc())
-        reviews = tuple(updated if item.review_id == review_id else item for item in state.reviews)
-        self.store.save(replace(state, reviews=reviews), expected_revision=state.revision)
-        return updated
+        with self._lock:
+            state = self.store.read()
+            current = next((item for item in state.reviews if item.review_id == review_id), None)
+            if current is None:
+                raise ValueError("unknown_review")
+            updated = replace(current, status=status, updated_at=iso_utc())
+            reviews = tuple(updated if item.review_id == review_id else item for item in state.reviews)
+            timeline = state.timeline
+            if status == "confirmed" and not any(
+                item.source_kind == "weekly_review" and item.source_id == review_id
+                for item in timeline
+            ):
+                timeline = _bounded_timeline(
+                    (*timeline, RelationshipTimelineEntry(
+                        entry_id=f"timeline_{review_id}",
+                        occurred_at=current.period_end,
+                        title=f"周回顾 · {current.period_start[:10]}–{current.period_end[:10]}",
+                        content=current.content,
+                        source_id=review_id,
+                        created_at=iso_utc(),
+                    ))
+                )
+            self.store.save(
+                replace(state, reviews=reviews, timeline=timeline),
+                expected_revision=state.revision,
+            )
+            return updated
 
     def _replace_commitment(self, state: ContinuityState, updated: Commitment) -> None:
         commitments = tuple(
@@ -934,6 +1091,83 @@ def _check_in_due(state: ContinuityState, now: datetime) -> bool:
     return proactive is None or now - proactive >= threshold
 
 
+def _daily_moment_due(
+    state: ContinuityState,
+    now: datetime,
+    kind: Literal["morning_check_in", "evening_check_in"],
+) -> bool:
+    settings = state.settings
+    local = now.astimezone()
+    local_day = local.date().isoformat()
+    if kind == "morning_check_in":
+        enabled = settings.morning_enabled
+        scheduled = time.fromisoformat(settings.morning_time)
+        previous_day = state.last_morning_day
+        evening = time.fromisoformat(settings.evening_time)
+        if (
+            settings.evening_enabled
+            and scheduled < evening
+            and local.time().replace(second=0, microsecond=0) >= evening
+        ):
+            return False
+    else:
+        enabled = settings.evening_enabled
+        scheduled = time.fromisoformat(settings.evening_time)
+        previous_day = state.last_evening_day
+    return bool(
+        enabled
+        and previous_day != local_day
+        and local.time().replace(second=0, microsecond=0) >= scheduled
+    )
+
+
+def _welcome_back_transition(
+    state: ContinuityState,
+    moment: datetime,
+) -> tuple[ContinuityDelivery | None, ContinuityState]:
+    settings = state.settings
+    if (
+        not settings.proactive_enabled
+        or settings.is_quiet(moment)
+        or not state.last_interaction_at
+    ):
+        return None, state
+    hours = _hours_since(state.last_interaction_at, moment)
+    if hours < settings.welcome_back_after_hours:
+        return None, state
+    local_day = moment.astimezone().date().isoformat()
+    count = state.proactive_count if state.proactive_day == local_day else 0
+    if count >= settings.max_proactive_per_day:
+        return None, state
+    existing = next(
+        (
+            item
+            for item in reversed(state.deliveries)
+            if item.kind == "welcome_back"
+            and item.source_id == state.last_interaction_at
+        ),
+        None,
+    )
+    if existing is not None:
+        return None, state
+    delivery = _new_delivery(
+        "welcome_back",
+        source_id=state.last_interaction_at,
+        facts={
+            "last_interaction_at": state.last_interaction_at,
+            "hours_since_interaction": hours,
+        },
+        now=moment,
+    )
+    return delivery, replace(
+        state,
+        deliveries=_bounded_deliveries((*state.deliveries, delivery)),
+        last_proactive_at=iso_utc(moment),
+        proactive_day=local_day,
+        proactive_count=count + 1,
+    )
+
+
 def _hours_since(value: str, now: datetime) -> int:
     previous = parse_datetime(value, field_name="last_interaction_at")
     if previous is None:
@@ -976,6 +1210,15 @@ def _next_recurrence(value: datetime, recurrence: Recurrence) -> datetime:
             except ValueError:
                 day -= 1
         return value.replace(year=year, month=month, day=day)
+    if recurrence == "yearly":
+        year = value.year + 1
+        day = value.day
+        while day > 28:
+            try:
+                return value.replace(year=year, day=day)
+            except ValueError:
+                day -= 1
+        return value.replace(year=year, day=day)
     return value
 
 
@@ -1011,6 +1254,53 @@ def _bounded_reviews(values: tuple[ContinuityReview, ...]) -> tuple[ContinuityRe
     return values[-MAX_REVIEWS:]
 
 
+def _bounded_timeline(
+    values: tuple[RelationshipTimelineEntry, ...],
+) -> tuple[RelationshipTimelineEntry, ...]:
+    return values[-MAX_TIMELINE_ENTRIES:]
+
+
+def _migrate_v1_state(value: dict[str, Any]) -> dict[str, Any]:
+    legacy_expected = {
+        "schema_version",
+        "revision",
+        "settings",
+        "commitments",
+        "reviews",
+        "deliveries",
+        "last_interaction_at",
+        "last_proactive_at",
+        "proactive_day",
+        "proactive_count",
+        "last_weekly_review_period",
+    }
+    if set(value) != legacy_expected:
+        raise ValueError("invalid_continuity_fields")
+    settings = dict(value.get("settings") or {})
+    settings.update(
+        {
+            "morning_enabled": False,
+            "morning_time": "09:00",
+            "evening_enabled": False,
+            "evening_time": "20:30",
+        }
+    )
+    commitments: list[dict[str, Any]] = []
+    for raw in value.get("commitments") or []:
+        if not isinstance(raw, dict):
+            raise ValueError("invalid_commitment")
+        commitments.append({**raw, "kind": "task"})
+    return {
+        **value,
+        "schema_version": CONTINUITY_SCHEMA_VERSION,
+        "settings": settings,
+        "commitments": commitments,
+        "timeline": [],
+        "last_morning_day": "",
+        "last_evening_day": "",
+    }
+
+
 def _unique_ids(values: Any, kind: str) -> None:
     seen: set[str] = set()
     for value in values:
@@ -1042,6 +1332,8 @@ def _render_continuity(state: ContinuityState) -> str:
         f"- 主动陪伴: {'开启' if state.settings.proactive_enabled else '关闭'}",
         f"- 安静时间: {state.settings.quiet_start}–{state.settings.quiet_end}",
         f"- 每日主动消息上限: {state.settings.max_proactive_per_day}",
+        f"- 早间问候: {'开启' if state.settings.morning_enabled else '关闭'} · {state.settings.morning_time}",
+        f"- 晚间问候: {'开启' if state.settings.evening_enabled else '关闭'} · {state.settings.evening_time}",
         "",
         "## Commitments",
         "",
@@ -1061,6 +1353,19 @@ def _render_continuity(state: ContinuityState) -> str:
             lines.extend(
                 (
                     f"### {item.review_id} · {item.status}",
+                    "",
+                    item.content,
+                    "",
+                )
+            )
+    else:
+        lines.append("- 暂无")
+    lines.extend(("", "## Relationship Timeline", ""))
+    if state.timeline:
+        for item in reversed(state.timeline):
+            lines.extend(
+                (
+                    f"### {item.title}",
                     "",
                     item.content,
                     "",

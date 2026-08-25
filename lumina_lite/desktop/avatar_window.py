@@ -4,9 +4,9 @@ from collections.abc import Callable
 
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QMouseEvent, QPainter, QPaintEvent, QPixmap
-from PySide6.QtWidgets import QLabel, QMenu, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QInputDialog, QLabel, QMenu, QVBoxLayout, QWidget
 
-from lumina_lite.contracts.events import RuntimeEvent
+from lumina_lite.contracts.events import EventType, RuntimeEvent
 from lumina_lite.desktop.avatar_frame_view import AvatarFrameView
 from lumina_lite.desktop.avatar_playback import AvatarPlaybackController
 from lumina_lite.desktop.i18n import translator
@@ -22,6 +22,9 @@ class AvatarWindow(QWidget):
         on_double_click: Callable[[], None] | None = None,
         on_toggle_voice: Callable[[], None] | None = None,
         on_stop_speech: Callable[[], None] | None = None,
+        on_send_message: Callable[[str], bool] | None = None,
+        on_open_tasks: Callable[[], None] | None = None,
+        on_answer_permission: Callable[[str], None] | None = None,
         playback: AvatarPlaybackController | None = None,
         display_name: str = "Avatar",
         language: str = "zh-CN",
@@ -38,6 +41,10 @@ class AvatarWindow(QWidget):
         self._on_double_click = on_double_click
         self._on_toggle_voice = on_toggle_voice
         self._on_stop_speech = on_stop_speech
+        self._on_send_message = on_send_message
+        self._on_open_tasks = on_open_tasks
+        self._on_answer_permission = on_answer_permission
+        self._permission_pending = False
         self._i18n = translator(language)
 
         self._frame_view = AvatarFrameView(
@@ -70,6 +77,8 @@ class AvatarWindow(QWidget):
 
     def handle_event(self, event: RuntimeEvent) -> None:
         self._playback.handle_event(event)
+        if event.type is EventType.AGENT_CLI_PERMISSION_REQUIRED:
+            self._permission_pending = True
 
     def post_event(self, event: RuntimeEvent) -> None:
         self._playback.post_event(event)
@@ -145,6 +154,22 @@ class AvatarWindow(QWidget):
         open_chat = QAction(self._i18n.t("tray.open_chat"), menu)
         open_chat.triggered.connect(self._on_double_click or (lambda: None))
         menu.addAction(open_chat)
+        if self._on_send_message is not None:
+            reply = QAction(self._i18n.t("avatar.quick.reply"), menu)
+            reply.triggered.connect(self._prompt_quick_reply)
+            menu.addAction(reply)
+        if self._on_open_tasks is not None:
+            tasks = QAction(self._i18n.t("avatar.quick.open_tasks"), menu)
+            tasks.triggered.connect(self._on_open_tasks)
+            menu.addAction(tasks)
+        if self._permission_pending and self._on_answer_permission is not None:
+            menu.addSeparator()
+            allow = QAction(self._i18n.t("avatar.quick.permission_yes"), menu)
+            allow.triggered.connect(lambda: self._answer_permission("yes"))
+            menu.addAction(allow)
+            deny = QAction(self._i18n.t("avatar.quick.permission_no"), menu)
+            deny.triggered.connect(lambda: self._answer_permission("no"))
+            menu.addAction(deny)
         if self._on_toggle_voice is not None:
             voice = QAction(self._i18n.t("avatar.quick.toggle_voice"), menu)
             voice.triggered.connect(self._on_toggle_voice)
@@ -154,6 +179,24 @@ class AvatarWindow(QWidget):
             stop.triggered.connect(self._on_stop_speech)
             menu.addAction(stop)
         menu.exec(event.globalPos())
+
+    def _prompt_quick_reply(self) -> None:
+        if self._on_send_message is None:
+            return
+        text, accepted = QInputDialog.getMultiLineText(
+            self,
+            self._i18n.t("avatar.quick.reply"),
+            self._i18n.t("avatar.quick.reply_prompt"),
+        )
+        if accepted and str(text or "").strip():
+            self._on_send_message(str(text).strip())
+
+    def _answer_permission(self, value: str) -> None:
+        callback = self._on_answer_permission
+        if callback is None:
+            return
+        self._permission_pending = False
+        callback(value)
 
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)

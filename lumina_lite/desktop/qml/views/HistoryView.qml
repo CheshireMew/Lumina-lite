@@ -26,22 +26,41 @@ OverlayShell {
                         Layout.fillWidth: true
                         placeholderText: I18n.tr("history.search.placeholder")
                         selectByMouse: true
-                        onAccepted: bridge.conversation.searchHistory(text)
+                        onAccepted: root.runSearch()
                     }
                     PrimaryButton {
                         text: I18n.tr("history.search.action")
                         glyph: "\uE721"
-                        onClicked: bridge.conversation.searchHistory(searchField.text)
+                        onClicked: root.runSearch()
                     }
                     PrimaryButton {
-                        visible: searchField.text.length > 0
+                        visible: bridge.conversation.historySearchActive
                         text: I18n.tr("history.search.clear")
                         subtle: true
                         onClicked: {
                             searchField.clear()
-                            bridge.conversation.searchHistory("")
+                            dateFrom.clear(); dateTo.clear(); kindFilter.currentIndex=0; workspaceFilter.currentIndex=0
+                            bridge.conversation.searchHistoryFiltered("", {})
                         }
                     }
+                }
+                RowLayout {
+                    Layout.fillWidth:true
+                    spacing:10
+                    TextField { id:dateFrom; Layout.fillWidth:true; placeholderText:I18n.tr("history.filter.date_from") }
+                    TextField { id:dateTo; Layout.fillWidth:true; placeholderText:I18n.tr("history.filter.date_to") }
+                    ComboBox {
+                        id:kindFilter
+                        Layout.preferredWidth:150
+                        textRole:"label"; valueRole:"value"
+                        model:[
+                            {"label":I18n.tr("history.filter.kind.all"),"value":"all"},
+                            {"label":I18n.tr("history.filter.kind.conversation"),"value":"conversation"},
+                            {"label":I18n.tr("history.filter.kind.memory"),"value":"memory"},
+                            {"label":I18n.tr("history.filter.kind.task"),"value":"task"}
+                        ]
+                    }
+                    ComboBox { id:workspaceFilter; Layout.preferredWidth:210; textRole:"label"; valueRole:"value"; model:bridge.conversation.historyWorkspaceOptions }
                 }
                 Item {
                     Layout.fillWidth: true
@@ -49,7 +68,7 @@ OverlayShell {
             GridView {
                 id: dates
                 anchors.fill: parent
-                visible: bridge.conversation.historySearchQuery.length === 0
+                visible: !bridge.conversation.historySearchActive
                 cellWidth: Math.max(170, width / Math.max(1, Math.floor(width / 190)))
                 cellHeight: 96
                 clip: true
@@ -121,4 +140,13 @@ OverlayShell {
             }
         }
     ]
+
+    function runSearch() {
+        bridge.conversation.searchHistoryFiltered(searchField.text, {
+            "date_from":dateFrom.text,
+            "date_to":dateTo.text,
+            "kind":kindFilter.currentValue || "all",
+            "workspace_root":workspaceFilter.currentValue || ""
+        })
+    }
 }

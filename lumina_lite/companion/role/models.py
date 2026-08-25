@@ -86,6 +86,15 @@ class MemoryIntentAction(str, Enum):
     CONFIRM = "confirm"
 
 
+class CommitmentIntentAction(str, Enum):
+    CREATE = "create"
+    UPDATE = "update"
+    CONFIRM = "confirm"
+    SNOOZE = "snooze"
+    COMPLETE = "complete"
+    ARCHIVE = "archive"
+
+
 @dataclass(frozen=True)
 class RoleEvidence:
     evidence_id: str
@@ -149,6 +158,32 @@ class MemoryIntent:
 
 
 @dataclass(frozen=True)
+class CommitmentIntent:
+    action: CommitmentIntentAction
+    commitment_id: str = ""
+    title: str = ""
+    notes: str = ""
+    due_at: str = ""
+    remind_at: str = ""
+    recurrence: str = ""
+    kind: str = ""
+    source_refs: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "action": self.action.value,
+            "commitment_id": self.commitment_id,
+            "title": self.title,
+            "notes": self.notes,
+            "due_at": self.due_at,
+            "remind_at": self.remind_at,
+            "recurrence": self.recurrence,
+            "kind": self.kind,
+            "source_refs": list(self.source_refs),
+        }
+
+
+@dataclass(frozen=True)
 class ConversationTurnEnvelope:
     route: TurnRoute
     dialogue_act: DialogueAct
@@ -160,6 +195,7 @@ class ConversationTurnEnvelope:
     task: TaskBrief | None = None
     task_control: TaskControl | None = None
     memory_intent: MemoryIntent | None = None
+    commitment_intent: CommitmentIntent | None = None
     evidence_refs: tuple[str, ...] = ()
     runtime_refs: tuple[str, ...] = ()
     conversation_refs: tuple[str, ...] = ()
@@ -188,5 +224,10 @@ class ConversationTurnEnvelope:
             ),
             "memory_intent": (
                 self.memory_intent.to_dict() if self.memory_intent is not None else None
+            ),
+            "commitment_intent": (
+                self.commitment_intent.to_dict()
+                if self.commitment_intent is not None
+                else None
             ),
         }

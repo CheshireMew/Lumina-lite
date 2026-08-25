@@ -130,6 +130,17 @@ class RoleHarness:
             }
         conversation_sources = _conversation_sources(conversation)
         runtime = dict(runtime_facts or {})
+        raw_continuity_controls = runtime.get("continuity_controls")
+        continuity_controls = (
+            raw_continuity_controls.get("commitments")
+            if isinstance(raw_continuity_controls, dict)
+            else []
+        )
+        commitment_control_ids = frozenset(
+            str(item.get("commitment_id") or "")
+            for item in continuity_controls
+            if isinstance(item, dict) and str(item.get("commitment_id") or "")
+        )
         role_context: dict[str, object] = {
             "identity": {
                 "companion_name": self._display_name,
@@ -292,6 +303,7 @@ class RoleHarness:
                                 for item in memory_controls
                                 if str(item.get("id") or "")
                             },
+                            commitment_control_ids=commitment_control_ids,
                             task_context_sources=task_context_sources,
                             runtime_ids=frozenset(runtime),
                             conversation_ids=frozenset(

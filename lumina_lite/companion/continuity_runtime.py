@@ -22,7 +22,6 @@ from lumina_lite.companion.role.contracts import (
 from lumina_lite.companion.role.models import DialogueAct
 from lumina_lite.companion.runtime_service_graph import RuntimeServiceGraph
 from lumina_lite.companion.speech_pipeline import tts_style_for_affect
-from lumina_lite.companion.turn_support import motion_for_role_affect
 from lumina_lite.contracts.context import CompanionContext
 from lumina_lite.contracts.events import EventBus, EventType
 from lumina_lite.observability import new_trace_id, observability_scope
@@ -86,7 +85,6 @@ class ContinuityRuntimeController:
             state = services.continuity.store.read()
             if not state.settings.proactive_enabled:
                 return 0
-            services.continuity.stage_welcome_back(now=moment)
             weekly_facts = self._weekly_facts(services, moment)
             services.continuity.collect_due_deliveries(
                 now=moment,
@@ -232,9 +230,7 @@ class ContinuityRuntimeController:
                     "desktop_notifications": settings.desktop_notifications,
                 },
             )
-            motion = motion_for_role_affect(current.affect)
-            if motion:
-                self._avatar.set_state(motion, loop=False)
+            self._avatar.set_affect(current.affect, loop=False)
             if settings.proactive_tts:
                 self._queue_speech(
                     current.speech,
@@ -304,6 +300,12 @@ def _fallback_speech(delivery: ContinuityDelivery) -> str:
         commitments = delivery.facts.get("open_commitments")
         open_count = len(commitments) if isinstance(commitments, list) else 0
         return f"这周留下了 {turn_count} 段对话，还有 {open_count} 件事可以继续。我把回顾整理好了。"
+    if delivery.kind == "morning_check_in":
+        return "早上好。今天想先从哪件事开始？"
+    if delivery.kind == "evening_check_in":
+        return "晚上好。今天过得怎么样，有没有什么想和我聊聊？"
+    if delivery.kind == "welcome_back":
+        return "你回来啦。最近过得怎么样？"
     return "有一阵子没聊了。你最近还好吗？"
 
 

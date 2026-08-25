@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
-from PySide6.QtWidgets import QFileDialog
+from PySide6.QtWidgets import QFileDialog, QInputDialog
 
 from lumina_lite.companion.runtime_contracts import DesktopRuntimePort
 from lumina_lite.contracts.events import EventType, RuntimeEvent
@@ -23,12 +24,14 @@ class QmlContinuityBridge(QObject):
         runtime: DesktopRuntimePort,
         system: QmlSystemBridge,
         task_runner: DesktopTaskRunner,
+        send_message: Callable[[str], bool] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._runtime = runtime
         self._system = system
         self._task_runner = task_runner
+        self._send_message = send_message or (lambda _message: False)
         self._continuity: dict[str, object] = {}
         self._workspaces: dict[str, object] = {}
         self._restore_preview: dict[str, object] = {}
@@ -69,7 +72,7 @@ class QmlContinuityBridge(QObject):
             lambda: self._runtime.update_continuity_settings(dict(values)),
         )
 
-    @Slot(str, str, str, str, str)
+    @Slot(str, str, str, str, str, str)
     def createCommitment(
         self,
         title: str,
@@ -77,6 +80,7 @@ class QmlContinuityBridge(QObject):
         due_at: str,
         remind_at: str,
         recurrence: str,
+        kind: str,
     ) -> None:
         self._mutate(
             "commitment-create",
@@ -86,6 +90,7 @@ class QmlContinuityBridge(QObject):
                 due_at=_local_datetime_iso(due_at),
                 remind_at=_local_datetime_iso(remind_at),
                 recurrence=recurrence,
+                kind=kind,
             ),
         )
 
@@ -94,6 +99,43 @@ class QmlContinuityBridge(QObject):
         self._mutate(
             f"commitment-status:{commitment_id}",
             lambda: self._runtime.set_commitment_status(commitment_id, status),
+        )
+
+    @Slot(str, result=bool)
+    def snoozeCommitment(self, commitment_id: str) -> bool:
+        default_value = datetime.now().astimezone().replace(
+            second=0,
+            microsecond=0,
+        ).strftime("%Y-%m-%d %H:%M")
+        value, accepted = QInputDialog.getText(
+            None,
+            self._system.i18n.t("continuity.snooze"),
+            self._system.i18n.t("continuity.snooze.prompt"),
+            text=default_value,
+        )
+        if not accepted or not value.strip():
+            return False
+        self._mutate(
+            f"commitment-snooze:{commitment_id}",
+            lambda: self._runtime.update_commitment(
+                commitment_id,
+                {"remind_at": _local_datetime_iso(value)},
+            ),
+        )
+        return True
+
+    @Slot(str, str, result=bool)
+    def runCommitmentWithAgent(self, commitment_id: str, title: str) -> bool:
+        del commitment_id
+        if str(self._runtime.config.agent.mode).strip().lower() != "agent":
+            self._system.show_toast(
+                "error",
+                self._system.i18n.t("continuity.agent.disabled.title"),
+                self._system.i18n.t("continuity.agent.disabled.detail"),
+            )
+            return False
+        return self._send_message(
+            self._system.i18n.t("continuity.agent.request", title=title)
         )
 
     @Slot(str, str)

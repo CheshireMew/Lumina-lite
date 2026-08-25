@@ -28,6 +28,9 @@ CONVERSATION_TURN_KERNEL = (
     "涉及个人过去、共同经历、最近对话或本地运行状态的事实写入 grounding.claims，"
     "每条事实标明 kind 并引用同类 sources 的实际 ID；无法确认的回忆写入 uncertain_points。"
     "用户明确要求记住、修正、忘记或确认记忆时，用 memory_intent 表达该操作。"
+    "用户要求设置、修改、确认、稍后提醒、完成或归档事项时，用 commitment_intent 表达；"
+    "新事项先以待确认状态保存，只有用户确认后才会正式提醒。时间必须是带时区的 ISO 8601，"
+    "时间不明确时先自然追问且 commitment_intent 为 null。"
     "task 只描述执行目标、相关约束和 missing_inputs；missing_inputs 是任务是否可执行的唯一依据，"
     "非空时必须用 clarify 追问，为空时才可用 task 执行。"
     "route、dialogue_act、任务结构和 speech 在同一个 JSON 对象中一次返回。"
@@ -102,6 +105,13 @@ TURN_ENVELOPE_SCHEMA = {
         "用户明确要求操作记忆时使用：action、category、memory_id、content、"
         "scope_kind、source_refs；否则为 null"
     ),
+    "commitment_intent": (
+        "用户明确操作事项时使用：action(create|update|confirm|snooze|complete|archive)、"
+        "commitment_id、title、notes、due_at、remind_at、recurrence"
+        "(none|daily|weekly|monthly|yearly)、kind(task|reminder|anniversary)、source_refs；"
+        "create/update 必须引用 current_message，操作既有事项时 commitment_id 必须来自"
+        " sources.runtime_facts 的 continuity_controls；否则为 null"
+    ),
 }
 
 
@@ -166,6 +176,12 @@ def turn_contract(
                 "只有当前 user message 明确要求确认、保留、撤销或忘记目标记忆时"
                 "才可输出 archive/confirm；模型判断本身不构成授权"
             ),
+        },
+        "commitment_rules": {
+            "create": "先建立待确认事项；时间不明确时不创建并在 speech 中追问",
+            "existing_target": "既有事项只能使用 continuity_controls 提供的 commitment_id",
+            "confirmation": "只有当前 user message 明确确认后才激活待确认事项",
+            "agent_handoff": "用户要求现在执行时使用 task route，不把执行伪装成提醒操作",
         },
         "agent_enabled": agent_enabled,
         "schema": TURN_ENVELOPE_SCHEMA,
@@ -319,4 +335,5 @@ def _base_output_example(
         "task": None,
         "task_control": None,
         "memory_intent": None,
+        "commitment_intent": None,
     }

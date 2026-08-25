@@ -17,9 +17,6 @@ LUMINA_CLI_BUNDLED_AGENT_HOST_RELATIVE_PATH = Path(
 LUMINA_CLI_BUNDLED_SANDBOX_RELATIVE_PATH = Path(
     "lumina-cli/lumina-sandbox.ps1"
 )
-LUMINA_CLI_BUNDLED_JS_RELATIVE_PATH = Path(
-    "lumina-cli/packages/cli/dist/cli.js"
-)
 
 
 def application_root() -> Path:
@@ -66,7 +63,7 @@ def lumina_cli_command() -> tuple[str, ...]:
         )
         if sibling_entry.is_file():
             return (str(sibling_entry.resolve()),)
-    return _command_for_entry(root / LUMINA_CLI_BUNDLED_JS_RELATIVE_PATH)
+    return ()
 
 
 def lumina_cli_runtime_files() -> dict[str, str]:

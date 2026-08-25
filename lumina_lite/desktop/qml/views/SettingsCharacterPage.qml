@@ -16,6 +16,8 @@ ScrollView {
     property alias playfulnessSlider: playfulness
     property alias candorSlider: candor
     property alias initiativeSlider: initiative
+    readonly property var importPreview: bridge.avatar.avatarImportPreview || ({})
+    readonly property var importMotions: importPreview.motions || []
 
     function load(snapshot) {
         userName.text = snapshot.companion.userName || ""
@@ -79,7 +81,7 @@ ScrollView {
         }
         Surface {
             width: parent.width
-            visible: (bridge.avatar.avatarImportPreview.avatar_id || "").length > 0
+            visible: (page.importPreview.avatar_id || "").length > 0
             height: visible ? avatarImportContent.implicitHeight + 28 : 0
             surfaceColor: "#461A2230"
             ColumnLayout {
@@ -87,8 +89,50 @@ ScrollView {
                 anchors.fill: parent
                 anchors.margins: 14
                 spacing: 7
-                Text { Layout.fillWidth:true; text:(bridge.avatar.avatarImportPreview.display_name || "") + " · " + (bridge.avatar.avatarImportPreview.avatar_id || ""); color:Theme.text; font.family:Theme.font; font.pixelSize:14; font.weight:Font.DemiBold }
-                Text { Layout.fillWidth:true; text:I18n.trv("avatar.import.preview", {"motions":bridge.avatar.avatarImportPreview.motion_count || 0,"frames":bridge.avatar.avatarImportPreview.frame_count || 0,"files":bridge.avatar.avatarImportPreview.file_count || 0}); color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11 }
+                Text { Layout.fillWidth:true; text:(page.importPreview.display_name || "") + " · " + (page.importPreview.avatar_id || ""); color:Theme.text; font.family:Theme.font; font.pixelSize:14; font.weight:Font.DemiBold }
+                Text { Layout.fillWidth:true; text:I18n.trv("avatar.import.preview", {"motions":page.importPreview.motion_count || 0,"frames":page.importPreview.frame_count || 0,"files":page.importPreview.file_count || 0}); color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11 }
+                RowLayout {
+                    Layout.fillWidth:true
+                    ComboBox { id:motionPreview; Layout.preferredWidth:180; model:page.importMotions; textRole:"name" }
+                    Image {
+                        Layout.preferredWidth:180; Layout.preferredHeight:180
+                        fillMode:Image.PreserveAspectFit
+                        source:motionPreview.currentIndex>=0 && motionPreview.currentIndex<page.importMotions.length ? (page.importMotions[motionPreview.currentIndex].preview_url || "") : ""
+                        asynchronous:true; cache:false
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth:true
+                        readonly property var selected:motionPreview.currentIndex>=0 && motionPreview.currentIndex<page.importMotions.length ? page.importMotions[motionPreview.currentIndex] : ({})
+                        Text { Layout.fillWidth:true; text:I18n.trv("avatar.import.motion.detail", {"frames":parent.selected.frame_count || 0,"fps":parent.selected.fps || 0,"fallback":parent.selected.fallback || "—"}); color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11; wrapMode:Text.Wrap }
+                        Text { Layout.fillWidth:true; visible:(parent.selected.missing_frame_count || 0)>0; text:I18n.trv("avatar.import.motion.missing", {"count":parent.selected.missing_frame_count || 0}); color:Theme.warning; font.family:Theme.font; font.pixelSize:11; wrapMode:Text.Wrap }
+                        Text { Layout.fillWidth:true; visible:!!parent.selected.fallback_used; text:I18n.tr("avatar.import.motion.fallback_used"); color:Theme.warning; font.family:Theme.font; font.pixelSize:11; wrapMode:Text.Wrap }
+                    }
+                }
+                Text { Layout.fillWidth:true; visible:(page.importPreview.warnings || []).length>0; text:(page.importPreview.warnings || []).join("\n"); color:Theme.warning; font.family:Theme.font; font.pixelSize:11; wrapMode:Text.Wrap }
+                FormLabel { text:I18n.tr("avatar.import.affect_mapping") }
+                Repeater {
+                    model:["neutral","happy","sad","sleepy","thinking","listening","serious"]
+                    RowLayout {
+                        id:affectRow
+                        required property var modelData
+                        Layout.fillWidth:true
+                        property string affect:modelData
+                        Text { Layout.preferredWidth:110; text:I18n.tr("avatar.affect." + affectRow.affect); color:Theme.textMuted; font.family:Theme.font; font.pixelSize:11 }
+                        ComboBox {
+                            id:affectMotion
+                            Layout.fillWidth:true
+                            model:page.importMotions
+                            textRole:"name"
+                            currentIndex: {
+                                const target=(page.importPreview.affect_mapping || {})[affectRow.affect] || ""
+                                for(let index=0; index<page.importMotions.length; ++index)
+                                    if((page.importMotions[index].name || "")===target) return index
+                                return page.importMotions.length > 0 ? 0 : -1
+                            }
+                            onActivated: if(currentIndex>=0) bridge.avatar.setAvatarImportAffectMotion(affectRow.affect,page.importMotions[currentIndex].name || "")
+                        }
+                    }
+                }
                 PrimaryButton { Layout.alignment:Qt.AlignRight; text:I18n.tr("avatar.import.confirm"); enabled:!bridge.avatar.avatarImportBusy; onClicked:bridge.avatar.confirmAvatarImport() }
             }
         }

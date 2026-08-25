@@ -120,6 +120,9 @@ class DesktopShell:
             on_double_click=self.show_control_window,
             on_toggle_voice=lambda: self.control_window.bridge.conversation.toggleVoice(),
             on_stop_speech=lambda: self.control_window.bridge.conversation.stopSpeech(),
+            on_send_message=lambda message: self._send_avatar_message(message),
+            on_open_tasks=self._open_latest_agent_task,
+            on_answer_permission=lambda answer: self.control_window.bridge.agent.answerPermission(answer),
             playback=self.avatar_playback,
             display_name=self.avatar_director.display_name,
             language=self.config.app.language,
@@ -276,6 +279,29 @@ class DesktopShell:
         else:
             self.avatar_window.show()
 
+    def _send_avatar_message(self, message: str) -> bool:
+        accepted = self.control_window.bridge.conversation.sendMessage(message)
+        if accepted:
+            self.avatar_window.show_speech(
+                self.control_window.bridge.system_bridge.i18n.t(
+                    "avatar.quick.sent"
+                ),
+                duration_ms=2_500,
+            )
+        return accepted
+
+    def _open_latest_agent_task(self) -> None:
+        tasks = self.runtime.active_agent_tasks()
+        if not tasks:
+            history = self.runtime.agent_task_history(page=1, page_size=1)
+            raw_items = history.get("items") if isinstance(history, dict) else []
+            tasks = [dict(item) for item in raw_items if isinstance(item, dict)]
+        if tasks:
+            self.control_window.bridge.agent.showAgentTaskDetail(
+                str(tasks[-1].get("task_id") or "")
+            )
+        self.show_control_window()
+
     def _configure_global_hotkeys(self) -> None:
         failed = self.global_hotkeys.configure(
             self.config.desktop.global_hotkeys_enabled
@@ -293,6 +319,14 @@ class DesktopShell:
         )
 
     def _handle_runtime_event(self, event: RuntimeEvent) -> None:
+        if event.type is EventType.AGENT_CLI_PERMISSION_REQUIRED:
+            self.avatar_window.handle_event(event)
+            self.avatar_window.show_speech(
+                self.control_window.bridge.system_bridge.i18n.t(
+                    "avatar.quick.permission_pending"
+                )
+            )
+            return
         if event.type is EventType.ASSISTANT_MESSAGE_FINISHED:
             self.avatar_window.show_speech(str(event.payload.get("content") or ""))
             return
@@ -337,5 +371,6 @@ class DesktopShell:
             EventType.CONFIG_CHANGED,
             EventType.ASSISTANT_MESSAGE_FINISHED,
             EventType.CONTINUITY_DELIVERY_PRESENTED,
+            EventType.AGENT_CLI_PERMISSION_REQUIRED,
         }:
             self._shell_event_bridge.post(event)

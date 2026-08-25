@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any
 
 from lumina_lite.companion.role.contracts import TASK_ACK_SPEECH
 from lumina_lite.companion.role.models import (
+    CommitmentIntent,
+    CommitmentIntentAction,
     ConversationTurnEnvelope,
     DialogueAct,
     GroundedClaim,
@@ -57,6 +60,7 @@ def parse_turn_envelope(
     user_message: str = "",
     memory_control_ids: frozenset[str] = frozenset(),
     memory_control_scopes: dict[str, str] | None = None,
+    commitment_control_ids: frozenset[str] = frozenset(),
     task_context_sources: dict[str, str] | None = None,
     forced_act: DialogueAct | None = None,
     forbidden_speech_terms: frozenset[str] = frozenset(),
@@ -135,6 +139,12 @@ def parse_turn_envelope(
             memory_control_scopes=memory_control_scopes or {},
             conversation_ids=conversation_source_ids,
         ),
+        commitment_intent=_parse_commitment_intent(
+            payload.get("commitment_intent"),
+            user_message=user_message,
+            commitment_control_ids=commitment_control_ids,
+            conversation_ids=conversation_source_ids,
+        ),
         evidence_refs=tuple(ref for ref in source_refs if ref in evidence_ids),
         runtime_refs=tuple(ref for ref in source_refs if ref in runtime_ids),
         conversation_refs=tuple(ref for ref in source_refs if ref in conversation_source_ids),
@@ -144,6 +154,8 @@ def parse_turn_envelope(
         agent_enabled=agent_enabled,
         forced_act=forced_act,
     )
+    if envelope.memory_intent is not None and envelope.commitment_intent is not None:
+        raise TurnEnvelopeError("multiple_persistence_intents")
     return envelope
 
 
@@ -378,6 +390,112 @@ def _current_message_authorizes_memory_action(
             or re.match(r"^(?:please)?(?:archive|forget|remove|reject)\b", text)
         )
     return False
+
+
+def _parse_commitment_intent(
+    value: object,
+    *,
+    user_message: str,
+    commitment_control_ids: frozenset[str],
+    conversation_ids: frozenset[str],
+) -> CommitmentIntent | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise TurnEnvelopeError("invalid_commitment_intent")
+    try:
+        action = CommitmentIntentAction(
+            str(value.get("action") or "").strip().lower()
+        )
+    except ValueError as exc:
+        raise TurnEnvelopeError("invalid_commitment_action") from exc
+    commitment_id = _bounded_text(value.get("commitment_id"), limit=160)
+    title = _bounded_text(value.get("title"), limit=240)
+    notes = _bounded_text(value.get("notes"), limit=8_000)
+    due_at = _bounded_text(value.get("due_at"), limit=80)
+    remind_at = _bounded_text(value.get("remind_at"), limit=80)
+    recurrence = _bounded_text(value.get("recurrence"), limit=20).lower()
+    kind = _bounded_text(value.get("kind"), limit=20).lower()
+    refs = _text_tuple(value.get("source_refs"), limit=16, item_limit=160)
+    if any(ref not in conversation_ids for ref in refs):
+        raise TurnEnvelopeError("invalid_commitment_source")
+    if recurrence and recurrence not in {"none", "daily", "weekly", "monthly", "yearly"}:
+        raise TurnEnvelopeError("invalid_commitment_recurrence")
+    if kind and kind not in {"task", "reminder", "anniversary"}:
+        raise TurnEnvelopeError("invalid_commitment_kind")
+    for field_name, raw in (("due_at", due_at), ("remind_at", remind_at)):
+        if raw:
+            _parse_iso_datetime(raw, field_name=field_name)
+    if action is CommitmentIntentAction.CREATE:
+        recurrence = recurrence or "none"
+        kind = kind or "task"
+        if "current_message" not in refs or not title:
+            raise TurnEnvelopeError("commitment_create_requires_current_message")
+        if kind == "anniversary" and (not (due_at or remind_at) or recurrence != "yearly"):
+            raise TurnEnvelopeError("anniversary_requires_yearly_schedule")
+    else:
+        if not commitment_id or commitment_id not in commitment_control_ids:
+            raise TurnEnvelopeError("unknown_commitment_target")
+        if "current_message" not in refs:
+            raise TurnEnvelopeError("commitment_change_requires_current_message")
+    if action is CommitmentIntentAction.UPDATE and not any(
+        (title, notes, due_at, remind_at, recurrence, kind)
+    ):
+        raise TurnEnvelopeError("commitment_update_is_empty")
+    if action is CommitmentIntentAction.SNOOZE and not remind_at:
+        raise TurnEnvelopeError("commitment_snooze_requires_time")
+    if action in {
+        CommitmentIntentAction.CONFIRM,
+        CommitmentIntentAction.COMPLETE,
+        CommitmentIntentAction.ARCHIVE,
+    } and not _current_message_authorizes_commitment_action(action, user_message):
+        raise TurnEnvelopeError("commitment_action_requires_explicit_user_authorization")
+    return CommitmentIntent(
+        action=action,
+        commitment_id=commitment_id,
+        title=title,
+        notes=notes,
+        due_at=due_at,
+        remind_at=remind_at,
+        recurrence=recurrence,
+        kind=kind,
+        source_refs=refs,
+    )
+
+
+def _parse_iso_datetime(value: str, *, field_name: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise TurnEnvelopeError(f"invalid_commitment_{field_name}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise TurnEnvelopeError(f"invalid_commitment_{field_name}")
+    return parsed
+
+
+def _current_message_authorizes_commitment_action(
+    action: CommitmentIntentAction,
+    user_message: str,
+) -> bool:
+    text = re.sub(r"\s+", "", str(user_message or "")).casefold()
+    if not text:
+        return False
+    if action is CommitmentIntentAction.CONFIRM:
+        return bool(
+            re.match(r"^(?:请|麻烦你|帮我)?(?:确认|启用|采用|保留)", text)
+            or re.match(r"^(?:是的|没错|对的|可以|就这样)(?:[，。！!]|$)", text)
+            or re.match(r"^(?:please)?(?:confirm|activate|keep)\b", text)
+        )
+    if action is CommitmentIntentAction.COMPLETE:
+        return bool(
+            re.match(r"^(?:请|麻烦你|帮我)?(?:完成|标记完成|做完)", text)
+            or re.search(r"(?:已经|已)(?:做完|完成|处理好了)", text)
+            or re.match(r"^(?:please)?(?:complete|finish|done)\b", text)
+        )
+    return bool(
+        re.match(r"^(?:请|麻烦你|帮我)?(?:归档|取消|移除|撤销)", text)
+        or re.match(r"^(?:please)?(?:archive|remove|cancel)\b", text)
+    )
 
 
 def _parse_task_brief(

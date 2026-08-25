@@ -63,3 +63,9 @@ class AvatarDirector:
         if duration_ms is not None and duration_ms > 0:
             return int(duration_ms)
         return self._player.current_duration_ms()
+
+    def set_affect(self, affect: str, *, loop: bool | None = None) -> int:
+        return self.set_state(
+            self._player.motion_for_affect(affect),
+            loop=loop,
+        )

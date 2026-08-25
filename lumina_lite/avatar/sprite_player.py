@@ -23,6 +23,18 @@ _motion_frame_cache: OrderedDict[
 _motion_frame_cache_lock = threading.RLock()
 
 
+def default_motion_for_affect(affect: str) -> str:
+    return {
+        "happy": "happy",
+        "sad": "sad",
+        "sleepy": "sleepy",
+        "thinking": "thinking",
+        "serious": "thinking",
+        "listening": "listening",
+        "neutral": "idle",
+    }.get(affect, "")
+
+
 class SpritePlayer:
     def __init__(self, manifest: AvatarManifest | None = None) -> None:
         self._manifest = manifest
@@ -75,6 +87,12 @@ class SpritePlayer:
     @property
     def display_name(self) -> str:
         return self._manifest.display_name if self._manifest else "Lumina"
+
+    def motion_for_affect(self, affect: str) -> str:
+        fallback = default_motion_for_affect(affect) or "idle"
+        if self._manifest is None:
+            return fallback
+        return self._manifest.affect_motions.get(affect, fallback)
 
     def _resolve_motion(self, motion: str) -> str:
         manifest = self._manifest

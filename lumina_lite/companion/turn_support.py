@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from uuid import uuid4
 
+from lumina_lite.avatar.sprite_player import default_motion_for_affect
 from lumina_lite.companion.agent_results import AgentTaskResult
 from lumina_lite.companion.response import CompanionResponse
 from lumina_lite.companion.role import ConversationTurnEnvelope
@@ -120,15 +121,7 @@ def build_task_result_display_summary(
 
 
 def motion_for_role_affect(affect: str) -> str:
-    return {
-        "happy": "happy",
-        "sad": "sad",
-        "sleepy": "sleepy",
-        "thinking": "thinking",
-        "serious": "thinking",
-        "listening": "listening",
-        "neutral": "idle",
-    }.get(affect, "")
+    return default_motion_for_affect(affect)
 
 
 def task_result_role_facts(
@@ -223,6 +216,11 @@ def role_history_metadata(
         "role_memory_intent": (
             envelope.memory_intent.to_dict()
             if envelope.memory_intent is not None
+            else None
+        ),
+        "role_commitment_intent": (
+            envelope.commitment_intent.to_dict()
+            if envelope.commitment_intent is not None
             else None
         ),
     }

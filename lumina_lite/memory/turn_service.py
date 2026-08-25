@@ -56,8 +56,13 @@ class ConversationTurnService:
             effective_limit = limit or self._recent_turn_limit
         return self._history.list_turns(effective_limit, before=before)
 
-    def search(self, query: str, limit: int = 5) -> list[dict[str, object]]:
-        return self._history.search(query, limit)
+    def search(
+        self,
+        query: str,
+        limit: int = 5,
+        **filters: str,
+    ) -> list[dict[str, object]]:
+        return self._history.search(query, limit, **filters)
 
     def dates(self) -> list[str]:
         return self._history.list_dates()

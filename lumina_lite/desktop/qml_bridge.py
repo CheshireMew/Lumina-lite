@@ -143,6 +143,7 @@ class QmlBridge(QObject):
             runtime=runtime,
             system=self._system,
             task_runner=self._task_runner,
+            send_message=lambda message: self._conversation.sendMessage(message),
             parent=self,
         )
         self._event_bridge = QtEventBridge(self)

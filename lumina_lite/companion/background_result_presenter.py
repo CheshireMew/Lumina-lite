@@ -37,7 +37,6 @@ from lumina_lite.companion.task_result_publication import (
 from lumina_lite.companion.turn_support import (
     TaskResultDisplaySummary,
     build_task_result_display_summary,
-    motion_for_role_affect,
     role_history_metadata,
     task_result_role_facts,
 )
@@ -210,7 +209,5 @@ class BackgroundTaskResultPresenter:
                 failed=False,
                 validation_error=str(exc),
             )
-        motion = motion_for_role_affect(envelope.affect)
-        if motion:
-            self._avatar.set_state(motion, loop=False)
+        self._avatar.set_affect(envelope.affect, loop=False)
         return envelope.speech, envelope
